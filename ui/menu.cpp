@@ -1,4 +1,5 @@
 #include "ui/menu.h"
+#include "ui/artwork.h"
 #include "ui/library_model.h"
 
 #include <algorithm>
@@ -265,7 +266,7 @@ int Menu::RowCount() const {
         case Page::Overlay: return 4;
         case Page::Audio: return 5;
         case Page::Songs: return static_cast<int>(kMenuSongs.size());
-        case Page::Display: return 7;
+        case Page::Display: return 8;
         case Page::Controls: return 6;
         case Page::Sort: return 4;
         case Page::Decision: return 2;
@@ -316,6 +317,7 @@ void Menu::ChangeOption(int step) {
         if (row_ == 4 || row_ == 5) {
             if (cfg_.offline) { Notify(Words(cfg_.interface_language).privacy); return; }
             toggle(row_ == 4 ? cfg_.download_events : cfg_.download_artwork);
+            if (row_ == 5 && cfg_.download_artwork) artwork_paused_ = false;
         }
         if (row_ == 6) {
             if (Players::SetOffline(cfg_, !cfg_.offline))
@@ -433,6 +435,8 @@ MenuAction Menu::Confirm() {
         Back();
         sound_ = MenuSound::Confirm;
         Notify("Avatar updated");
+    } else if (page_ == Page::Display && row_ == 7) {
+        GoTo(Page::ClearArtwork);
     } else if (page_ == Page::About || page_ == Page::Licenses) Back();
     else ChangeOption(1);
     return MenuAction::None;
@@ -621,6 +625,7 @@ MenuAction Menu::Step(const MenuInput& in, float now) {
     const int tab = tab_, index = index_;
     sound_ = MenuSound::None;
     const auto result = HandleInput(in, now);
+    if (!cfg_.NeedsDownloadNotice()) notice_drawn_ = false;
     if (result != MenuAction::None) sound_ = MenuSound::Confirm;
     if (sound_ == MenuSound::None) {
         if (tab != tab_ || model != view_.model) sound_ = MenuSound::Tab;
@@ -642,7 +647,36 @@ MenuAction Menu::HandleInput(const MenuInput& in, float now) {
         motion_.activity = now;
         motion_.intro = -100;
     }
+    if (cfg_.NeedsDownloadNotice()) {
+        // A button that opened this profile cannot also dismiss an unseen notice.
+        if (!notice_drawn_) return MenuAction::None;
+        if (in.Tap(1)) {
+            if (!Players::SetOffline(cfg_, true)) {
+                // Keep this session offline even if the preference cannot be saved.
+                cfg_.offline = true;
+                Notify("Couldn't save settings");
+            }
+            sound_ = MenuSound::Back;
+        } else if (in.Tap(0)) {
+            cfg_.downloads_explained = true;
+            dirty_ = true;
+            sound_ = MenuSound::Confirm;
+        } else if (in.Tap(4) || in.Tap(5)) {
+            cfg_.interface_language = browse::Step(int(SafeInterface(cfg_.interface_language)),
+                                                    in.Tap(5) ? 1 : -1, kInterfaceCount);
+            for (auto& item : library_.Entries()) item.SelectLanguage(cfg_.CatalogLanguage());
+            RefreshTitles();
+            dirty_ = true;
+            sound_ = MenuSound::Tab;
+        }
+        return MenuAction::None;
+    }
     if (Busy()) {
+        if (jobs_.Current() == MenuJobs::Action::ClearArtwork) {
+            MenuJobs::Reply reply;
+            if (!jobs_.Poll(reply)) return MenuAction::None;
+            return reply.result == SaveStore::Result::Ok ? MenuAction::ArtCleared : MenuAction::ArtClearFailed;
+        }
         CompleteJob();
         if (Busy() && in.Tap(1) && jobs_.Current() == MenuJobs::Action::Image) {
             jobs_.CancelImage();
@@ -652,6 +686,11 @@ MenuAction Menu::HandleInput(const MenuInput& in, float now) {
     }
     if (launching_) {
         if (in.Tap(1)) CancelLaunch();
+        return MenuAction::None;
+    }
+    if (page_ == Page::ClearArtwork) {
+        if (in.Tap(1)) GoTo(Page::Display, 7);
+        else if (in.Tap(3)) return MenuAction::ClearArtwork;
         return MenuAction::None;
     }
     if (page_ == Page::Art) {
@@ -905,7 +944,8 @@ void Menu::ResolveDiaryPage() {
 }
 
 bool Menu::StartLaunch(float now) {
-    if (!Selected() || !Selected()->ready_to_launch || page_ != Page::Browse) return false;
+    if (cfg_.NeedsDownloadNotice() || Busy() || !Selected() || !Selected()->ready_to_launch ||
+        page_ != Page::Browse) return false;
     events_.Stop();
     launching_ = true;
     motion_.launch = now;
@@ -997,7 +1037,25 @@ void Menu::ApplyEvents(UiRenderer& ren, const EventPack& pack) {
     CheckChristmas();
 }
 
+void Menu::BeginArtworkClear(ArtworkService& artwork) {
+    if (page_ != Page::ClearArtwork || Busy()) return;
+    artwork.Stop();
+    images_.Stop();
+    artwork_progress_ = {};
+    StartJob(MenuJobs::Action::ClearArtwork);
+    artwork_paused_ = Busy();
+}
+
+void Menu::UpdateDownloads(UiRenderer& ren, ArtworkService& artwork) {
+    if (Launching() || !cfg_.profile_ready || cfg_.NeedsDownloadNotice()) return;
+    UpdateEvents(ren);
+    if (artwork_paused_) return;
+    const bool updated = artwork.Update(library_, cfg_, ArtworkTarget(), page_ == Page::Language);
+    UpdateArtwork(updated, artwork.Progress());
+}
+
 void Menu::UpdateEvents(UiRenderer& ren) {
+    if (cfg_.NeedsDownloadNotice() || !cfg_.profile_ready) return;
     if (auto pack = events_.Update(cfg_, now_)) ApplyEvents(ren, *pack);
 }
 

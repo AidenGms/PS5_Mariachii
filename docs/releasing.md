@@ -35,9 +35,11 @@ The reference host uses Clang and LLVM 23.1.5, CMake 4.5.1, Meson 1.12.1 and NAS
 
 4. Extract `dist/Mariachii-PS5.zip`. Copy the entire `PPSA99021` directory to `/data/homebrew/` on a console configured for homebrew. Leave the notices and licenses in place. See [Getting started](../README.md#getting-started) for the library and save locations.
 
-The source distribution selects the standalone build by default. It does not start the development debug listener or use a private performance profile. Home downloads names, artwork and event files automatically for new profiles. For a first launch offline, create `/data/mariachii/offline.mode` before opening the app. See [Downloads and local data](../DOWNLOADS.md).
+The source distribution selects the standalone build by default. It omits the developer listener and private performance profiles. With downloads enabled, each profile sees a notice before Home connects. Press **Circle** to stay offline for everyone or create `/data/mariachii/offline.mode` before startup. See [Downloads and local data](../DOWNLOADS.md).
 
 ## Modify and relink
+
+The [release inventory](../tools/release-inputs.tsv) applies to the publisher’s export and pair checks. To build a personal modification, work in an extracted source tree using the commands above. The standalone build generates `build/ps5-public/hexkyz-zstd/zstd.c` from the editable sources in `sources/hexkyz-zstd/`. Modify the inputs and rebuild with `./tools/build.sh`. The sirit compiler sources are in `sources/PS5_Lichii/.cache/cpm/sirit/v1.0.5/`. See [component origins](component-origins.md) for their upstream revisions.
 
 **FFmpeg** is statically linked under the [LGPL v2.1 or later](../LICENSES/LGPL-2.1.txt). Mariachii uses the unmodified FFmpeg 9.0.2 and dav1d 1.5.4 source archives. The [media build script](../tools/build-media.sh) contains the complete configuration. It disables GPL, version 3 and nonfree options by leaving them unset. The generated configuration is in `build/media/ffmpeg-build/config.h` and `build/media/ffmpeg-build/ffbuild/config.mak`.
 
@@ -75,6 +77,11 @@ Use a reviewed revision of the application, the pinned companion repositories an
 
 Run this in the development checkout. The exporter includes the original Noto Sans 2.015 Medium, Bold and Black files from `/usr/share/fonts/noto/` or the supplied downloads directory. They retain the [SIL Open Font License](../ui/assets/LICENSE-GameDB.txt). The exporter works offline and verifies previously downloaded archives. It uses the existing media, HTTPS and zlib download caches. Supply other archives in the directory passed to `--downloads`. The four standalone port archives are [bzip2 1.0.8](https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz), [Expat 2.11.0](https://github.com/libexpat/libexpat/releases/download/R_2_11_0/expat-2.11.0.tar.xz), [FreeType 2.14.3](https://download.savannah.gnu.org/releases/freetype/freetype-2.14.3.tar.xz) and [libpng 1.6.59](https://downloads.sourceforge.net/project/libpng/libpng16/1.6.59/libpng-1.6.59.tar.xz).
 
+The **publisher** also needs two original archives in the downloads directory. Keep their names as listed and verify the digests in [standalone_inputs.py](../tools/standalone_inputs.py). The selected sources and licenses travel in the release source archive. People rebuilding the release need neither extra download.
+
+- [sirit-db1f1e8ab5e5c0ffd720f6d18f253978c37fb225.tar.gz](https://codeload.github.com/eden-emulator/sirit/tar.gz/db1f1e8ab5e5c0ffd720f6d18f253978c37fb225)
+- [zstd-02a8f10c6f4acfcfba2e31e034fbae9f07938f96.tar.gz](https://codeload.github.com/hexkyz/zstd/tar.gz/02a8f10c6f4acfcfba2e31e034fbae9f07938f96)
+
 For the **export only**, put [llvm-project-18.1.8.src.tar.xz](https://github.com/llvm/llvm-project/releases/download/llvmorg-18.1.8/llvm-project-18.1.8.src.tar.xz) and [llvm-project-23.1.5.src.tar.xz](https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.5/llvm-project-23.1.5.src.tar.xz) in that directory. The [selection script](../tools/runtime_sources.py) checks both archive hashes and the selected files. Recipients of the resulting source package already have the selected runtime sources.
 
 ```bash
@@ -82,7 +89,7 @@ python3 -B tools/test_package_source.py
 python3 -B tools/package_source.py --downloads .deps/downloads
 ```
 
-The [pair builder](../tools/package_release.py) extracts the reviewed archive into a temporary directory, verifies source digests and historical credits, builds from that copy and checks the packaged notices. It checks the 24 linked library names, media origin and configuration, runtime archive digests, compiler-rt members and absence of the development listener. These controls apply to reference releases. If the compiler distribution or SDK changes, identify its source and any modifications, update the selected sources and notices, then review the pins before making a new pair. You can use the build and relinking instructions above independently.
+The [pair builder](../tools/package_release.py) checks the source against the publisher’s [inventory](../tools/release-inputs.tsv), verifies restored notices, builds in a fresh directory, and validates the link map, runtime inputs, media configuration and matching ZIP. The inventory covers packaged media, source dependencies, licenses, translations, shader sources and the project path list. Review each reported difference before updating the inventory in a new commit. The [origin guide](component-origins.md) describes the procedure.
 
 The builder writes the ZIP, matching source and `SHA256SUMS` together to a new directory. Use only a trusted source archive, since the build runs its scripts.
 
@@ -100,7 +107,7 @@ Before distribution, check the following.
 - Check the final link map in `build/ps5-public/bin/link/llvm-pie.map` against [NOTICE.md](../NOTICE.md). Keep upstream copyrights and license texts. Include any changed source, scripts and configuration in the corresponding archive.
 - When updating dependencies, review each file’s history, license and any local modifications. The [credit ledger](../LICENSES/Lichii-history.txt) maps original notices to source paths. The exporter restores those lines in the selected dependency snapshot, without changing companion checkouts. It omits unused VPE22 ASIC, RKNPU and RPC service headers.
 - Describe automatic requests and how to start offline on every download page. Provide a direct link to [the English and French guide](../DOWNLOADS.md) before first launch.
-- Carry the applicable advertising acknowledgments in [NOTICE.md](../NOTICE.md) into feature announcements, store listings and release pages. The [Alpha 1 notes](releases/alpha-1.md) include the two acknowledgments from the platform threading headers.
+- Keep the advertising acknowledgments from [NOTICE.md](../NOTICE.md) with feature announcements and download pages. The [Alpha 1.1 notes](releases/alpha-1.1.md) carry all four. When a store limits descriptions, check that its release notes retain the credits and source directions before listing.
 - Confirm permission for each asset and each online service used by your release. Confirm rights to any third-party material shown in promotional media separately. Keep user files, downloads, captures and signing material private.
 - Place **Mariachii-Source.tar.gz** beside **PPSA99021.zip** on the same download page, at no extra charge, and maintain access for as long as required by [GPLv3 section 6](https://opensource.org/license/gpl-3-0). Link the actual matching archive. A Git snapshot of this repository alone omits required dependencies.
 - Keep the [FFmpeg credit](https://ffmpeg.org/legal.html) prominent on the download page. For example, add “Mariachii uses [FFmpeg](https://ffmpeg.org/) under the [GNU LGPL v2.1 or later](https://opensource.org/license/lgpl-2-1). Its source and relinking instructions are included in Mariachii-Source.tar.gz.” Link the file name to that release’s archive.

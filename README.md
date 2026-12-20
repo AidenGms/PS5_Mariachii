@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/releases/alpha-1.md">Alpha 1 notes</a> &nbsp;·&nbsp;
+  <a href="docs/releases/alpha-1.1.md">Alpha 1.1 notes</a> &nbsp;·&nbsp;
   <a href="README.fr.md" lang="fr">Français</a> &nbsp;·&nbsp;
   <a href="#architecture">Architecture</a> &nbsp;·&nbsp;
   <a href="#compatibility">Compatibility</a> &nbsp;·&nbsp;
@@ -67,7 +67,7 @@ Sustained 60 FPS remains a goal. Current priorities include loading textures on 
 
 You’ll need a PS5 or PS5 Pro already configured to run homebrew. Check the terms that apply to your console and software. Mariachii does not configure system software or provide platform authorization.
 
-**Before first launch** · Home can request names, images and event files automatically. To start offline, create an empty `/data/mariachii/offline.mode` file first. See [downloads and local data](DOWNLOADS.md).
+**The first time each player opens Home**, press **Cross** to continue with automatic downloads or **Circle** to use Home offline for everyone. Use **L1/R1** to read the notice in another language before any request. [What gets downloaded?](DOWNLOADS.md)
 
 1. **Install Mariachii.** Extract `PPSA99021.zip` and copy the entire `PPSA99021` folder to `/data/homebrew/` on your console. To build the same version yourself, use the accompanying `Mariachii-Source.tar.gz` and [source build guide](docs/releasing.md).
 2. **Add your software.** Place `.nro` homebrew applications or supported unencrypted `.nup` packages in `/data/mariachii/roms/` on the console or in `mariachii/roms/` at the root of a USB drive. Packages can combine base files, updates and additional content automatically. Mariachii cannot verify purchases or grant access rights.
@@ -83,12 +83,12 @@ You’ll need a PS5 or PS5 Pro already configured to run homebrew. Check the ter
 
 ### Downloads and offline play
 
-You can browse and play without an internet connection. **Offline mode** in **Settings → Graphics & Display** pauses name, artwork and event downloads for all players. The built-in catalog and previously saved content remain available. To start offline from the first launch, disconnect the console before opening Mariachii and enable Offline mode before reconnecting.
+You can browse and play offline. **Settings → Graphics & Display → Offline mode** pauses name, artwork and event downloads for all players. The built-in catalog and previously saved content remain available. You can also create an empty `/data/mariachii/offline.mode` file before startup.
 
 - **Download names & artwork** is on by default. Mariachii looks up missing names on Switchbrew and downloads metadata, logos and backgrounds from LaunchBox. You can turn this off for each player in **Settings → Graphics & Display**.
 - **Download events** is on by default. Home checks GitHub Pages for updates. You can turn this off separately in the same menu.
 
-These services can see your IP address and which files you request. Image requests can identify titles you haven’t played. Home matches the catalogs locally and does not upload your saves, library file or local paths. Turning downloads off leaves previously saved images on the console. See the [English and French guide to requests, caches and offline controls](DOWNLOADS.md).
+These services can see your IP address and the files requested. Image requests can identify games you haven’t played. Home matches catalogs locally and does not upload your saves, library file or paths. **Clear artwork cache** in the same menu removes downloaded names and artwork for all players. To keep the cache from refilling, turn on Offline mode first. See the [English and French guide](DOWNLOADS.md).
 
 ## Contributing
 
@@ -104,11 +104,11 @@ Mariachii is free software under the [GNU General Public License, version 3](LIC
 
 **Mariachii uses code from [FFmpeg](https://ffmpeg.org/) under the [GNU LGPL version 2.1 or later](LICENSES/LGPL-2.1.txt).** The matching `Mariachii-Source.tar.gz` goes alongside each public PS5 ZIP. It includes source and [instructions for rebuilding and relinking](docs/releasing.md), including with modified media libraries.
 
-See the credits for [controller models](ui/assets/Controllers.txt), [fonts and data providers](ui/assets/LICENSE-GameDB.txt) and the [offline catalog](ui/assets/GameDB.txt). Downloading content does not grant permission to republish it. For attribution or rights concerns, [contact Mihawk](https://x.com/Mihawk9_9) with the file name and relevant details.
+See the [component origins](docs/component-origins.md), [controller credits](ui/assets/Controllers.txt), [fonts and data providers](ui/assets/LICENSE-GameDB.txt) and [offline catalog](ui/assets/GameDB.txt). Downloading content gives you no additional rights to publish it. For attribution or rights concerns, [contact Mihawk](https://x.com/Mihawk9_9) with the file name, version and relevant details.
 
 All trademarks belong to their respective owners. Mariachii is independent of Sony Interactive Entertainment and Nintendo. Neither company sponsors or endorses the project.
 
-This product includes software developed by Chris Provenzano. This product includes software developed by HD Associates, Inc and Jukka Antero Ukkonen.
+This product includes software developed by the University of California, Berkeley and its contributors. This product includes software developed by the NetBSD Foundation, Inc. and its contributors. This product includes software developed by Chris Provenzano. This product includes software developed by HD Associates, Inc and Jukka Antero Ukkonen.
 
 <p align="center"><img src="docs/artwork/tram-line.svg" width="100%" alt=""></p>
 

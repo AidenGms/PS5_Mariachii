@@ -207,6 +207,7 @@ void CheckEditionProgram(const std::string& dir, const Local& source) {
     // First online lookup must resolve without a rescan or a filename match.
     fs::remove(dir + "/applications.idx");
     MariachiiConfig cfg;
+    cfg.downloads_explained = true;
     GameLibrary library;
     auto& game = library.Entries().emplace_back();
     game.program_id = program;
@@ -250,6 +251,7 @@ void CheckCatalogUpgrade(const std::string& dir, const Local& source) {
     game.id_key = "demo";
     ArtworkService worker(dir, &transport);
     MariachiiConfig cfg;
+    cfg.downloads_explained = true;
     cfg.download_artwork = false;
     Finish(worker, library, cfg, false);
     Check(!transport.archives && game.details.year == "2025", "read previous index offline");
@@ -340,6 +342,7 @@ void TestArtworkService() {
     entry.title = "Cloud Ride";
     entry.id_key = "../../entry";
     MariachiiConfig cfg;
+    cfg.downloads_explained = true;
     ArtworkService worker(dir, &source);
     cfg.download_artwork = false;
     Finish(worker, library, cfg, false);

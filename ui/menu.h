@@ -25,7 +25,7 @@ struct MenuInput {
     int Y() const { return !!(directions & PadMap::masks[13]) - !!(directions & PadMap::masks[12]); }
 };
 
-enum class MenuAction { None, Play, Refresh, PlayerChanged, RetryArt };
+enum class MenuAction { None, Play, Refresh, PlayerChanged, RetryArt, ClearArtwork, ArtCleared, ArtClearFailed };
 enum class ShelfKind { All, Recent, Most, Never, Genre, Custom };
 enum class TextPurpose { Shelf, RenameShelf, Player, Backup };
 enum class Page {
@@ -39,6 +39,7 @@ enum class Page {
     Songs,
     Overlay,
     Display,
+    ClearArtwork,
     Controls,
     Profile,
     Language,
@@ -64,6 +65,7 @@ enum class Page {
 };
 
 // One state machine for the console, scripted previews and native offscreen tests.
+class ArtworkService;
 class Menu {
 public:
     Menu(GameLibrary& library, MariachiiConfig& cfg, std::string mounts = "/mnt",
@@ -121,6 +123,8 @@ public:
     bool ArtworkReady() const;
     void LoadImages(UiRenderer& renderer);
     void UpdateEvents(UiRenderer& renderer);
+    void UpdateDownloads(UiRenderer& renderer, ArtworkService& artwork);
+    void BeginArtworkClear(ArtworkService& artwork);
     unsigned AvatarTabs() const { return kPermanentGroups + unsigned(cfg_.christmas_gift && christmas_ready_); }
     unsigned AvatarCandidate() const { return candidate_; }
     void ReleaseImages(UiRenderer& renderer, int32_t keep_cover = -1, int wheel = -1, int background = -1);
@@ -183,6 +187,8 @@ private:
     const std::string mounts_;
     std::vector<size_t> order_;
     Page page_ = Page::Browse;
+    bool artwork_paused_ = false;
+    bool notice_drawn_ = false;
     MenuSound sound_ = MenuSound::None;
     int tab_ = 0, index_ = 0, first_ = 0, row_ = 0, focus_ = 0, header_ = 2, action_ = 0;
     int options_origin_ = 0, settings_origin_ = 0;

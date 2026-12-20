@@ -7,7 +7,7 @@ https://sketchfab.com/3d-models/ps5-controller-b7bb9c5102a04cb0b1966c6d02bad7d6
 Licensed under CC BY 4.0
 https://creativecommons.org/licenses/by/4.0/
 Changes include separated meshes, rebuilt materials and markings, adjusted details, articulated controls, recessed stick sockets, lighting and ambient occlusion. Original texture maps omitted.
-Mariachii also removed the rear inscriptions, rebuilt the centre button and its socket, and replaced the face symbols with position dots.
+Mariachii removed the rear inscriptions and rebuilt the centre button and its socket. Alpha 1 used position dots. In Alpha 1.1, the four face buttons carry newly drawn geometric labels that identify the corresponding physical controls. See tools/build_controller_marks.mjs in the source distribution.
 
 Joy-Con 2 and Pro Controller
 Original parametric models for this viewer.

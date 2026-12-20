@@ -16,7 +16,7 @@ work="$root/build/source"
 export CCACHE_DIR="${CCACHE_DIR:-$work/ccache}"
 jobs=${JOBS:-4}
 
-for dir in "$src" "$mesa" "$vulkan" "$src/PS5_PayloadSDK" "$src/PS5_Lichii"; do
+for dir in "$src" "$mesa" "$vulkan" "$src/PS5_PayloadSDK" "$src/PS5_Lichii" "$src/hexkyz-zstd"; do
     if [[ ! -d "$dir" || -L "$dir" ]]; then
         echo "Use this script in a freshly extracted Mariachii-Source.tar.gz. Missing source directory $dir" >&2
         exit 2

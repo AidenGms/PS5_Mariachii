@@ -457,6 +457,53 @@ void MenuPainter::MemoryCard() {
     if (end > 347) Credits(104, 1011, end - 104);
 }
 
+void MenuPainter::DownloadPanel(bool clearing) {
+    const float w = 1140, h = clearing ? 440 : 766, left = 960 - w / 2, top = 540 - h / 2;
+    if (!clearing) {
+        r.DrawGradientRect(0, 0, 1920, 1080, 0, base, Blend(paper, primary, .11f), 2);
+        Bunting(0, 520, 0, 72, 76);
+        Bunting(1400, 1920, 0, 72, 76);
+    }
+    r.DrawShadow(left, top + 18, w, h, 44, H(0x061341, dark ? .36f : .14f), 64);
+    r.DrawRect(left, top, w, h, 44, paper);
+    const float x = left + 68;
+    auto paragraph = [&](float y, const char* line) {
+        Text(960, top + y, line, 28, ink, false, Center, w - 118);
+    };
+    if (clearing) {
+        Icon(Grid, x + 24, top + 78, 46, accent);
+        Text(x + 72, top + 78, words.clear_art, 39, ink, true, Left, w - 213);
+        paragraph(170, words.clear_details);
+        paragraph(226, c.offline ? words.privacy : c.download_artwork ? words.clear_resume : words.online_required);
+    } else {
+        Icon(Hat, x + 36, top + 84, 85, white);
+        Text(x + 94, top + 84, "mariachii", 43, ink, true, Left, 258);
+        const auto lang = SafeInterface(c.interface_language);
+        Shoulder(x + 622, top + 84, "L1", 48);
+        Flag(lang, x + 675, top + 67, 46);
+        Text(x + 743, top + 84, kInterfaceLanguages[lang].native, 22, ink, true, Left, 189);
+        Shoulder(x + 980, top + 84, "R1", 48);
+        r.DrawRect(x, top + 150, w - 136, 1, 0, stroke);
+        Text(960, top + 222, words.auto_downloads, 46, ink, true, Center, w - 124);
+        paragraph(290, words.home_gets);
+        r.DrawRect(620, top + 330, 680, 58, 29, soft);
+        Text(960, top + 359, "Switchbrew     ·     LaunchBox     ·     GitHub", 24, ink, true, Center, 612);
+        paragraph(445, words.provider_data);
+        paragraph(493, words.image_privacy);
+        paragraph(541, words.share_cache);
+        paragraph(589, words.privacy);
+    }
+    const float y = top + h - 87;
+    auto action = [&](float start, bool filled, UiIcon key, const char* name) {
+        const auto fg = filled ? base : ink;
+        r.DrawRect(start, y - 38, 486, 76, 38, filled ? button : soft);
+        r.DrawIcon(key, start + 56, y, 38, fg);
+        Text(start + 265, y, name, 25, fg, true, Center, 352);
+    };
+    action(x, !clearing, clearing ? UiIcon::Triangle : UiIcon::Cross, clearing ? words.clear_art : words.proceed);
+    action(x + 518, clearing, UiIcon::Circle, clearing ? words.cancel : words.offline);
+}
+
 void MenuPainter::BusyPanel() {
     const bool image = m.jobs_.Current() == MenuJobs::Action::Image;
     const float x = image ? 1121 : 707, y = image ? 219 : 479;

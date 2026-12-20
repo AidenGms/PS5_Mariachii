@@ -13,8 +13,10 @@ import subprocess
 import tarfile
 import tempfile
 
+from release_inputs import ReleaseInputs
+from standalone_inputs import ARCHIVES as STANDALONE, standalone_inputs
 from runtime_sources import ARCHIVES, runtime_sources
-from source_notices import OMIT, SourceNotices, restore
+from source_notices import SourceNotices, excluded, restore
 
 ROOT = Path(__file__).resolve().parents[1]
 TOP = "PS5_Mariachii"
@@ -52,10 +54,8 @@ BOOST = "assert config container container_hash core describe intrusive move mp1
 SNAPSHOTS = {
     "boost/1.92.0": ["LICENSE_1_0.txt"] + [f"libs/{lib}/include/**/*" for lib in BOOST.split()],
     "fmt/12.1.0": ["LICENSE", "include/**/*.h", "src/format.cc", "src/os.cc"],
-    "sirit/v1.0.5": ["include/**/*.h", "src/**/*.cpp", "src/**/*.h"],
     "spirv-headers/vulkan-sdk-1.4.341.0": ["LICENSE", "LICENSES/*", "include/spirv/unified1/*.h",
                                              "include/spirv/unified1/spirv.hpp*"],
-    "zbic/11b08f2712264bbed731545085cbd9702096ceb7": ["src/zstd.c", "src/zstd.h", "src/zstd_errors.h"],
     "zstd/33618c8": ["LICENSE", "COPYING", "lib/**/*", "build/cmake/**/*"],
     "opus/a3f0ec02b3": ["AUTHORS", "COPYING", "LICENSE_PLEASE_READ.txt", "CMakeLists.txt", "cmake/**/*",
                        "configure.ac", "Makefile.am", "*.mk", "opus.pc.in", "opus.m4", "include/*.h",
@@ -68,9 +68,7 @@ SNAPSHOTS = {
 SNAPSHOT_DIGESTS = {
     "boost": "a63c61afefdb7ecab2fc14a4e2120885a4477c5095171e17c3ab556eb23d867c",
     "fmt": "fa4c0b23ded400a27a7030a8edcb55afd6db1a287beb33fe8a0f2f8731cc1e28",
-    "sirit": "2c8b12d148dbae1bab67a49490dbeb6af37fb984f15831482c9d33ac124aa316",
     "spirv-headers": "366d6d1021fcc719efc86e6bfd24f5d75c117b5ed5628b0478c281ed6f71ece9",
-    "zbic": "1aff3c918da8697d4d7144a335a6fbe382c2edfdfc6fd1c050ced2db0c028b64",
     "zstd": "76bd16330a2bd0ca45265ec1b012afb1220c54dbeb434d84f8d81df60da46911",
     "opus": "873bb8f7339e551ca185b82a974f6c853c4d3960278fc66ecf03a55c93a03d4a",
 }
@@ -135,6 +133,7 @@ class SourceTar:
         self.digests = []
         self.links = {}
         self.notices = SourceNotices()
+        self.inputs = ReleaseInputs()
 
     def add(self, path, data, mode=0o644):
         if not valid_path(path) or path in self.paths:
@@ -149,6 +148,7 @@ class SourceTar:
             if (not path.startswith("sources/") or not valid_path(target) or
                     not target.startswith(tree) or data.startswith("/")):
                 raise ValueError(f"Unexpected link {path} -> {data}")
+            self.inputs.add(path, data)
             self.links[path] = target
             info.type, info.linkname, info.mode = tarfile.SYMTYPE, data, 0o777
             self.out.addfile(info)
@@ -157,6 +157,7 @@ class SourceTar:
                 ".a", ".o", ".so", ".bin", ".prx", ".profdata", ".profraw", ".ppm", ".mframe",
                 ".rdc", ".lxtrace", ".nup", ".nro", ".spv")):
             raise ValueError(f"Unexpected build product or capture {path}")
+        self.inputs.add(path, data)
         info.mode = 0o755 if mode & 0o111 else 0o644
         info.size = len(data)
         self.out.addfile(info, io.BytesIO(data))
@@ -168,11 +169,13 @@ class SourceTar:
         for required in ("LICENSE", "NOTICE.md", "DOWNLOADS.md", "docs/releasing.md", "tools/prepare-source.sh",
                          "tools/build-ports.sh", "tools/build-media.sh", "tools/package_source.py",
                          "tools/package_release.py", "tools/source_notices.py", "tools/runtime_sources.py",
+                         "tools/standalone_inputs.py", "sources/hexkyz-zstd/build/single_file_libs/combine.py",
                          "tools/build-runtimes.sh", "sources/PS5_PayloadSDK-base/libcxx.sh", "ui/sources/glyphs.svg",
                          "ui/sources/launcher-logo.png"):
             if required not in self.paths:
                 raise ValueError(f"Missing {required}. Check the selected revision.")
         self.notices.finish(self.paths)
+        self.inputs.check()
         self.add("SOURCE.sha256", "".join(sorted(self.digests)).encode())
 
 
@@ -185,7 +188,7 @@ def dependencies(out, root, siblings, downloads):
             if name == "PS5_Lichii" and ("/backend/glsl/" in path or "/backend/glasm/" in path):
                 continue
             destination = f"sources/{name}/{path}"
-            if destination.startswith(OMIT):
+            if excluded(destination):
                 continue
             if destination in out.notices.lines:
                 data = restore(destination, data, out.notices.lines[destination])
@@ -198,6 +201,7 @@ def dependencies(out, root, siblings, downloads):
     for path, data, mode in git_tree(siblings / "PS5_PayloadSDK", BASE_SDK, recipe):
         out.add(f"sources/PS5_PayloadSDK-base/{path}", data, mode)
     runtime_sources(out, downloads)
+    standalone_inputs(out, downloads)
 
     cpm = siblings / "PS5_Lichii/.cache/cpm"
     for package, patterns in SNAPSHOTS.items():
@@ -207,8 +211,6 @@ def dependencies(out, root, siblings, downloads):
             if not f.is_file() or f.is_symlink() or not f.resolve().is_relative_to(src.resolve()):
                 raise ValueError(f"Unexpected dependency entry {f}")
             data = f.read_bytes()
-            if package.startswith("sirit/") and data and b"3-Clause BSD License" not in data[:512]:
-                raise ValueError(f"Check the license of {f}")
             digest.update(str(f.relative_to(src)).encode() + b"\0" + hashlib.sha256(data).digest())
             out.add(f"sources/PS5_Lichii/.cache/cpm/{f.relative_to(cpm)}", data, f.stat().st_mode)
         if digest.hexdigest() != SNAPSHOT_DIGESTS[package.split("/")[0]]:
@@ -254,10 +256,12 @@ def write_source(destination, root, project, revision, siblings, downloads):
                 versions.extend(SNAPSHOTS)
                 versions.append("Mariachii exporter (2026-12-19) generalizes example host addresses and local paths.")
                 versions.append("Mariachii exporter (2026-12-20) restores PS5_Lichii credits listed in LICENSES/Lichii-history.txt.")
-                versions.append("Unused VPE22 ASIC, RKNPU and RPC service headers are excluded.")
+                versions.append("The PS5 build omits the three Gallium-only AMD processing libraries, unused DRM interfaces and legacy RPC services.")
                 versions.extend(f"LLVM runtime subset from llvm-project-{v}.src.tar.xz (SHA-256 {h})"
                                 for v, h in ARCHIVES.items())
-                versions.append("ZBIC subset includes only src/zstd.c, src/zstd.h and src/zstd_errors.h.")
+                versions.extend(f"{name} {rev} (archive SHA-256 {digest})"
+                                for name, (rev, digest) in STANDALONE.items())
+                versions.append("sirit uses the v1.0.5 include layout. The format-specific Zstandard source is built from hexkyz/zstd.")
                 versions.append("See NOTICE.md for credits, file-specific terms and relinking.")
                 out.add("SOURCE-INPUTS.txt", ("\n".join(versions) + "\n").encode())
                 out.finish()

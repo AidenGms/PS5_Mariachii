@@ -2,11 +2,13 @@
 
 [Français](#français)
 
-**Home can make requests on its first visit.** Downloads start enabled. You can browse local software and play offline.
+**Alpha 1.1 waits for your choice before Home makes a request.** Downloads are enabled by default for each new player. Home and local play work offline.
 
 ## Start offline
 
-Before opening Mariachii for the first time, create an empty file named `offline.mode` in `/data/mariachii/` on the console. The full path is `/data/mariachii/offline.mode`. Alternatively, start disconnected and turn on **Settings → Graphics & Display → Offline mode** before reconnecting.
+When a profile first opens Home with downloads enabled, use **L1/R1** to read the notice in another language. **Cross** continues with that player’s existing settings. Enabled services can start immediately. **Circle** chooses **Offline mode** for the console. This notice also appears when an older profile first uses online features in Alpha 1.1.
+
+To keep Home offline before anyone opens it, create an empty file named `/data/mariachii/offline.mode` on the console. You can change the setting later under **Settings → Graphics & Display**. On older builds, set the file before launch or start disconnected.
 
 - **Offline mode** pauses Home downloads for everyone on the console. It keeps the saved preferences for each player. Turning it off can resume downloads immediately.
 - **Download names & artwork** and **Download events** are separate switches for each player in the same menu. A new player starts with both enabled.
@@ -40,17 +42,25 @@ These paths are under `/data/mariachii/`. Keep your own data private. Only use s
 
 Treat the data folder and your USB exports as private. Avoid uploading the whole folder with a support request. Offline mode stops new downloads and leaves local data in place.
 
-To clear shared artwork, pause downloads for everyone, close Mariachii and remove **only** the `artwork/` cache. It can refill when you go back online. Never clear the entire data folder to reset artwork. Separate your saves and backups first. The same caution applies to package and graphics caches. Clearing them can slow the next start. You may need separate permission to publish images, logs or recordings.
+### Clear shared artwork
+
+1. Open **Settings → Graphics & Display**. To prevent future downloads, first turn on **Offline mode** for everyone.
+2. Select **Clear artwork cache** and press **Cross**. Press **Triangle** to confirm or **Circle** to cancel.
+3. Home stops the artwork worker and removes its downloaded names, catalog indexes and images for **all profiles**. Saves, backups, event files and embedded artwork stay in place. This cannot erase a provider’s logs.
+
+Clearing the cache pauses automatic artwork fetching for this Home visit. With downloads enabled, reopening Home, switching players, re-enabling artwork or explicitly retrying can refill the cache. Avoid deleting the whole data folder. Back up your saves before managing local data. Publishing images, logs or recordings may require separate permission.
 
 For questions about Mariachii’s requests or attribution, contact [Mihawk](https://x.com/Mihawk9_9). Identify the service, file and app version. Please omit private files and personal details.
 
 ## Français
 
-**L’accueil peut se connecter dès la première ouverture.** Les téléchargements sont activés par défaut. Vous pouvez consulter votre bibliothèque locale et jouer hors ligne.
+**Dans Alpha 1.1, l’accueil attend votre choix avant toute demande.** Les téléchargements sont activés par défaut pour chaque nouveau profil. Vous pouvez consulter votre bibliothèque locale et jouer hors ligne.
 
 ### Démarrer hors ligne
 
-Avant la première ouverture, créez un fichier vide nommé `offline.mode` dans `/data/mariachii/` sur la console. Le chemin complet est `/data/mariachii/offline.mode`. Vous pouvez aussi ouvrir l’application sans connexion, puis activer **Paramètres → Graphismes et affichage → Mode hors ligne** avant de vous reconnecter.
+À la première ouverture de l’accueil avec les téléchargements activés, utilisez **L1/R1** pour lire l’avis dans une autre langue. **Croix** conserve les choix du profil. Les services activés peuvent se connecter immédiatement. **Cercle** active le **mode hors ligne** pour toute la console. L’avis s’affiche aussi pour les profils existants lors de leur première utilisation en ligne avec Alpha 1.1.
+
+Pour rester hors ligne dès le démarrage, créez un fichier vide nommé `/data/mariachii/offline.mode` sur la console. Vous pourrez changer ce réglage dans **Paramètres → Graphismes et affichage → Mode hors ligne**. Avec une version antérieure, créez le fichier avant le lancement ou déconnectez la console.
 
 - Le **mode hors ligne** suspend les téléchargements de l’accueil pour tout le monde sans modifier les préférences de chaque profil. Si vous le désactivez, les téléchargements peuvent reprendre immédiatement.
 - **Télécharger titres et images** et **Télécharger les événements** sont deux options distinctes dans ce menu. Elles sont activées par défaut pour chaque nouveau profil.
@@ -84,6 +94,12 @@ Les chemins suivants se trouvent dans `/data/mariachii/`. Gardez vos données pr
 
 Gardez le dossier des données et vos fichiers exportés sur clé USB privés. Si vous demandez de l’aide, évitez de transmettre le dossier au complet. Le mode hors ligne arrête les nouveaux téléchargements et conserve les données locales.
 
-Pour effacer les images partagées, activez le mode hors ligne, fermez Mariachii et supprimez **uniquement** le cache `artwork/`. Celui-ci peut se remplir de nouveau à la prochaine connexion. Ne supprimez jamais le dossier de données au complet pour réinitialiser les images. Mettez vos sauvegardes et vos copies de récupération à l’abri. Prenez les mêmes précautions pour les caches des logiciels et des graphismes. Les vider peut ralentir le prochain démarrage. La publication d’images, de journaux ou d’enregistrements peut nécessiter une autorisation distincte.
+### Vider le cache des images
+
+1. Ouvrez **Paramètres → Graphismes et affichage**. Pour empêcher de nouveaux téléchargements, activez d’abord le **mode hors ligne** pour tous les profils.
+2. Sélectionnez **Vider le cache des images** et appuyez sur **Croix**. Confirmez avec **Triangle** ou annulez avec **Cercle**.
+3. L’accueil arrête les transferts d’illustrations et efface les titres, les index et les images téléchargés pour **tous les profils**. Les sauvegardes, les copies de récupération, les événements et les images intégrées restent en place. Cette action ne peut pas effacer les journaux des fournisseurs.
+
+Les téléchargements automatiques d’images sont suspendus pour cette visite. S’ils restent activés, ils peuvent reprendre au retour à l’accueil, au changement de profil, à la réactivation des images ou à la demande de l’utilisateur. Conservez le dossier de données et faites une copie de vos sauvegardes avant toute autre intervention. La publication d’images, de journaux ou d’enregistrements peut nécessiter une autorisation distincte.
 
 Pour toute question sur les connexions ou les crédits de Mariachii, contactez [Mihawk](https://x.com/Mihawk9_9). Indiquez le service, le fichier et la version de l’application. N’envoyez aucun fichier privé ni renseignement personnel.

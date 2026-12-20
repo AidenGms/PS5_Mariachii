@@ -79,6 +79,7 @@ void TestRelocation() {
     const auto* invalid = library.FindShortcut("invalid.nup");
     Require(invalid && !invalid->ready_to_launch && invalid->issue == LibraryIssue::InvalidPackage,
             "a shortcut to an invalid package retains its diagnostic");
+    cfg.downloads_explained = true;
     Menu missing(library, cfg);
     missing.Explain({invalid->source_path, invalid->issue});
     Require(missing.Current() == Page::Options && missing.Selected() == invalid,
@@ -234,7 +235,7 @@ void TestExperience(Surface& surface, ui::UiRenderer& renderer) {
         g.program_id = 100 + i;
         g.SetTitle(names[i]);
         g.ready_to_launch = true;
-        g.cover_path = i ? "" : "ui/assets/sky.png";
+        g.cover_path = i ? "" : "ui/assets/flags.png";
         g.background_path = g.cover_path;
         g.details = {"Atelier Alba", "2026", i == 0 ? "Adventure / Exploration" : "Puzzle", "2026-05-18", "2",
             "Ride the last tram into the hills and follow a trail of paper flowers. Each stop opens a different "
@@ -252,6 +253,7 @@ void TestExperience(Surface& surface, ui::UiRenderer& renderer) {
     cfg.last_played = lib.Entries().front().id_key;
     cfg.ToggleFavorite(cfg.last_played);
     cfg.Remember(cfg.last_played);
+    cfg.downloads_explained = true;
     Menu menu(lib, cfg);
     Require(cfg.IsFavorite(initial) && cfg.Rank(initial) == 0, "old library keys migrate on first open");
     menu.LoadImages(renderer);
@@ -438,7 +440,7 @@ void TestExperience(Surface& surface, ui::UiRenderer& renderer) {
     fs::create_directories(options);
     const std::string filename = "bbbbbbbb-0000-0000-0000-cccccccccccc.png";
     const auto local = options + "/option-" + filename + ".png";
-    fs::copy_file("ui/assets/sky.png", local);
+    fs::copy_file("ui/assets/flags.png", local);
     for (auto& t : lib.Entries()) if (t.Identity() == initial) t.background_choices = {filename};
     cfg.offline = true;
     press({15});
@@ -488,7 +490,7 @@ void TestExperience(Surface& surface, ui::UiRenderer& renderer) {
     press({14});
     shot(Page::Studio, "pro_oro");
     press({5});
-    press({1, 1, 12, 0, 12, 0});
+    press({1, 1, 12, 0, 12, 12, 0});
     Require(cfg.offline && fs::exists(cfg.data_root + "/offline.mode"), "offline preference persists");
     shot(Page::Display, "offline");
     press({1, 1, 9, 12, 12, 12, 0, 0, 13, 0, 13, 0});

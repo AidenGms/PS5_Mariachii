@@ -13,7 +13,8 @@ BUILD		:=	build
 SOURCES		:=	source
 DATA		:=	data
 INCLUDES	:=	include
-ICON		:=	icon.jpg
+# Optional, publisher-supplied JPEG.
+ICON		?=
 
 APP_TITLE	:=	Mariachii 60FPS Benchmark
 APP_AUTHOR	:=	Mariachii Open-Source Project
@@ -60,10 +61,10 @@ export INCLUDE	:=	$(foreach dir,$(INCLUDES),-I$(CURDIR)/$(dir)) \
 					-I$(CURDIR)/$(BUILD)
 export LIBPATHS	:=	$(foreach dir,$(LIBDIRS),-L$(dir)/lib)
 
-export APP_ICON := $(TOPDIR)/$(ICON)
-
+ifneq ($(strip $(ICON)),)
 ifeq ($(strip $(NO_ICON)),)
-	export NROFLAGS += --icon=$(APP_ICON)
+	export NROFLAGS += --icon=$(abspath $(ICON))
+endif
 endif
 
 ifeq ($(strip $(NO_NACP)),)

@@ -54,8 +54,10 @@ LaunchSelection Preview(GameLibrary& lib, UiRenderer& renderer, MenuAudio& audio
                         FrontendMode mode) {
     const bool launch = mode == FrontendMode::TestLaunch;
     const bool test_art = mode == FrontendMode::TestArtwork;
+    // Automated input must never accept a new player's disclosure.
+    if (!cfg.downloads_explained) cfg.offline = true;
     const bool motion = mode == FrontendMode::TestMotion;
-    ArtworkService artwork;
+    ArtworkService artwork(cfg.data_root + "/artwork");
     cfg.start_page = 0;
     cfg.SetTheme(0);
     if (motion) {
@@ -627,7 +629,7 @@ LaunchSelection MariachiiFrontend::Run(gpu::VkContext* vk, UiRenderer* ren, Mari
         mode == FrontendMode::TestArtwork || mode == FrontendMode::TestMotion)
         return Preview(library, *ren, *audio, cfg, mode);
 #endif
-    ArtworkService artwork;
+    ArtworkService artwork(cfg.data_root + "/artwork");
     if (once) cfg.start_page = 0;
     Menu menu(library, cfg);
     cfg.start_page = start_page;
@@ -635,7 +637,8 @@ LaunchSelection MariachiiFrontend::Run(gpu::VkContext* vk, UiRenderer* ren, Mari
     menu.LoadImages(*ren);
     menu.LoadDiary();
     const bool welcome = !error && !initial_toast && !library.Entries().empty();
-    if (welcome) {
+    bool intro_pending = welcome && cfg.NeedsDownloadNotice();
+    if (welcome && !intro_pending) {
         menu.StartIntro();
         audio->Update(cfg, MenuSound::Startup);
     }
@@ -655,12 +658,21 @@ LaunchSelection MariachiiFrontend::Run(gpu::VkContext* vk, UiRenderer* ren, Mari
         const float seconds = static_cast<float>(now - start) * 1e-9f;
         auto input = PollPad(now);
         const auto action = menu.Step(input, seconds);
-        audio->Update(cfg, menu.Sound(), menu.PlayingSong());
+        if (intro_pending && !cfg.NeedsDownloadNotice()) {
+            intro_pending = false;
+            menu.StartIntro(seconds);
+            audio->Update(cfg, MenuSound::Startup);
+        } else {
+            audio->Update(cfg, menu.Sound(), menu.PlayingSong());
+        }
         if (menu.Sound() != MenuSound::None && cfg.music && !audio->Available(menu.PlayingSong()))
             menu.Notify("Song unavailable");
         if (action == MenuAction::RetryArt) {
             artwork.Stop();
-        } else if (action == MenuAction::Refresh || action == MenuAction::PlayerChanged) {
+        } else if (action == MenuAction::ClearArtwork) {
+            menu.BeginArtworkClear(artwork);
+        } else if (action == MenuAction::Refresh || action == MenuAction::PlayerChanged ||
+                   action == MenuAction::ArtCleared || action == MenuAction::ArtClearFailed) {
             artwork.Stop();
             menu.ReleaseImages(*ren);
             library.Scan(cfg);
@@ -668,6 +680,8 @@ LaunchSelection MariachiiFrontend::Run(gpu::VkContext* vk, UiRenderer* ren, Mari
                 menu.ResetProfile();
                 save_at = 0;
             } else menu.Reload();
+            if (action == MenuAction::ArtCleared) menu.Notify(Words(cfg.interface_language).art_cleared);
+            if (action == MenuAction::ArtClearFailed) menu.Notify(Words(cfg.interface_language).art_clear_failed);
             menu.LoadImages(*ren);
         } else if (action == MenuAction::Play && menu.Selected()) {
             struct stat st{};
@@ -675,11 +689,7 @@ LaunchSelection MariachiiFrontend::Run(gpu::VkContext* vk, UiRenderer* ren, Mari
             else menu.StartLaunch(seconds);
         }
         // Keep the selection stable until the transition completes or Circle cancels it.
-        if (!menu.Launching() && cfg.profile_ready) {
-            menu.UpdateEvents(*ren);
-            const bool changed = artwork.Update(library, cfg, menu.ArtworkTarget(), menu.Current() == Page::Language);
-            menu.UpdateArtwork(changed, artwork.Progress());
-        }
+        menu.UpdateDownloads(*ren, artwork);
         // Coalesce repeats from volume, color and other sliders. No menu writes during gameplay.
         if (menu.Changed() && menu.Current() != Page::Themes) {
             if (!save_at || input.pressed || input.directions) save_at = now + 400'000'000ull;

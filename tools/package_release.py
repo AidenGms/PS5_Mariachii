@@ -11,10 +11,12 @@ import subprocess
 import tarfile
 import tempfile
 
-from package_homebrew import ARCHIVE, TITLE
-from package_source import TOP
+from package_homebrew import ARCHIVE, MEMBERS, RUNTIME, SOURCES, TITLE
+from package_source import DOWNLOADS, TOP
+from release_inputs import check_release_tree
 from runtime_sources import BUILTIN_FILES, check_runtime_sources
 from source_notices import check_source_tree
+from standalone_inputs import check_standalone_build
 
 # Review the source path and binary notices when the linker starts using a new library.
 LIBRARIES = set("""avcodec avutil bz2 c++ c++abi clang_rt.builtins-x86_64 curl dav1d expat
@@ -78,6 +80,21 @@ def check_recording_paths(executable):
             raise ValueError(f"Developer recording path in public executable: {name.decode()}")
 
 
+def check_staged_inputs(root):
+    # Source-backed entries have already been verified against the extracted
+    # archive. The rest come from the link or the source preparation steps.
+    generated = {
+        "ui/ca-bundle.crt": DOWNLOADS["curl-ca-bundle-50e4b600ae53.crt"],
+        "ui/LICENSE-artwork-tools.txt": "84eb9ae4a76a57e8e3097488181318fc14ee440bbcdada2b6ba7ca5e204047ba",
+        "sce_module/libc.prx": (root / "sources/PS5_Vulkan/runtime/libc.prx.sha256").read_text().split()[0],
+    }
+    if set(RUNTIME) != generated.keys() | {"eboot.bin"} or set(MEMBERS) != SOURCES.keys() | set(RUNTIME):
+        raise ValueError("Review the new runtime entries and their corresponding source")
+    for name, digest in generated.items():
+        if hashlib.sha256((root / "dist" / TITLE / name).read_bytes()).hexdigest() != digest:
+            raise ValueError(f"Review generated release file {name}")
+
+
 def check_public_build(root):
     build = root / "build/ps5-public"
     settings = (build / "CMakeCache.txt").read_text().splitlines()
@@ -87,6 +104,8 @@ def check_public_build(root):
     check_link_map(link_map)
     check_media(root, settings, link_map)
     check_runtime_link(link_map)
+    check_standalone_build(root)
+    check_staged_inputs(root)
     binary = build / "bin/mariachii-ps5"
     symbols = subprocess.check_output(["llvm-nm", "-C", binary])
     if b"DebugServer::Start(" in symbols:
@@ -120,6 +139,7 @@ def package(source, dest, sdk_archive, jobs):
             subprocess.run(argv, cwd=root, env=env, check=True)
 
         run("sha256sum", "--check", "--quiet", "SOURCE.sha256")
+        check_release_tree(root)
         check_source_tree(root)
         check_runtime_sources(root)
         if sdk_archive:

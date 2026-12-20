@@ -9,10 +9,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 from package_release import (LIBRARIES, MEDIA, RUNTIME_LIBS, check_link_map, check_media,
-                             check_recording_paths, check_runtime_link)
+                             check_recording_paths, check_runtime_link, check_staged_inputs)
 from package_source import SourceTar, project_file
 from runtime_sources import BUILTINS, BUILTIN_FILES, RUNTIMES, check_runtime_sources, selected
-from source_notices import LEDGER, OMIT, SHADER, credits, restore
+from source_notices import BASE_SDK_ONLY, FREEBSD, LEDGER, OMIT, SHADER, UAPI, credits, restore
+from standalone_inputs import (ARCHIVES, SIRIT_ROOT, ZSTD_ROOT, check_standalone_build,
+                               selected as standalone_file, standalone_inputs)
+from release_inputs import MANIFEST, RECORD_HEADER, ReleaseInputs, read_manifest
 
 
 class SourcePackageTest(unittest.TestCase):
@@ -82,13 +85,108 @@ class SourcePackageTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changed PS5_Lichii"):
             self.out.notices.finish(self.out.paths | {SHADER, LEDGER})
 
+    def test_base_sdk_headers(self):
+        for path in BASE_SDK_ONLY:
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "Excluded source"):
+                self.out.add(path, b"duplicate SDK header")
+        for name in ("machine/param.h", "pthread.h", "sys/_pthreadtypes.h", "sys/sched.h",
+                     "x86/_align.h", "x86/_stdint.h", "x86/_types.h", "machine/floatingpoint.h"):
+            self.out.add(FREEBSD + name, b"required header")
+        for name, target in (("sched.h", "sys/sched.h"), ("floatingpoint.h", "machine/floatingpoint.h")):
+            self.out.add(FREEBSD + name, target)
+
     def test_omitted_driver_files(self):
         for name in ("default", "mask", "offset", "shift", "other"):
             with self.assertRaisesRegex(ValueError, "Excluded source"):
                 self.out.add(OMIT[0] + f"chip_{name}.h", b"header")
-        for name in (OMIT[1], OMIT[2] + "nis_cache.h"):
+        for path in OMIT:
             with self.assertRaisesRegex(ValueError, "Excluded source"):
-                self.out.add(name, b"header")
+                self.out.add(path + "unneeded.h", b"header")
+        for name in ("rknpu_ioctl.h", "d3dkmthk.h", "pvr_drm.h", "tegra_drm.h", "new/other.h"):
+            with self.assertRaisesRegex(ValueError, "Excluded source"):
+                self.out.add(UAPI + name, b"header")
+        for name in ("drm.h", "drm_mode.h", "drm_fourcc.h"):
+            self.out.add(UAPI + name, b"interface")
+
+    def test_original_editable_inputs(self):
+        self.assertTrue(standalone_file("eden-emulator/sirit", "LICENSE.txt"))
+        self.assertTrue(standalone_file("eden-emulator/sirit", "src/code.cpp"))
+        self.assertFalse(standalone_file("eden-emulator/sirit", "tests/code.cpp"))
+        for name in ("LICENSE", "COPYING", "lib/common/debug.c", "lib/decompress/zstd_decompress.c",
+                     "lib/legacy/zstd_legacy.h", "build/single_file_libs/combine.py"):
+            self.assertTrue(standalone_file("hexkyz/zstd", name))
+        for name in ("build/single_file_libs/zstd.c", "lib/legacy/zstd_v01.c", "lib/common/stray.o"):
+            self.assertFalse(standalone_file("hexkyz/zstd", name))
+        with tempfile.TemporaryDirectory() as d:
+            for repo, (rev, _) in ARCHIVES.items():
+                name = f"{repo.split('/')[1]}-{rev}.tar.gz"
+                (Path(d) / name).write_bytes(b"unverified source")
+                with patch.dict(ARCHIVES, {repo: ARCHIVES[repo]}, clear=True):
+                    with self.assertRaisesRegex(ValueError, "Unexpected archive"):
+                        standalone_inputs(self.out, Path(d))
+
+    def test_adapter_source_and_license(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            combined = root / "build/ps5-public/hexkyz-zstd/zstd.c"
+            combined.parent.mkdir(parents=True)
+            combined.write_bytes(b"unexpected code")
+            with self.assertRaisesRegex(ValueError, "Zstandard"):
+                check_standalone_build(root)
+            (root / "LICENSES").mkdir()
+            for path, notice in ((SIRIT_ROOT + "/LICENSE.txt", "BSD-3-Clause"), (ZSTD_ROOT + "/LICENSE", "Zstandard")):
+                source = root / path
+                source.parent.mkdir(parents=True)
+                source.write_text(notice)
+                (root / "LICENSES" / (notice + ".txt")).write_text("Original " + notice + "\n")
+            with patch("standalone_inputs.ZSTD_OUTPUT", sha256(combined.read_bytes()).hexdigest()):
+                check_standalone_build(root)
+                (root / "LICENSES/BSD-3-Clause.txt").write_bytes(b"incomplete")
+                with self.assertRaisesRegex(ValueError, "Missing upstream"):
+                    check_standalone_build(root)
+
+    def test_release_inventory(self):
+        files = {"sources/lib/math.c": b"math", "sources/lib/alias": "math.c",
+                 "ui/assets/cover.png": b"image", "LICENSES/example.txt": b"notice", "ui/app.cpp": b"app"}
+
+        def inventory(entries):
+            review = ReleaseInputs()
+            for name, data in entries.items():
+                review.add(name, data)
+            return review
+
+        records = inventory(files).records()
+        lines = [RECORD_HEADER] + [f"{g}\t{n}\t{h}" for g, (n, h) in records.items()]
+        files[MANIFEST] = "\n".join(lines).encode()
+        inventory(files).check()
+        inventory({**files, "ui/app.cpp": b"edited local code"}).check()
+        for name in ("sources/lib/math.c", "sources/lib/alias", "ui/assets/cover.png", "LICENSES/example.txt",
+                     "sources/new/LICENSE", "ui/assets/new.ogg", "vendor/new.h", "engine/model.fgw"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "Review sources"):
+                inventory({**files, name: b"changed"}).check()
+        del files["ui/assets/cover.png"]
+        with self.assertRaisesRegex(ValueError, "missing"):
+            inventory(files).check()
+        for malformed in (b"", RECORD_HEADER.encode(), files[MANIFEST] + b"\n" + lines[-1].encode()):
+            with self.assertRaises(ValueError):
+                read_manifest(malformed)
+        with self.assertRaisesRegex(ValueError, "Binary data"):
+            inventory({"ui/app.cpp": b"\0"})
+
+    def test_unreviewed_runtime(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            module = root / "sources/PS5_Vulkan/runtime/libc.prx.sha256"
+            module.parent.mkdir(parents=True)
+            module.write_text("0" * 64 + " *libc.prx")
+            with patch("package_release.RUNTIME", ("unreviewed.bin",)):
+                with self.assertRaisesRegex(ValueError, "runtime entries"):
+                    check_staged_inputs(root)
+            bad = root / "dist/PPSA99021/ui/ca-bundle.crt"
+            bad.parent.mkdir(parents=True)
+            bad.write_text("unexpected")
+            with self.assertRaisesRegex(ValueError, "ca-bundle"):
+                check_staged_inputs(root)
 
     def test_link_map(self):
         example = "\n".join(f"  /tmp/lib{name}.a(file.o)" for name in LIBRARIES)

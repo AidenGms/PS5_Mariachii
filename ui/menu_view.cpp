@@ -307,6 +307,7 @@ private:
     void RewardPanel();
     void MemoryCard();
     void BusyPanel();
+    void DownloadPanel(bool clearing);
     void MorePanels();
     void Scroller(float x, float y, float h, int first, int amount, int count);
     void Toast();
@@ -870,7 +871,7 @@ void MenuPainter::SettingsPanel() {
                 words.time_hint,
                 c.offline ? words.privacy : words.events_hint,
                 c.offline ? words.privacy : words.download_hint,
-                words.privacy};
+                words.privacy, words.clear_details};
             note = hints[m.row_];
             break;
         }
@@ -943,6 +944,7 @@ void MenuPainter::SettingsPanel() {
         row(4, words.download_events, Star, "", c.download_events && !c.offline);
         row(5, words.download, Sparkle, "", c.download_artwork && !c.offline);
         row(6, words.offline, Muted, "", c.offline);
+        row(7, words.clear_art, Grid);
     } else if (m.page_ == Page::Controls) {
         row(0, words.explore, Pad, ModelName(m.view_.model));
         row(1, words.mapping, Sliders);
@@ -1401,6 +1403,11 @@ void MenuPainter::Toast() {
 
 void MenuPainter::Draw() {
     r.BeginBuild();
+    if (c.NeedsDownloadNotice()) {
+        m.notice_drawn_ = true;
+        DownloadPanel(false);
+        return;
+    }
     if (m.InStudio()) Studio();
     else if (m.page_ == Page::Options) Details();
     else if (m.page_ == Page::Memories) MemoryCard();
@@ -1428,7 +1435,8 @@ void MenuPainter::Draw() {
             r.BlurBackdrop();
             r.DrawRect(0, 0, 1920, 1080, 0, H(0x0b1b34, dark ? .57f : .25f));
             const auto mark = r.Mark();
-            if (m.page_ == Page::Language) LanguagePanel();
+            if (m.page_ == Page::ClearArtwork) DownloadPanel(true);
+            else if (m.page_ == Page::Language) LanguagePanel();
             else if (m.page_ == Page::Profile) ProfilePanel();
             else if (m.page_ == Page::Search || m.page_ == Page::Rename || m.page_ == Page::NewName) KeyboardPanel();
             else if (m.page_ >= Page::Shelves) MorePanels();
@@ -1457,7 +1465,7 @@ void Menu::Draw(UiRenderer& renderer, float now) {
             renderer.PrepareTitles(library_, cfg_.interface_language, page_ == Page::Language);
             font_dirty_ = false;
         }
-        VisibleImages(renderer);
+        if (jobs_.Current() != MenuJobs::Action::ClearArtwork) VisibleImages(renderer);
     }
     MenuPainter(*this, renderer).Draw();
 }

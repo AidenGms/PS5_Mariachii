@@ -9,6 +9,7 @@
 
 <p align="center">
   <a href="README.md" lang="en">English</a> &nbsp;·&nbsp;
+  <a href="docs/releases/alpha-1.1.md#français">Notes de la version Alpha 1.1</a> &nbsp;·&nbsp;
   <a href="#installation">Installation</a> &nbsp;·&nbsp;
   <a href="DOWNLOADS.md#français">Téléchargements et données</a> &nbsp;·&nbsp;
   <a href="#licences-et-crédits">Licences et crédits</a>
@@ -35,7 +36,7 @@ Le moteur répartit les commandes graphiques entre quatre tâches parallèles et
 
 Il vous faut une PS5 ou une PS5 Pro déjà configurée pour les applications maison. Vérifiez les conditions applicables à votre console et à vos logiciels. Mariachii ne modifie pas la configuration du logiciel système et ne vous accorde aucune autorisation de la part du fabricant.
 
-**Avant la première ouverture**, consultez le [guide sur les téléchargements et les données locales](DOWNLOADS.md#français). Les téléchargements sont activés par défaut. Pour démarrer hors ligne, créez d’abord un fichier vide nommé `/data/mariachii/offline.mode` sur la console.
+**Au premier accès de chaque profil à l’accueil**, appuyez sur **Croix** pour continuer avec les téléchargements automatiques ou sur **Cercle** pour rester hors ligne pour tous les profils. Utilisez **L1/R1** pour lire l’avis dans une autre langue avant toute connexion. Consultez le [guide sur les téléchargements et les données locales](DOWNLOADS.md#français).
 
 1. Extrayez `PPSA99021.zip` et copiez tout le dossier `PPSA99021` dans `/data/homebrew/`.
 2. Placez vos applications maison `.nro` ou vos paquets `.nup` non chiffrés et compatibles dans `/data/mariachii/roms/` sur la console ou dans `mariachii/roms/` à la racine d’une clé USB. Un paquet peut combiner automatiquement des fichiers de base, des mises à jour et du contenu supplémentaire. Mariachii ne vérifie pas les achats et ne confère aucun droit d’accès.
@@ -49,6 +50,7 @@ Les sauvegardes restent sur la console, même avec une clé USB. Le premier prof
 - **Paramètres → Manettes** permet d’examiner la manette en 3D, de tester les commandes et de réattribuer les touches du jeu. Les commandes des menus restent les mêmes.
 - **Graphismes et affichage** permet de régler la synchronisation verticale. **Suivi des performances** affiche la cadence et la préparation des programmes graphiques en mode **Complet**.
 - **Paramètres → Graphismes et affichage → Mode hors ligne** suspend les téléchargements pour tous les profils. Les options **Télécharger titres et images** et **Télécharger les événements** sont propres à chaque profil.
+- **Vider le cache des images** dans le même menu efface les titres et les images téléchargés pour tout le monde. Activez le mode hors ligne avant de le vider pour éviter de nouveaux téléchargements.
 
 La bibliothèque lit les renseignements intégrés au logiciel et complète les noms à partir du catalogue local. Les téléchargements peuvent faire appel à Switchbrew, à LaunchBox et à GitHub Pages. Ces services peuvent voir votre adresse IP et les fichiers demandés. Une image peut révéler un titre de votre bibliothèque. Les sauvegardes et chemins locaux ne sont pas envoyés par le client de téléchargement.
 
@@ -60,7 +62,7 @@ Pour du code ou des illustrations provenant d’un autre projet, indiquez la ver
 
 ## Licences et crédits
 
-Mariachii est distribué sous la [licence publique générale GNU, version 3](LICENSE), sans garantie dans la mesure permise par la loi. Vous pouvez le modifier et le redistribuer selon cette licence. Les composants et les éléments visuels de tiers conservent leurs [propres conditions](NOTICE.md).
+Mariachii est distribué sous la [licence publique générale GNU, version 3](LICENSE), sans garantie dans la mesure permise par la loi. Vous pouvez le modifier et le redistribuer selon cette licence. Les composants et les éléments visuels de tiers conservent leurs [propres conditions](NOTICE.md). Consultez la [provenance des composants](docs/component-origins.md) pour connaître les sources et les modifications.
 
 Mariachii utilise [FFmpeg](https://ffmpeg.org/), © 2000–2026 les développeurs de FFmpeg, sous [licence GNU LGPL 2.1 ou ultérieure](LICENSES/LGPL-2.1.txt). Téléchargez `Mariachii-Source.tar.gz` et `SHA256SUMS` sur la même [page de version](https://github.com/mihawk-99/PS5_Mariachii/releases) que le fichier ZIP. L’archive contient les sources et le [guide de compilation et de réédition des liens](docs/releasing.md). Dans **À propos de Mariachii**, appuyez sur **Carré** pour voir les licences.
 
@@ -70,6 +72,6 @@ Les marques appartiennent à leurs titulaires respectifs. Mariachii est indépen
 
 Mentions des auteurs dans leur version originale en anglais
 
-This product includes software developed by Chris Provenzano. This product includes software developed by HD Associates, Inc and Jukka Antero Ukkonen.
+This product includes software developed by the University of California, Berkeley and its contributors. This product includes software developed by the NetBSD Foundation, Inc. and its contributors. This product includes software developed by Chris Provenzano. This product includes software developed by HD Associates, Inc and Jukka Antero Ukkonen.
 
 <p align="center"><img src="docs/artwork/tram-line.svg" width="100%" alt=""></p>

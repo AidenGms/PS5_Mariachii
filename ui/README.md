@@ -75,7 +75,9 @@ Home first checks the application's embedded names, including compressed languag
 
 Home can also fill a missing translation when the full public name or package title matches exactly one work in the offline catalog. This comparison keeps edition words and never assigns an application ID. When a translation is unavailable, Home tries a related language variant, then the original or public name. A filename is only a last-resort display label. It never supplies a catalog query.
 
-**Settings → Graphics & Display → Download names & artwork** is on by default for new profiles. Mariachii remembers each player’s choice. Turn it off to use only embedded data, the offline catalog and previously cached results. **Offline mode** pauses all Home downloads across profiles. To start offline before Home opens, create an empty `/data/mariachii/offline.mode` file. Read the [download and storage guide](../DOWNLOADS.md) before first use. Changing the interface language uses the names already available on the console.
+At the first online visit per profile, Home explains automatic downloads in the selected interface language. Press **L1/R1** to switch languages before any request, **Cross** to continue or **Circle** to stay offline for every profile. A pre-existing `/data/mariachii/offline.mode` file also keeps Home offline.
+
+**Settings → Graphics & Display → Download names & artwork** is on by default for new profiles. Turn it off to use embedded names, the offline catalog and saved results. **Clear artwork cache** removes shared downloaded names and images after a separate Triangle confirmation. Use **Offline mode** first to keep Home from downloading them again. See [Downloads and local data](../DOWNLOADS.md).
 
 Home stores the following indexes under `/data/mariachii/artwork/` when downloads are enabled.
 

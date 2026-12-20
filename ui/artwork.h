@@ -35,6 +35,8 @@ public:
     ArtworkService& operator=(const ArtworkService&) = delete;
 
     // The frontend alone owns and changes the library. The worker sees copies.
+    // Join the worker and any image readers first. Only managed cache files are removed.
+    static bool ClearCache(const std::string& dir);
     static void ResolveCached(TitleEntry& entry, const std::string& dir);
     static void ResolveChoice(TitleEntry& entry, const MariachiiConfig& cfg);
     static std::string Variant(const std::string& dir, const std::string& file, bool download,

@@ -134,6 +134,7 @@ bool CheckPages(GameLibrary& lib, UiRenderer& renderer, const PreviewFolder& pla
                       unsigned(saved), int(inspected), history.copies.size());
         return false;
     }
+    cfg.downloads_explained = true; // Isolated preview profile with no network workers.
     Menu menu(lib, cfg, removable.path);
     menu.LoadImages(renderer);
     std::tm t{};
@@ -281,7 +282,7 @@ bool CheckPages(GameLibrary& lib, UiRenderer& renderer, const PreviewFolder& pla
     press({5, 14, 14});
     shot(Page::Studio, "pro");
     verify(cfg.finishes[0] == 6 && cfg.finishes[1] == 7 && cfg.finishes[2] == 6, "finishes");
-    press({5, 1, 1, 12, 0, 12, 0});
+    press({5, 1, 1, 12, 0, 12, 12, 0});
     verify(cfg.offline, "offline enabled");
     shot(Page::Display, "offline");
     press({1, 1, 9, 12, 12, 12, 0, 0, 13, 0, 13, 0});

@@ -1,5 +1,6 @@
 """Offline checks for release provenance and cache isolation."""
 import json
+import re
 import struct
 import sys
 import tempfile
@@ -53,7 +54,7 @@ class GameDBPackaging(unittest.TestCase):
         source = (release.ROOT / release.SOURCES["sce_sys/param.json"]).read_bytes()
         release.check_title(source)
         meta = json.loads(source)
-        self.assertGreaterEqual(meta["contentVersion"], "01.000.001")
+        self.assertGreaterEqual(meta["contentVersion"], "01.000.002")
         for key, value in (("contentId", "unrelated"), ("titleId", "PPSA00000"),
                            ("contentVersion", "1.0.1"), ("contentVersion", None)):
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
@@ -120,8 +121,15 @@ class GameDBPackaging(unittest.TestCase):
             with zipfile.ZipFile(out) as z:
                 credit = z.read(release.TITLE + "/NOTICE.md").decode()
                 downloads = z.read(release.TITLE + "/DOWNLOADS.md").decode()
+                # The PS5 ZIP and the companion source archive have different paths.
+                for doc in (credit, downloads):
+                    for target in re.findall(r"\]\(([^)]+)\)", doc):
+                        if not target.startswith(("https://", "#")):
+                            self.assertIn(release.TITLE + "/" + target.split("#", 1)[0], z.namelist())
                 for phrase in ("/data/mariachii/offline.mode", "Offline mode", "Mode hors ligne",
                                "switchbrew.org", "gamesdb.launchbox-app.com", "images.launchbox-app.com"):
+                    self.assertIn(phrase, downloads)
+                for phrase in ("Clear artwork cache", "Vider le cache des images", "Circle", "Cercle", "L1/R1"):
                     self.assertIn(phrase, downloads)
                 english, french = downloads.split("## Français\n")
                 for version in (english, french):
@@ -134,7 +142,7 @@ class GameDBPackaging(unittest.TestCase):
                     self.assertEqual(z.read(release.TITLE + "/" + key), entry.read_bytes())
                 for name in ("© 2000–2026 the FFmpeg developers", "Taohid Animation", "yuzu Emulator Project",
                              "Eden Emulator Project", "BlackBearReloaded", "Chris Provenzano",
-                             "HD Associates, Inc and Jukka Antero Ukkonen"):
+                             "HD Associates, Inc and Jukka Antero Ukkonen", "hexkyz/zstd", "eden-emulator/sirit"):
                     self.assertIn(name, credit)
                 for component, names in (
                         ("LLVM-runtimes", ("libcxxabi", "Free Standards Group", "Ulf Adams",

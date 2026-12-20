@@ -4,7 +4,6 @@
 set(cpm "${MARIACHII_LICHII_DIR}/.cache/cpm")
 set(sirit "${cpm}/sirit/v1.0.5")
 set(fmt "${cpm}/fmt/12.1.0")
-set(zbic "${cpm}/zbic/11b08f2712264bbed731545085cbd9702096ceb7/src")
 set(zstd "${cpm}/zstd/33618c8")
 set(spirv "${cpm}/spirv-headers/vulkan-sdk-1.4.341.0/include")
 set(lichii_src "${MARIACHII_LICHII_DIR}/src")
@@ -46,7 +45,27 @@ add_library(shader_recompiler STATIC ${shader_files}
 target_include_directories(shader_recompiler PRIVATE
     "${lichii_src}" "${sirit}/include" "${spirv}" "${fmt}/include"
     "${MARIACHII_LICHII_DIR}/externals/stb" ${MARIACHII_BOOST_INCS})
-set_source_files_properties("${lichii_src}/common/zbic_compression.cpp" PROPERTIES INCLUDE_DIRECTORIES "${zbic}")
+# Generate the adapter's private Zstandard copy from its original editable inputs.
+# The general-purpose compression library above is a different revision.
+set(adapter "${lichii_src}/common/zbic_compression.cpp")
+if(EXISTS "${CMAKE_SOURCE_DIR}/sources/PS5_Lichii")
+    set(zbic_src "${CMAKE_SOURCE_DIR}/sources/hexkyz-zstd")
+    set(zbic_gen "${CMAKE_CURRENT_BINARY_DIR}/hexkyz-zstd")
+    set(single "${zbic_src}/build/single_file_libs")
+    file(GLOB_RECURSE zbic_files CONFIGURE_DEPENDS "${zbic_src}/lib/*.c" "${zbic_src}/lib/*.h")
+    add_custom_command(OUTPUT "${zbic_gen}/zstd.c"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${zbic_gen}"
+        COMMAND python3 -I -B combine.py -r ../../lib -x legacy/zstd_legacy.h -o "${zbic_gen}/zstd.c" zstd-in.c
+        WORKING_DIRECTORY "${single}"
+        DEPENDS "${single}/combine.py" "${single}/zstd-in.c" ${zbic_files}
+        VERBATIM)
+    set_source_files_properties("${adapter}" PROPERTIES OBJECT_DEPENDS "${zbic_gen}/zstd.c"
+        INCLUDE_DIRECTORIES "${zbic_src}/lib;${zbic_gen}")
+else()
+    # Local developer builds may still use the sibling's prepared CPM cache.
+    set_source_files_properties("${adapter}" PROPERTIES INCLUDE_DIRECTORIES
+        "${cpm}/zbic/11b08f2712264bbed731545085cbd9702096ceb7/src")
+endif()
 target_compile_definitions(shader_recompiler PRIVATE ARCHITECTURE_x86_64=1 LICHII_BOOST_v1)
 target_compile_options(shader_recompiler PRIVATE -fwrapv -fno-rtti)
 set(MARIACHII_SHADER_RECOMPILER_LIB shader_recompiler)

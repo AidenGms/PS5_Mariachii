@@ -38,6 +38,7 @@ bool MariachiiConfig::Load(const char* path) {
     favorites.clear();
     christmas_gift = false;
     download_events = true;
+    downloads_explained = false;
     collections.clear();
     artwork.clear();
     last_played.clear();
@@ -119,6 +120,8 @@ bool MariachiiConfig::Load(const char* path) {
             background_art = ParseU32(v,1) != 0;
         } else if (k == "interface_language") {
             interface_language = InterfaceIndex(v);
+        } else if (k == "home_download_notice") {
+            downloads_explained = v == "1";
         } else if (k == "download_artwork") {
             download_artwork = ParseU32(v,1) != 0;
         } else if (k == "download_events") {
@@ -207,6 +210,7 @@ bool MariachiiConfig::Save(const char* path) const {
                  unsigned(dark),unsigned(music),unsigned(sounds),unsigned(clock24));
     std::fprintf(fp, "music_track=%s\nsound_volume=%u\n", kMenuSongs[SongIndex(music_track)].file, sound_volume);
     std::fprintf(fp, "interface_language=%s\n", kInterfaceLanguages[SafeInterface(interface_language)].tag);
+    std::fprintf(fp, "home_download_notice=%u\n", unsigned(downloads_explained));
     std::fprintf(fp, "download_artwork=%u\n", unsigned(download_artwork));
     std::fprintf(fp, "download_events=%u\nchristmas_gift=%u\n", unsigned(download_events), unsigned(christmas_gift));
     std::fprintf(fp, "background_art=%u\nshow_logos=%u\navatar=%u\nmusic_volume=%u\nstart_page=%u\n",

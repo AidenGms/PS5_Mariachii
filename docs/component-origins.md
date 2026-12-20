@@ -1,0 +1,35 @@
+# Where the release files come from
+
+[Build and relink](releasing.md) · [Authors and terms](../NOTICE.md) · [Online services](../DOWNLOADS.md)
+
+For the PS5 version you have, open `sce_sys/param.json` and check `contentVersion`. On that version’s release page, choose **Mariachii-Source.tar.gz**. The automatic GitHub source snapshot omits the companion libraries. The release archive contains the selected code under `sources/`, its revisions in `SOURCE-INPUTS.txt` and per-file checksums in `SOURCE.sha256`.
+
+## Code in Alpha 1.1
+
+| Part | Origin and changes | Where to look |
+| --- | --- | --- |
+| Emulator | Mariachii’s CPU translator, kernel, memory manager and parallel renderer. The application is distributed under GPL v3. Individual files can carry additional grants. | [License](../LICENSE) · [MIT notice](../LICENSES/MIT.txt) |
+| Shader compiler and texture support | Selected PS5_Lichii sources at `e1965a8`, including contributions from Eden, yuzu and earlier projects. The exporter restores 196 historical credits. The adapted ASTC shader carries the 197th directly. | [Original notices by file](../LICENSES/Lichii-history.txt) · [Export rules](../tools/source_notices.py) |
+| Graphics shaders | Eight renderer modules and seven interface modules. The program includes compiled arrays. The editable shaders, build options, output names and checks are provided. | [Shader guide](../gpu/shaders/README.md) · [Build script](../tools/build_gpu_shaders.py) |
+| SPIR-V generation | The 23 selected sirit compiler files and their original notice come from [sirit at db1f1e8](https://github.com/eden-emulator/sirit/tree/db1f1e8ab5e5c0ffd720f6d18f253978c37fb225). They retain the include layout under `sources/PS5_Lichii/.cache/cpm/sirit/v1.0.5/`. | [BSD notices](../LICENSES/BSD-3-Clause.txt) · [Headers](../LICENSES/SPIRV-Headers.txt) |
+| Compression | The regular Zstandard library is in `.cache/cpm/zstd/`. A separate format-specific copy comes from [hexkyz at 02a8f10](https://github.com/hexkyz/zstd/tree/02a8f10c6f4acfcfba2e31e034fbae9f07938f96). The build combines editable inputs from `sources/hexkyz-zstd/` into its own C file. | [Zstandard](../LICENSES/Zstandard.txt) · [Input selection](../tools/standalone_inputs.py) |
+| PS5 platform and driver | Open PS5 Payload SDK, PS5_Vulkan and PS5_Mesa. The release uses the RADV build. It omits unused video processing and legacy service trees. The archive retains the platform headers used by the build. The base SDK already supplies identical copies of [73 other headers](../tools/source_notices.py), so the archive omits those duplicates. The DRM header selection keeps `drm.h`, `drm_mode.h`, `drm_fourcc.h` and the upstream README. | [Platform](../LICENSES/SDK-platform.txt) · [FreeBSD](../LICENSES/FreeBSD.txt) · [Mesa](../LICENSES/Mesa.txt) · [Driver components](../LICENSES/Mesa-components.txt) |
+| C++ runtime | LLVM 18.1.8 runtime sources and selected 23.1.5 compiler builtins. The archive includes the SDK recipe and an adapted offline build. | [Selection](../tools/runtime_sources.py) · [Runtime credits](../LICENSES/LLVM-runtimes.txt) · [LLVM terms](../LICENSES/LLVM.txt) |
+| Media | FFmpeg, dav1d and Opus. Use the supplied media recipe to edit, build and relink the static libraries. | [Media credits](../LICENSES/Media-components.txt) · [FFmpeg terms](../LICENSES/LGPL-2.1.txt) · [Relinking](releasing.md#modify-and-relink) |
+| Network and support libraries | The source exporter identifies the archives and fonts by checksum. The certificate bundle travels in editable PEM format. | [Library credits](../LICENSES/Library-components.txt) · [Networking and certificates](../NOTICE.md#audio-compression-and-networking) |
+
+## Interface and data
+
+- **Controllers.** The gamepad adapts [PS5 Controller](https://sketchfab.com/3d-models/ps5-controller-b7bb9c5102a04cb0b1966c6d02bad7d6) by [Taohid Animation](https://sketchfab.com/taohidanimation) under [CC BY 4.0](../LICENSES/CC-BY-4.0.txt). [Controllers.txt](../ui/assets/Controllers.txt) describes the changes and identifies the two parametric models. The four face labels are geometry on the button caps. With a Node.js version supporting Zstandard, run `node tools/build_controller_marks.mjs` to check the geometry. To edit it, change the [stroke definitions](../tools/build_controller_marks.mjs) and run the command with `--write`.
+- **Type and icons.** [Font and library credits](../ui/assets/LICENSE-GameDB.txt) cover the Noto fonts and text rendering dependencies. See the separate notices for [flags](../ui/assets/LICENSE-flag-icons.txt), [Bootstrap Icons](../ui/assets/LICENSE-bootstrap-icons.txt) and [Octicons](../ui/assets/LICENSE-octicons.txt). A license for an icon file does not confer permission to imply endorsement.
+- **Music and illustrations.** The four menu tracks are Window Seat, Star Quilt, Rainy Arcade and Tiny Tram. They are procedural compositions for Mariachii. The release inventory identifies the exact audio files, portrait sheets, rewards, branding, documentation illustrations and console images. Review authorship and permission separately for replacements.
+- **Game information.** The [bundled catalog](../ui/assets/GameDB.txt) uses Wikidata structured data under CC0. Labels read from local software and downloads from external services have separate origins. The [download guide](../DOWNLOADS.md) explains requests, storage and controls. Keep downloaded artwork and user files out of release archives.
+
+## Reviewing a change
+
+1. Identify the original author, revision, upstream URL and terms for each changed component. Keep a copy of the grant, the original files, the editable inputs and a record of modifications. Keep private permissions and correspondence outside the public tree.
+2. Check the specific permissions for source, binaries, downloads, art, trademarks and promotion. Update the relevant notices, source selection, credits and rebuild steps. A checksum identifies bytes. It cannot establish permission.
+3. Run the [source exporter](releasing.md#prepare-a-release-from-git) from the candidate revision. It reports groups that differ from [release-inputs.tsv](../tools/release-inputs.tsv). Inspect the changed paths and contents against the reviewed originals. Record only reviewed groups. A missing group has to be reviewed before removing its row.
+4. Rerun the export, build the pair from a fresh extraction, verify both checksums, test a modified library and check the packaged application on the console. Publish the source alongside the matching ZIP.
+
+The [inventory code](../tools/release_inputs.py) sorts relative paths in each group. It hashes each UTF-8 path, a zero byte and the raw SHA-256 digest of its contents. Symbolic links use `link` followed by a zero byte and the digest of the link target string. Ordinary project text files contribute paths only so changes to existing code still need normal review. The inventory omits itself and the two generated source manifests. These release checks apply to the publisher. You can modify and rebuild an extracted copy without updating the release inventory.

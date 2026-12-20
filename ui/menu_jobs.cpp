@@ -46,6 +46,10 @@ bool MenuJobs::Poll(Reply& reply) {
 
 void MenuJobs::Run() {
     using Result = SaveStore::Result;
+    if (work_.action == Action::ClearArtwork) {
+        reply_.result = ArtworkService::ClearCache(work_.directory) ? Result::Ok : Result::IoError;
+        return;
+    }
     if (work_.action == Action::Image) {
         reply_.image = ArtworkService::Variant(work_.directory, work_.input, work_.download, stop_);
         reply_.result = reply_.image.empty() ? Result::Invalid : Result::Ok;

@@ -34,6 +34,8 @@ void Menu::ResetProfile() {
     focus_ = index_ = first_ = 0;
     tab_ = library_.Entries().empty() ? 0 : int(cfg_.start_page);
     dirty_ = false;
+    notice_drawn_ = false;
+    artwork_paused_ = false;
     Reload();
     LoadDiary();
     ResetPose();
@@ -275,7 +277,7 @@ void Menu::StartJob(Action action, const std::string& text) {
     work.profile = cfg_.ProfileRoot();
     work.mounts = mounts_;
     work.directory = cfg_.data_root + "/artwork";
-    work.download = !cfg_.offline && cfg_.download_artwork;
+    work.download = cfg_.CanDownloadArt() && !artwork_paused_;
     work.snapshot = restore_;
     if (!jobs_.Start(std::move(work))) Notify(Words(cfg_.interface_language).storage_error);
 }
@@ -490,6 +492,7 @@ MenuAction Menu::ExtraInput(const MenuInput& in) {
         if (in.Tap(0)) {
             if (row_ == 2) {
                 if (cfg_.offline || !cfg_.download_artwork) { Notify(w.online_required); return none; }
+                artwork_paused_ = false;
                 Notify(w.loading_art);
                 return MenuAction::RetryArt;
             }

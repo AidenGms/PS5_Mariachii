@@ -135,6 +135,14 @@ struct MariachiiConfig {
     bool dark = false, music = true, sounds = true, clock24 = false;
     bool background_art = true, show_logos = true, download_artwork = true;
     bool download_events = true, christmas_gift = false;
+    // Version one of the Home disclosure is recorded independently for each player.
+    bool downloads_explained = false;
+    bool NeedsDownloadNotice() const {
+        return profile_ready && !offline && !downloads_explained && (download_artwork || download_events);
+    }
+    bool CanDownloadArt() const {
+        return profile_ready && !offline && downloads_explained && download_artwork;
+    }
     uint32_t finishes[3]{};
     uint32_t avatar = 0, volume = 45, start_page = 0;
     uint32_t interface_language = 0;

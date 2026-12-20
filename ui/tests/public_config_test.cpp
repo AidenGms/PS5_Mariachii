@@ -18,16 +18,19 @@ int main() {
     MariachiiConfig player;
     player.data_root = dir;
     bool ok = Players::Open(player) && player.download_artwork && !player.offline;
+    ok &= player.NeedsDownloadNotice() && !player.CanDownloadArt();
     // A user can pause requests before the first Home visit, without a profile.
     std::ofstream(player.data_root + "/offline.mode").close();
-    ok &= Players::Open(player) && player.offline && player.download_artwork;
+    ok &= Players::Open(player) && player.offline && player.download_artwork && !player.NeedsDownloadNotice();
     ok &= Players::SetOffline(player, false) && Players::Open(player) && !player.offline;
     std::ofstream(player.ProfileRoot() + "/config.ini") << "player=Test\n";
     ok &= Players::Open(player) && player.download_artwork;
+    ok &= player.NeedsDownloadNotice();
+    player.downloads_explained = true;
     player.download_artwork = false;
     ok &= player.Save() && Players::Open(player) && !player.download_artwork;
-    ok &= Players::Switch(player, 1, "Guest") && player.download_artwork;
-    ok &= Players::Switch(player, 0) && !player.download_artwork;
+    ok &= Players::Switch(player, 1, "Guest") && player.download_artwork && player.NeedsDownloadNotice();
+    ok &= Players::Switch(player, 0) && !player.download_artwork && !player.NeedsDownloadNotice();
     ok &= Players::Switch(player, 1) && player.download_artwork;
     ok &= Players::SetOffline(player, true) && Players::Open(player) && player.offline && player.download_artwork;
     ok &= Players::Switch(player, 0) && player.offline && !player.download_artwork;

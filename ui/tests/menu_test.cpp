@@ -165,6 +165,37 @@ struct Surface {
     }
 };
 
+// Sample strokes and gaps inside the projected button caps, away from the
+// socket rims. These points distinguish the four outlines from position dots.
+void CheckFaceMarks(Surface& surface, ui::UiRenderer& ren) {
+    const auto size = surface.vk.swapchain_extent;
+    const float scale = size.width / 1920.f;
+    const auto* pixels = surface.readback.MappedBase();
+    for (int i = 0; i < 4; ++i) {
+        auto& model = ren.Studio();
+        Require(model.InputIndex(i) == i && std::string_view(model.ButtonName(i)) == ui::PadMap::physical[i],
+                "face button matches the physical input");
+        float x, y;
+        model.Point(i, x, y);
+        const auto red = [&](int dx, int dy) {
+            const int cx = int((x + dx) * scale), cy = int((y + dy) * scale);
+            Require(cx >= 1 && cy >= 1 && cx + 1 < int(size.width) && cy + 1 < int(size.height),
+                    "button sample in bounds");
+            unsigned value = 255;
+            for (int j = cy - 1; j <= cy + 1; ++j)
+                for (int k = cx - 1; k <= cx + 1; ++k)
+                    value = std::min(value, unsigned(pixels[4 * (j * size.width + k) + 2]));
+            return int(value);
+        };
+        const int gap = i == 0 ? red(0, 15) : red(0, 0);
+        const auto ink = [&](int dx, int dy) { return red(dx, dy) + 22 < gap; };
+        if (i == 0) Require(ink(0, 0) && ink(-12, 12) && ink(12, 12), "cross strokes");
+        if (i == 1) Require(ink(19, 0) && ink(-18, 0) && ink(0, -19) && ink(0, 19), "circle rim");
+        if (i == 2) Require(ink(-16, -16) && ink(16, 16) && ink(0, 16) && ink(16, 0), "square corners");
+        if (i == 3) Require(ink(0, -19) && ink(0, 14) && ink(-10, -1) && ink(10, -1), "triangle outline");
+    }
+}
+
 void TestStudio(Surface& surface, ui::UiRenderer& ren) {
     static constexpr uint32_t expected[]{19, 27, 22};
     for (uint32_t i = 0; i < 3; ++i) {
@@ -188,12 +219,14 @@ void TestStudio(Surface& surface, ui::UiRenderer& ren) {
         }
         auto label = "model" + std::to_string(i);
         const auto front = surface.Draw(ren, label);
+        if (i == 0) CheckFaceMarks(surface, ren);
         ren.BeginBuild();
-        view.pressure[0] = 1;
+        for (int key = 0; key < (i ? 1 : 4); ++key) view.pressure[key] = 1;
         view.sticks[0] = .85f;
         Require(ren.DrawStudio(view), "pose");
         Require(front != surface.Draw(ren, label + "-press"), "button press and stick motion");
         if (i == 0) {
+            CheckFaceMarks(surface, ren);
             const auto size = surface.vk.swapchain_extent;
             for (int pose = 0; pose < 8; ++pose) {
                 const float a = pose * .78539816f;
@@ -504,7 +537,7 @@ void TestPackageImages(ui::UiRenderer& renderer) {
     Require(mkdtemp(temp) != nullptr, "package folder");
     const auto file = std::string(temp) + "/test.nro";
     std::vector<uint8_t> logo, banner;
-    Require(ui::ReadAsset("glyphs.png", logo) && ui::ReadAsset("sky.png", banner), "test images");
+    Require(ui::ReadAsset("glyphs.png", logo) && ui::ReadAsset("flags.png", banner), "test images");
     auto romfs =
         loader::RomFsView::BuildFlat({{"unrelated.png", {2}}, {"Wheel.PNG", logo}, {"hero.jpg", banner}});
     loader::NroHeader header{};
@@ -775,7 +808,7 @@ void TestImageSelection(ui::UiRenderer& renderer) {
     b.id_key = "B";
     empty.id_key = "blank";
     a.logo_path = b.background_path = "ui/assets/glyphs.png";
-    b.logo_path = a.background_path = "ui/assets/sky.png";
+    b.logo_path = a.background_path = "ui/assets/flags.png";
     int logo = -1, bg = -1;
     auto finish = [&] {
         for (int i = 0; i < 5000 && decoder.Pending(); ++i) {
@@ -836,6 +869,7 @@ void TestCarousel(Surface& surface, ui::UiRenderer& renderer) {
         entry.logo_path = swatch(i, "-logo", wheel(i));
         entry.background_path = swatch(i, "-art", view(i));
     }
+    cfg.downloads_explained = true;
     Menu menu(lib, cfg);
     menu.SetClock(LocalTime(2024, 1, 8, 12, 0));
     menu.LoadImages(renderer);
@@ -978,10 +1012,11 @@ void TestLocalizedTitles(Surface& surface, ui::UiRenderer& renderer) {
         t.id_key = std::to_string(library.Entries().size());
         t.names.original = "Sky route " + t.id_key;
         t.names.embedded.push_back({2, name});
-        t.cover_path = "ui/assets/sky.png";
+        t.cover_path = "ui/assets/flags.png";
         Require(t.SelectLanguage(cfg.CatalogLanguage()), "localized library selection");
         library.Entries().push_back(std::move(t));
     }
+    cfg.downloads_explained = true;
     Menu menu(library, cfg);
     menu.LoadImages(renderer);
     menu.Draw(renderer, 1.f);
@@ -1002,6 +1037,7 @@ void TestInterfaceLanguages(Surface& surface, ui::UiRenderer& renderer) {
     MariachiiConfig cfg;
     cfg.start_page = 2;
     GameLibrary empty;
+    cfg.downloads_explained = true;
     Menu menu(empty, cfg);
     menu.LoadImages(renderer);
     float now = 0;
@@ -1100,6 +1136,7 @@ void TestMenuMotion(Surface& surface, ui::UiRenderer& renderer) {
     using namespace ui;
     GameLibrary lib;
     MariachiiConfig cfg;
+    cfg.downloads_explained = true;
     Menu menu(lib, cfg);
     const auto noon = LocalTime(2024, 3, 31, 14, 18);
     const auto today = DiaryDate::Local(noon);
@@ -1111,8 +1148,8 @@ void TestMenuMotion(Surface& surface, ui::UiRenderer& renderer) {
         entry.title = entry.names.original = "Cloud Train " + std::to_string(i);
         entry.program_id = 10 + i;
         entry.ready_to_launch = true;
-        if (i != 1) entry.cover_path = "ui/assets/sky.png";
-        if (i == 0 || i == 2) entry.background_path = "ui/assets/sky.png";
+        if (i != 1) entry.cover_path = "ui/assets/flags.png";
+        if (i == 0 || i == 2) entry.background_path = "ui/assets/flags.png";
         if (i == 2) entry.logo_path = "ui/assets/x-mark.png";
         const auto id = PlayDiary::Key(entry.program_id, entry.id_key);
         if (i % 2 == 0) menu.Diary().Session(id, noon, i == 0 ? 4071 : 227 * i);
@@ -1213,6 +1250,7 @@ void TestMenu(Surface& surface, ui::UiRenderer& renderer) {
     using namespace ui;
     GameLibrary lib;
     MariachiiConfig cfg{};
+    cfg.downloads_explained = true;
     Menu menu(lib, cfg);
     menu.LoadImages(renderer);
     float now = 0;
@@ -1259,9 +1297,9 @@ void TestMenu(Surface& surface, ui::UiRenderer& renderer) {
         t.details = {"Open Horizon", "2026", "Adventure"};
         t.ready_to_launch = true;
         t.program_id = 1 + i;
-        t.cover_path = i % 3 == 1 ? "" : "ui/assets/sky.png";
+        t.cover_path = i % 3 == 1 ? "" : "ui/assets/flags.png";
         if (i == 10) {
-            t.background_path = "ui/assets/sky.png";
+            t.background_path = "ui/assets/flags.png";
             t.logo_path = "ui/assets/glyphs.png";
         }
         lib.Entries().push_back(t);
@@ -1468,6 +1506,7 @@ void TestMenu(Surface& surface, ui::UiRenderer& renderer) {
     key(0);
     key(12);
     key(12);
+    key(12);
     shot(Page::Display, "downloads");
     key(0);
     Require(!cfg.download_artwork && cfg.show_logos && cfg.background_art, "offline artwork");
@@ -1484,6 +1523,17 @@ void TestMenu(Surface& surface, ui::UiRenderer& renderer) {
     shot(Page::Controls, "controls");
     key(0);
     shot(Page::Studio, "dual");
+    key(2);
+    shot(Page::Mapping, "gamepad-cross");
+    key(15);
+    shot(Page::Mapping, "gamepad-circle");
+    key(13);
+    shot(Page::Mapping, "gamepad-triangle");
+    key(14);
+    shot(Page::Mapping, "gamepad-square");
+    key(12);
+    key(1);
+    Require(menu.Current() == Page::Studio, "back from gamepad mapping");
     key(5);
     shot(Page::Studio, "joy");
     key(5);
@@ -1541,6 +1591,7 @@ void TestMenu(Surface& surface, ui::UiRenderer& renderer) {
     Require(renderer.Aspect(id) == 0, "release launch assets");
 }
 
+#include "ui/tests/downloads_test.inc"
 #include "ui/tests/experience_test.inc"
 #include "ui/tests/events_test.inc"
 
@@ -1554,6 +1605,13 @@ int main(int argc, char** argv) {
         Require(renderer.Init(&surface.vk), "init event preview");
         TestEventPack(surface, renderer, argv[2]);
         std::puts("Events OK");
+        return 0;
+    }
+    if (argc == 3 && std::string_view(argv[2]) == "--downloads") {
+        Surface surface(argv[1]);
+        ui::UiRenderer renderer;
+        Require(renderer.Init(&surface.vk), "init download preview");
+        TestDownloads(surface, renderer);
         return 0;
     }
     if (argc == 3 && std::string_view(argv[2]) == "--experience") {
@@ -1571,6 +1629,7 @@ int main(int argc, char** argv) {
     Surface surface(argc > 1 ? argv[1] : nullptr);
     ui::UiRenderer ren;
     Require(ren.Init(&surface.vk), "init UI");
+    TestDownloads(surface, ren);
     TestStudio(surface, ren);
     Require(ren.MeasureText("™", 80, true) > 0 && ren.MeasureText("é", 24) == ren.MeasureText("e", 24) &&
                 ren.MeasureText("☂", 22) == ren.MeasureText("?", 22), "UTF-8 title metrics");

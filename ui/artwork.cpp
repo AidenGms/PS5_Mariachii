@@ -3,6 +3,8 @@
 #include "ui/artwork_catalog.h"
 #include "ui/assets.h"
 #include "platform/ps5/log.h"
+#include "platform/file_status.h"
+#include <dirent.h>
 
 #include <stb_image.h>
 #include <algorithm>
@@ -110,6 +112,21 @@ bool Obtain(const std::string& file, const std::string& stem, ArtworkTransport& 
     return false;
 }
 
+// Keep the deletion format as narrow as the writers above. In particular, a
+// user-supplied "logo.png" or a subdirectory must never be treated as a cache.
+bool CacheName(std::string_view name) {
+    if (name == "applications.idx" || name == "catalog.idx" ||
+        name == "applications.idx.part" || name == "catalog.idx.part" ||
+        name == "applications.txt.part" || name == "catalog.zip.part") return true;
+    if (name.ends_with(".png") || name.ends_with(".jpg")) name.remove_suffix(4);
+    else if (name.ends_with(".part")) name.remove_suffix(5);
+    else return false;
+    if (name.starts_with("option-")) return ArtworkCatalog::ValidFile(name.substr(7));
+    if (name.starts_with("app-")) name.remove_prefix(4);
+    if (name.size() < 16 || (name.substr(16) != "-logo" && name.substr(16) != "-fanart")) return false;
+    return name.substr(0, 16).find_first_not_of("0123456789abcdef") == std::string_view::npos;
+}
+
 bool Fresh(const std::string& path) {
     struct stat st{};
     const auto now = std::time(nullptr);
@@ -173,6 +190,34 @@ ArtworkService::ArtworkService(std::string dir, ArtworkTransport* source)
 }
 ArtworkService::~ArtworkService() {
     Stop();
+}
+
+bool ArtworkService::ClearCache(const std::string& dir) {
+    struct stat root{};
+    if (platform::StatNoFollow(dir.c_str(), &root) != 0) return errno == ENOENT;
+    if (!S_ISDIR(root.st_mode)) return false;
+    DIR* entries = ::opendir(dir.c_str());
+    if (!entries) return false;
+    bool ok = true;
+    // Never modify the directory while enumerating it. Some file systems
+    // otherwise skip the next group of entries after an unlink.
+    std::vector<std::string> files;
+    for (;;) {
+        errno = 0;
+        const auto* entry = ::readdir(entries);
+        if (!entry) { ok = errno == 0; break; }
+        if (CacheName(entry->d_name)) files.emplace_back(entry->d_name);
+    }
+    if (::closedir(entries) || !ok) return false;
+    for (const auto& name : files) {
+        struct stat current{}, file{};
+        if (platform::StatNoFollow(dir.c_str(), &current) ||
+            current.st_dev != root.st_dev || current.st_ino != root.st_ino) return false;
+        const auto path = dir + "/" + name;
+        if (platform::StatNoFollow(path.c_str(), &file) || !S_ISREG(file.st_mode) ||
+            ::unlink(path.c_str()) != 0) ok = false;
+    }
+    return ok;
 }
 
 void ArtworkService::ResolveCached(TitleEntry& entry, const std::string& dir) {
@@ -270,7 +315,7 @@ void ArtworkService::Start(const GameLibrary& library, const TitleEntry* selecte
 
 bool ArtworkService::Update(GameLibrary& library, const MariachiiConfig& cfg, const TitleEntry* selected,
                             bool choosing_language) {
-    const int mask = cfg.download_artwork && !cfg.offline ? 4 | int(cfg.show_logos) | (int(cfg.background_art) << 1) : 0;
+    const int mask = cfg.CanDownloadArt() ? 4 | int(cfg.show_logos) | (int(cfg.background_art) << 1) : 0;
     const auto language = cfg.CatalogLanguage();
     // A disabled switch cancels immediately. Defer new transfers until the
     // language picker closes, even if another switch changes while browsing it.

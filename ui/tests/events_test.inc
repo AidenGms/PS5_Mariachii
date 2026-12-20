@@ -102,6 +102,7 @@ void TestEventPack(Surface& surface, ui::UiRenderer& renderer, const char* feed)
     source.corrupt.clear();
     source.files.clear();
     GameLibrary library;
+    cfg.downloads_explained = true; // This fixture starts after the Home notice.
     Menu menu(library, cfg, "/mnt", &source);
     menu.SetClock(LocalTime(2026, 11, 30, 23, 59));
     menu.LoadImages(renderer);
