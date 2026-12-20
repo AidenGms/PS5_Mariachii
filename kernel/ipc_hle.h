@@ -1,0 +1,971 @@
+#pragma once
+
+#include "audio/audren_mixer.h"
+#include "gpu/parallel_recorder.h"
+#include "gpu/geometry_plan.h"
+#include "gpu/stage1_front.h"
+#include "kernel/vertex_preflight.h"
+#include "loader/pfs0_romfs.h"
+#include "loader/virtual_romfs.h"
+#include "memory/guest_memory.h"
+#include "platform/ps5/audio_out.h"
+#include "platform/ps5/pad_state.h"
+#include "platform/ps5/video_out.h"
+#include "video/nx2_vdec.h"
+#include "ui/pad_map.h"
+
+#include <cstddef>
+#include <atomic>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <unordered_map>
+#include <vector>
+#include <pthread.h>
+#include <utility>
+
+namespace mariachii::loader {
+class NupArchive;
+}
+
+namespace mariachii::kernel {
+
+enum class ServiceKind : uint32_t {
+    None = 0,
+    Sm = 1,
+    Vi = 2,
+    Hid = 3,
+    NvDrv = 4,
+    FspSrv = 5,
+    Am = 6,
+    Time = 7,
+    Set = 8,
+    AudOut = 9,
+    Apm = 10,
+    Account = 11,
+    Pctl = 12,
+    AudRen = 13,
+    GenericStub = 14,
+    Nx2Gsv = 15,
+    Nx2Gpu = 16,
+    Nx2Vi2 = 17,
+    Nx2Syncpt = 18,
+    Nx2Video = 19,
+    LdrRo = 20,
+    Pl = 21,
+    Aoc = 22,
+    Friend = 23,
+    AudDmg = 24,
+    AudSmx = 25,
+    Mm = 26,
+    AocPurchaseEvent = 27,
+};
+
+// Horizon OS CMIF IPC dispatcher & HLE services:
+// - sm: (Service Manager)
+// - vi:u / vi:m (Display presenter)
+// - hid (Live DualSense controller + 256 KiB Horizon Npad shared-memory ring)
+// - nvdrv (Maxwell3D GPFIFO Submit -> Stage1FrontEnd -> 4-Worker CCX-1 RADV GPU -> VideoOut)
+// - fsp-srv, appletOE/AE (am), time:u, set, audout:u
+class IpcHle {
+public:
+    static constexpr size_t kMaxHandles = 8192;
+    static constexpr uint32_t kHidShmemHandle = 0x20001u;
+    static constexpr uint32_t kTimeShmemHandle = 0x20002u;
+    static constexpr uint32_t kPlBuiltInFontShmemHandle = 0x20004u;
+    static constexpr uint32_t kPlSharedFontShmemHandle = 0x20005u;
+    static constexpr size_t kHidShmemSize = 0x40000; // 256 KiB (4 x 64 KiB units)
+    static constexpr size_t kHidShmemFirstUnit = 28672;
+
+    void Init(uint8_t* fastmem_base, platform::VideoOut* video_out,
+              gpu::Stage1FrontEnd* stage1 = nullptr, gpu::ParallelRecorder* recorder = nullptr,
+              memory::GuestMemory* guest_mem = nullptr);
+    void MountRomFs(const loader::RomFsView* romfs) { romfs_ = romfs; }
+    void MountVirtualRomFs(const loader::VirtualRomFs* vromfs) { vromfs_ = vromfs; }
+    void MountNupArchive(const loader::NupArchive* nup);
+    void SetDisplayVersion(const std::string& ver) {
+        if (!ver.empty()) display_version_ = ver;
+    }
+    void SetSupportedLanguages(uint32_t mask) { supported_languages_ = mask; }
+    static uint64_t ResolveDesiredLanguageCode(uint32_t supported_languages);
+    void SetProgramId(uint64_t program_id);
+    void SetSdmcDir(const char* path);
+    const char* SdmcDir() const { return sdmc_dir_; }
+    bool SetSaveDirectory(const char* directory);
+    void SetHeadlessFastPresent(bool fast) { headless_fast_present_ = fast; }
+    void SetOunceHomebrewMode(bool enabled);
+    uint32_t SceneTransitionsDetected() const { return scene_transitions_detected_.load(std::memory_order_acquire); }
+    using EventSignalFn = void (*)(void* ctx, uint32_t event_handle);
+    using TmemLookupFn = bool (*)(void* ctx, uint32_t handle, uint64_t* out_va, uint64_t* out_size);
+    using RoMapFn = uint64_t (*)(void* ctx, uint64_t nro_addr, uint64_t nro_size,
+                                 uint64_t bss_addr, uint64_t bss_size, uint64_t* out_load_addr);
+    using RoUnmapFn = uint64_t (*)(void* ctx, uint64_t load_addr);
+    void SetEventSignaler(EventSignalFn fn, void* ctx) { signal_event_fn_ = fn; signal_event_ctx_ = ctx; }
+    // Guest time in nanoseconds (the clock CNTVCT_EL0 counts). GPU timestamps must be in it: titles compare
+    // them with their own clock to pace frames.
+    using GuestClockFn = uint64_t (*)(void* ctx);
+    void SetGuestClock(GuestClockFn fn, void* ctx) { guest_clock_fn_ = fn; guest_clock_ctx_ = ctx; }
+    void SetGuestTickClock(GuestClockFn fn, void* ctx) { guest_tick_fn_ = fn; guest_tick_ctx_ = ctx; }
+    uint64_t GuestNowNs() const;
+    uint64_t GuestNowTicks() const;
+    // CoreSched serializes JIT ownership and protects its own waiter updates.
+    // The GPU thread only samples these monotonically increasing counters.
+    void RecordGuestJit(uint32_t core, uint64_t ns) {
+        auto& value = guest_timing_[core & 7u].jit_ns;
+        value.store(value.load(std::memory_order_relaxed) + ns, std::memory_order_relaxed);
+    }
+    void RecordSchedulerWait(uint32_t core, uint64_t ns) {
+        auto& value = guest_timing_[core & 7u].wait_ns;
+        value.store(value.load(std::memory_order_relaxed) + ns, std::memory_order_relaxed);
+    }
+    void SetEventClearer(EventSignalFn fn) { clear_event_fn_ = fn; }
+    void SetTmemLookup(TmemLookupFn fn, void* ctx) { tmem_lookup_fn_ = fn; tmem_lookup_ctx_ = ctx; }
+    void SetRoMapper(RoMapFn map_fn, RoUnmapFn unmap_fn, void* ctx) {
+        ro_map_fn_ = map_fn;
+        ro_unmap_fn_ = unmap_fn;
+        ro_ctx_ = ctx;
+    }
+    void OnSyncptRequestEvent(uint32_t event_handle);
+    void SignalStop();
+    void Shutdown();
+
+    uint64_t ConnectToNamedPort(uint32_t* out_handle, uint64_t name_guest_va);
+    uint64_t SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va);
+    uint64_t CloseHandle(uint32_t handle);
+    uint64_t MapSharedMemory(uint32_t handle, uint64_t guest_va, size_t size);
+    void PopulateSharedMemory(uint32_t handle, uint64_t guest_va, size_t size);
+
+    uint64_t IpcCallCount() const { return ipc_calls_; }
+    uint32_t VsyncEventHandle() const { return nx2_vi2_events_[0].load(std::memory_order_acquire); }
+    uint64_t GpfifoSubmits() const { return gpfifo_submits_; }
+    uint64_t PresentCount() const { return present_count_; }
+    using ExitRequestFn = void (*)(void* ctx);
+    void SetUiRuntimeConfig(const ui::PadMap& buttons, uint32_t deadzone_pct, uint32_t overlay_hotkey,
+                            ui::PerfOverlay* perf_overlay, uint32_t quit_hotkey = 0u,
+                            ExitRequestFn on_exit_requested = nullptr, void* on_exit_ctx = nullptr) {
+        button_map_ = buttons;
+        stick_deadzone_pct_ = deadzone_pct;
+        overlay_hotkey_ = overlay_hotkey;
+        perf_overlay_ = perf_overlay;
+        quit_hotkey_ = quit_hotkey;
+        on_exit_requested_ = on_exit_requested;
+        on_exit_ctx_ = on_exit_ctx;
+    }
+    bool ExitToMenuRequested() const { return exit_to_menu_requested_.load(std::memory_order_acquire); }
+    using JitStatsFn = void (*)(void* ctx, uint64_t* out_compiles, uint32_t* out_reclaims);
+    void SetJitStatsCallback(JitStatsFn fn, void* ctx) {
+        jit_stats_fn_ = fn;
+        jit_stats_ctx_ = ctx;
+    }
+    void SetDebugState(gpu::DebugControlState* dbg) { dbg_state_ = dbg; }
+    void SetDirtyPageTable(uint8_t* dirty_pages) { dirty_pages_ = dirty_pages; }
+    void SetDirtyPageRing(uint8_t* const tables[4], std::atomic<uint8_t*>* active_ptr,
+                          std::atomic<uint32_t>* active_idx) {
+        for (int i = 0; i < 4; ++i) dirty_ring_[i] = tables[i];
+        dirty_pages_ptr_ = active_ptr;
+        dirty_idx_ptr_ = active_idx;
+        dirty_pages_ = tables[0];
+    }
+    void SetHostVblankNs(uint64_t ns) { if (ns > 0) host_vblank_ns_ = ns; }
+    void SetPresentationVsync(bool enabled) { presentation_vsync_ = enabled; }
+    uint64_t RomFsReads() const { return vromfs_reads_; }
+    void TickVsync();
+    void LogServiceCounts() const;
+    double LastGpuRecordMs() const { return last_gpu_rec_ms_; }
+    double LastGpuBusyMs() const { return last_gpu_busy_ms_; }
+    void OnCpuMemoryUnmap(uint64_t cpu_va, uint64_t size);
+
+private:
+    char save_dir_[256] = "/data/mariachii/save/0100000000010000";
+    char sdmc_dir_[256] = "/data/mariachii/sdmc";
+    bool headless_fast_present_ = false;
+    bool presentation_vsync_ = true;
+    std::atomic<uint32_t> scene_transitions_detected_{0};
+    uint32_t AllocHandle(ServiceKind kind);
+    ServiceKind LookupHandle(uint32_t handle) const;
+    void InitDualSense();
+    uint32_t PollDualSenseButtons();
+    bool CheckQuitHotkey(uint32_t buttons);
+    void UpdateHidSharedMemory(uint64_t guest_va);
+
+    uint8_t* fastmem_base_ = nullptr;
+    uint8_t* dirty_pages_ = nullptr;
+    uint8_t* dirty_ring_[4]{};
+    std::atomic<uint8_t*>* dirty_pages_ptr_ = nullptr;
+    std::atomic<uint32_t>* dirty_idx_ptr_ = nullptr;
+    inline uint8_t* ActiveDirtyPages() const {
+        return (dirty_pages_ptr_ != nullptr) ? dirty_pages_ptr_->load(std::memory_order_acquire) : dirty_pages_;
+    }
+    platform::VideoOut* video_out_ = nullptr;
+    gpu::Stage1FrontEnd* stage1_ = nullptr;
+    gpu::ParallelRecorder* recorder_ = nullptr;
+    memory::GuestMemory* guest_mem_ = nullptr;
+    JitStatsFn jit_stats_fn_ = nullptr;
+    void* jit_stats_ctx_ = nullptr;
+    const loader::RomFsView* romfs_ = nullptr;
+    const loader::VirtualRomFs* vromfs_ = nullptr;
+    const loader::NupArchive* nup_ = nullptr;
+    std::string display_version_ = "1.0.0";
+    uint32_t supported_languages_ = 0u;
+    uint64_t program_id_ = 0x0100000000010000ull;
+    uint64_t vromfs_reads_ = 0;
+    uint64_t overwritten_units_ = 0;
+    std::atomic<uint64_t> storage_pace_until_ns_{0};
+    // A reader borrows one scratch area only when the destination contains packed units.
+    static constexpr size_t kReadStageBytes = 256u << 10;
+    struct ReadStage {
+        std::atomic_flag busy = ATOMIC_FLAG_INIT;
+        alignas(64) uint8_t bytes[kReadStageBytes];
+    };
+    std::unique_ptr<ReadStage[]> read_stages_;
+    enum class DomainObjKind : uint32_t {
+        Root = 0,
+        AmProxy,
+        AmCommonStateGetter,
+        AmSelfController,
+        AmWindowController,
+        AmAudioController,
+        AmDisplayController,
+        AmAppFunctions,
+        AmGraphicsScaleController,
+        AmLibraryAppletCreator,
+        AmLibraryAppletAccessor,
+        AmStorage,
+        AmStorageAccessor,
+        AmGeneric,
+        FspGeneric,
+        FspRomFsStorage,
+        FspSaveFs,
+        FspSdmcFs,
+        FspSaveFile,
+        FspSaveDir,
+        FspSaveDataInfoReader,
+        TimeZone,
+        TimeClock,
+        TimeSteadyClock,
+        HidAppletResource,
+        AccProfile,
+        AccManager,
+        Generic,
+        ChatSession, // chat:u 0/1 session
+        HwOpusDecoder,
+        NifmGeneral,
+        NifmRequest,
+        NtcTask,
+        NfpUser,
+        PlNx2Font,
+        ViAppDisplay,
+        ViSysDisplay,
+        ViMgrDisplay,
+        ViBinder,
+        FriendService,
+        FriendNotification,
+        AudDmgMgr,
+        AudSmxSession,
+        AudSmxStream,
+        HwacodClient,
+        HwacodManager,
+        SslContext,
+        SslConnection,
+        AocPurchaseEvent,
+    };
+
+    ServiceKind handles_[kMaxHandles]{};
+    bool handle_is_domain_[kMaxHandles]{};
+    char handle_name_[kMaxHandles][16]{};
+    static constexpr size_t kMaxDomainObjs = 8192;
+    DomainObjKind domain_objs_[kMaxDomainObjs]{};
+    const loader::VirtualRomFs* domain_romfs_[kMaxDomainObjs]{};
+    bool domain_obj_used_[kMaxDomainObjs]{};
+    std::unordered_map<uint64_t, std::unique_ptr<loader::VirtualRomFs>> mounted_data_romfs_;
+    std::vector<uint8_t> pl_font_bytes_;
+    uint32_t pl_builtin_font_mem_size_ = 0;
+    uint32_t aoc_changed_ev_ = 0;
+    uint32_t aoc_purchased_ev_ = 0;
+    uint32_t friend_notify_ev_ = 0;
+    uint32_t friend_completion_ev_ = 0;
+    std::atomic<uint32_t> vi_vsync_ev_{0};
+    uint32_t vi_binder_ev_ = 0;
+    struct BqSlot {
+        bool prealloc = false;
+        bool dequeued = false;
+        uint32_t width = 1280;
+        uint32_t height = 720;
+        uint32_t nvmap_handle = 0;
+        uint32_t offset = 0;
+        uint8_t raw[0x16C]{};
+    };
+    BqSlot bq_slots_[64]{};
+    uint32_t bq_w_ = 1280;
+    uint32_t bq_h_ = 720;
+    uint32_t bq_next_slot_ = 0;
+    uint32_t bq_buffer_count_ = 0;
+    enum class NvDevKind : uint8_t { Unknown = 0, NvMap, AsGpu, CtrlGpu, Ctrl, HostGpu, Tsg, NvDec, Vic };
+    std::unordered_map<uint32_t, NvDevKind> nv_fd_kind_;
+    uint32_t nv_nvdec_pin_next_ = 0x10000000u;
+    std::unordered_map<uint32_t, uint32_t> nv_nvdec_pins_;
+    struct MmSession {
+        uint32_t module = 0;
+        uint32_t request_id = 0;
+        uint32_t min = 0;
+        int32_t max = -1;
+        bool auto_clear = false;
+    };
+    std::vector<MmSession> mm_sessions_;
+    uint32_t mm_next_request_id_ = 1u;
+    bool handle_high_water_warned_ = false;
+    struct NvMapHandleObj {
+        uint32_t orig_size = 0;
+        uint32_t size = 0;
+        uint32_t align = 0x1000u;
+        uint8_t kind = 0;
+        bool allocated = false;
+        uint64_t cpu_addr = 0;
+    };
+    std::unordered_map<uint32_t, NvMapHandleObj> nv_nvmap_handles_;
+    struct NvAsMapping {
+        uint64_t gpu_va = 0;
+        uint64_t size = 0;
+        uint32_t handle = 0;
+    };
+    std::unordered_map<uint64_t, NvAsMapping> nv_as_mappings_;
+    uint32_t as_big_page_size_ = 0x20000u;
+    void EnsurePlFontsLoaded();
+    const loader::VirtualRomFs* GetOrMountDataRomFs(uint64_t data_id);
+    const loader::VirtualRomFs* GetOrMountProgramIndexRomFs(uint8_t program_index);
+    uint64_t ResolveNvMapGpuVa(uint32_t nvmap_handle, uint32_t offset) const;
+    void SubmitPresentLocked(uint64_t pres_rt_va, uint32_t swap_interval, uint32_t req_hz,
+                             uint32_t shown_size, uint32_t flags, uint32_t swap_word,
+                             uint64_t request_ns);
+    int save_fds_[kMaxDomainObjs]{};
+    struct SaveDirEntry {
+        char name[256]{};
+        uint8_t type = 0; // 0 = Dir, 1 = File
+        int64_t size = 0;
+    };
+    struct SaveDirState {
+        std::vector<SaveDirEntry> entries;
+        size_t cursor = 0;
+    };
+    std::unordered_map<uint32_t, SaveDirState> save_dirs_;
+    struct LibraryAppletState {
+        uint32_t applet_id = 0;
+        uint32_t mode = 0;
+        uint32_t state_changed_ev = 0;
+        uint32_t pop_out_ev = 0;
+        uint32_t pop_interactive_ev = 0;
+        uint32_t unknown170_ev = 0;
+        bool completed = false;
+        bool out_data_popped = false;
+        int8_t ctrl_min_players = 1;
+        int8_t ctrl_max_players = 8;
+        bool ctrl_single_mode = false;
+        bool ctrl_has_user_arg = false;
+    };
+    std::unordered_map<uint32_t, LibraryAppletState> am_applets_;
+    struct NifmRequestState {
+        uint32_t ev0 = 0;
+        uint32_t ev1 = 0;
+        uint32_t state = 1u; // RequestState: 1=NotSubmitted/Invalid, 2=OnHold, 3=Accepted
+        bool failed_after_submit = false;
+    };
+    std::unordered_map<uint32_t, NifmRequestState> nifm_requests_;
+    std::unordered_map<uint32_t, std::shared_ptr<std::vector<uint8_t>>> am_storages_;
+    uint32_t am_launchable_ev_ = 0;
+    uint32_t am_friend_invite_ev_ = 0;
+    uint32_t am_notif_channel_ev_ = 0;
+    uint32_t am_health_warning_ev_ = 0;
+    uint32_t am_op_mode_refresh_ev_ = 0;
+    uint32_t am_license_upgrade_ev_ = 0;
+    bool am_preselected_user_popped_ = false;
+    uint32_t auddev_event_handle_ = 0;
+    uint32_t auddev_notif_event_handle_ = 0;
+    uint32_t auddmg_state_ev_ = 0;
+    struct AudSmxStream {
+        uint32_t id = 0;
+        uint64_t buffer = 0;
+        uint64_t size = 0;
+        uint32_t creation_flags = 0;
+        bool input_stream = false;
+        uint32_t sample_type = 2; // 2=PcmInt16, 5=PcmFloat
+        uint32_t channels = 2;
+        uint32_t sample_rate = 48000;
+        uint32_t frame_bytes = 4;
+        uint32_t slots = 0;
+        uint32_t consumer = 0;
+        uint32_t data_mode = 0;
+        int32_t threshold = 0;
+        float gain = 1.0f;
+        bool open = false;
+        bool engaged = false;
+        bool faulted = false;
+        uint32_t state_event = 0;
+        uint32_t data_event = 0;
+        uint64_t copied_frames = 0;
+        uint64_t ticks = 0;
+    };
+    pthread_mutex_t audsmx_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    std::unordered_map<uint32_t, std::shared_ptr<AudSmxStream>> audsmx_streams_;
+    std::unordered_map<uint32_t, uint32_t> audsmx_dom_to_id_;
+    std::unordered_map<uint32_t, uint32_t> audsmx_handle_to_id_;
+    uint32_t audsmx_next_id_ = 1;
+    static constexpr size_t kAudSmxMixFrames = 4096u;
+    int16_t audsmx_mix_ring_[kAudSmxMixFrames * 2u]{};
+    size_t audsmx_mix_r_ = 0;
+    size_t audsmx_mix_w_ = 0;
+    size_t audsmx_mix_cnt_ = 0;
+    void PumpAudSmxStreams(uint32_t stereo_frames = 256u);
+    uint32_t nfp_activate_ev_ = 0;
+    uint32_t nfp_deactivate_ev_ = 0;
+    uint32_t nfp_avail_ev_ = 0;
+    uint32_t hid_supported_styles_ = 0x1Fu;
+    uint32_t hid_supported_npad_ids_ = 0x3FFu;
+    uint64_t hid_joy_hold_type_ = 1; // Horizontal default (matches Horizon/Lichii)
+    uint64_t hid_handheld_mode_ = 0;
+    bool hid_mouse_active_ = false;
+    bool hid_keyboard_active_ = false;
+    int64_t hid_slot_sample_num_[10]{1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+    uint32_t hid_slot_active_style_[10]{};
+    uint32_t hid_connected_player_mask_ = 0x1u;
+    uint32_t hid_style_update_ev_[10]{};
+    uint32_t next_domain_obj_id_ = 2;
+    uint32_t next_event_handle_ = 0x50001u;
+    std::vector<uint32_t> free_event_handles_;
+    uint32_t AllocEventHandle() {
+        if (!free_event_handles_.empty()) {
+            const uint32_t h = free_event_handles_.back();
+            free_event_handles_.pop_back();
+            if (clear_event_fn_) clear_event_fn_(signal_event_ctx_, h);
+            return h;
+        }
+        return next_event_handle_++;
+    }
+    void FreeEventHandle(uint32_t& h) {
+        if (h >= 0x50001u) {
+            if (clear_event_fn_) clear_event_fn_(signal_event_ctx_, h);
+            free_event_handles_.push_back(h);
+            h = 0u;
+        }
+    }
+    EventSignalFn signal_event_fn_ = nullptr;
+    GuestClockFn guest_clock_fn_ = nullptr;
+    void* guest_clock_ctx_ = nullptr;
+    GuestClockFn guest_tick_fn_ = nullptr;
+    void* guest_tick_ctx_ = nullptr;
+    EventSignalFn clear_event_fn_ = nullptr;
+    void* signal_event_ctx_ = nullptr;
+    TmemLookupFn tmem_lookup_fn_ = nullptr;
+    void* tmem_lookup_ctx_ = nullptr;
+    RoMapFn ro_map_fn_ = nullptr;
+    RoUnmapFn ro_unmap_fn_ = nullptr;
+    void* ro_ctx_ = nullptr;
+    std::atomic<uint64_t> syncpt_rw_va_{0};
+    std::atomic<uint64_t> syncpt_ro_va_{0};
+    std::atomic<uint32_t> syncpt_count_{0};
+    std::atomic<uint32_t> syncpt_req_ev_{0};
+    std::atomic<uint32_t> syncpt_notify_ev_{0};
+    static constexpr uint32_t kMaxSyncpoints = 288u;
+    static constexpr uint32_t kGpuSyncptBase = 1u;
+    static constexpr uint32_t kGpuSyncptCount = 24u; // syncpts 1..24 (NVDEC=30, VIC=31, VDEC=172..187, VI2=190)
+    static constexpr uint32_t kGpuSyncptEnd = kGpuSyncptBase + kGpuSyncptCount;
+    static constexpr bool IsGpuSyncpt(uint32_t sp) { return sp >= kGpuSyncptBase && sp < kGpuSyncptEnd; }
+    static constexpr uint32_t kVi2ReleaseSyncpt = 190u;      // <192: 32-bit NVN/Host1x release syncpt (mode=0)
+    static constexpr uint32_t kOunceVi2ReleaseSyncpt = 192u; // >=192: 64-bit timeline syncpt for OunceVK (mode=1)
+    uint32_t syncpt_mirrored_vals_[kMaxSyncpoints]{};
+    uint32_t nx2_gpu_events_[32]{};
+    uint32_t nx2_syncpt_events_[32]{};
+    std::atomic<uint32_t> nx2_vi2_events_[16]{};
+    std::atomic<uint32_t> nx2_vi2_notif_ev_{0};
+    uint32_t vi2_notif_bits_[32]{};
+    struct Vi2DisplayNotif {
+        uint64_t name = 0;
+        uint32_t notif_idx = 0;
+    };
+    struct Vi2LayerNotif {
+        uint64_t token = 0;
+        uint32_t destroy_notif = 0;
+        uint32_t avail_notif = 0;
+        uint64_t held_slots = 0;
+    };
+    std::vector<Vi2DisplayNotif> vi2_displays_;
+    std::vector<Vi2LayerNotif> vi2_layers_;
+    uint64_t vi2_recorded_ticks_[15]{};
+    bool vi2_recorded_valid_[15]{};
+    std::unordered_map<uint32_t, uint64_t> nv_ch_user_data_;
+    uint32_t nx2_chat_events_[8]{}; // nx2:chat (nn::chat::gsv) TIPC 11 events, by id
+    uint32_t nx2_camera_event_ = 0; // nx2:camera (gsv 602) CMIF 21 camera system event
+    uint32_t chat_session_events_[4]{}; // chat:u session commands 1-4 (never signalled outside a chat room)
+    std::atomic<uint32_t> nx2_vi2_vsync_mask_{0};
+    std::atomic<uint32_t> audren_event_handle_{0};
+    std::atomic<uint32_t> audout_event_handle_{0};
+    std::atomic<uint32_t> audren_tick_acc_{0};
+    bool audren_started_ = false;
+    uint32_t audren_sample_rate_ = 48000u;
+    uint32_t audren_sample_count_ = 240u;
+    uint32_t audren_mix_buffer_count_ = 24u;
+    uint32_t audren_time_limit_ = 100u;
+    uint32_t audren_voice_drop_param_ = 0x3f800000u;
+    platform::Ps5AudioOut audio_out_{};
+    audio::AudrenMixer audren_mixer_{};
+    audio::HwOpusPool hwopus_pool_{};
+    struct AudOutBuf {
+        uint64_t client_ptr = 0;
+        uint64_t samples_va = 0;
+        uint64_t data_sz = 0;
+        size_t frames_total = 0;
+        size_t frames_consumed = 0;
+    };
+    mutable pthread_mutex_t audout_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    std::deque<AudOutBuf> audout_appended_;
+    std::deque<AudOutBuf> audout_registered_;
+    std::deque<uint64_t> audout_released_;
+    uint64_t audout_played_samples_ = 0;
+    uint32_t audout_state_ = 1; // 0=Started, 1=Stopped
+    void PumpAudOut(uint32_t stereo_frames);
+    struct HwacodInstance {
+        bool live = false;
+        uint32_t kind = 1;
+        uint32_t rate = 48000;
+        uint32_t channels = 2;
+        uint32_t frame_samples = 960;
+        uint64_t pool_key = 0;
+    };
+    struct HwacodManagerState {
+        uint16_t tag = 0;
+        uint32_t event_handle = 0;
+        uint64_t process_address = 0;
+        uint64_t process_size = 0;
+        uint64_t ring = 0;
+        uint32_t io_offset = 0;
+        uint32_t io_size = 0;
+        uint32_t instance_count = 0;
+        uint32_t input_stride = 0;
+        uint32_t output_stride = 0;
+        uint32_t io_count = 0;
+        uint32_t write_index = 0;
+        std::vector<HwacodInstance> instances;
+    };
+    std::unordered_map<uint64_t, HwacodManagerState> hwacod_managers_;
+    uint16_t hwacod_next_tag_ = 1u;
+    static constexpr uint32_t kVdecSyncptBase = 172u;
+    static constexpr uint32_t kVdecSyncptCount = 16u;
+    struct VdecSession {
+        IpcHle* owner = nullptr;
+        uint32_t syncpt = kVdecSyncptBase;
+        std::atomic<uint32_t> event_handle{0};
+        pthread_mutex_t ready_mtx = PTHREAD_MUTEX_INITIALIZER;
+        bool ready_running = true;
+        int32_t wait_slot = -1;
+        uint32_t wait_val = 0;
+        video::Nx2VideoEngine engine{};
+        VdecSession() {
+            pthread_mutexattr_t attr{};
+            pthread_mutexattr_init(&attr);
+            pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT);
+            if (pthread_mutex_init(&ready_mtx, &attr) != 0) {
+                pthread_mutex_init(&ready_mtx, nullptr);
+            }
+            pthread_mutexattr_destroy(&attr);
+        }
+        ~VdecSession() {
+            engine.Shutdown();
+            pthread_mutex_destroy(&ready_mtx);
+        }
+    };
+    std::shared_ptr<VdecSession> GetOrCreateVdecSession(uint32_t session_handle);
+    void InitVdecEngine(VdecSession* sess);
+    mutable pthread_mutex_t vdec_sessions_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    std::unordered_map<uint32_t, std::shared_ptr<VdecSession>> vdec_sessions_;
+    uint32_t vdec_next_syncpt_rr_ = 0;
+    std::atomic<uint32_t> vdec_total_completed_{0};
+    pthread_mutex_t vdec_wait_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    mutable pthread_mutex_t vdec_img_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    struct NativeMemEntry {
+        uint32_t id = 0;
+        uint64_t addr = 0;
+        uint64_t size = 0;
+        uint32_t parent = 0;
+        uint64_t parent_offset = 0;
+        bool is_gpu_va = false;
+    };
+    struct NativeImgEntry {
+        uint32_t id = 0;
+        uint32_t mem_id = 0;
+        uint64_t offset = 0;
+        uint64_t size = 0;
+        uint32_t pref[16]{};
+    };
+    struct DecoderImgEntry {
+        uint32_t id = 0;
+        uint32_t mem_id = 0;
+        uint64_t offset = 0;
+        uint64_t size = 0;
+        uint32_t pref[16]{};
+        bool gpu_read = false;
+        bool pitch_frame = false;
+        uint32_t gpu_maps = 0;
+        bool mapped_here = false;
+        bool primary_mapped = false;
+        std::vector<uint64_t> alias_gpu_vas;
+    };
+    std::vector<NativeMemEntry> native_mems_;
+    std::vector<NativeImgEntry> native_imgs_;
+    std::vector<DecoderImgEntry> decoder_imgs_;
+    uint64_t next_decoder_alias_va_ = 0xB000000000ull;
+    uint32_t active_decoder_aliases_ = 0;
+    uint64_t present_count_ = 0;
+    bool am_focus_msg_sent_ = false;
+    pthread_mutex_t ipc_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_t save_fs_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_t audren_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_t hwopus_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_t hid_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_t bsd_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t bsd_cv_ = PTHREAD_COND_INITIALIZER;
+    uint64_t bsd_write_epoch_ = 0;
+    uint64_t bsd_close_epoch_ = 0;
+    int32_t bsd_next_fd_ = 1;
+    uint64_t bsd_loopback_mask_ = 0;
+    bool bsd_shutdown_ = false;
+    std::atomic<uint64_t> vsync_ticks_{0};
+    std::atomic<bool> vsync_stop_{false};
+    pthread_mutex_t vsync_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t vsync_cv_ = PTHREAD_COND_INITIALIZER;
+    pthread_mutex_t vi2_pace_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    struct Vi2PendingFlip {
+        uint64_t target_vt = 0;
+        uint64_t layer_token = 0;
+        uint32_t slot = 0;
+        uint32_t avail_notif = 0xFFFFFFFFu;
+        uint32_t rel_val = 0;
+    };
+    std::deque<Vi2PendingFlip> vi2_pending_flips_;
+    uint32_t vi2_rel_seq_ = 0;
+    std::atomic<uint32_t> vi2_rel_issued_{0};
+    std::atomic<bool> vi2_rel_wait_seen_{false};
+    struct Vi2RelWaiter {
+        bool active = false;
+        uint32_t target = 0;
+        uint32_t event_handle = 0;
+    };
+    Vi2RelWaiter vi2_rel_waiters_[32]{};
+    uint32_t active_vi2_rel_waiters_ = 0;
+    uint64_t pace_last_vsync_tick_ = 0;
+    uint64_t last_present_pace_vt_ = 0;
+    pthread_mutex_t pres_stat_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    uint64_t pres_prev_done_ns_ = 0;
+    uint64_t pres_win_start_ns_ = 0;
+    double pres_last_dt_ms_ = 16.67;
+    double pres_last_qp_ms_ = 0.0;
+    double pres_cur_p99_ms_ = 16.67;
+    double pres_win_max_dt_ = 0.0;
+    uint32_t pres_win_drops_ = 0;
+    uint32_t pres_win_cnt_ = 0;
+    float pres_fdt_ring_[300]{};
+    uint32_t pres_fdt_pos_ = 0;
+    uint32_t pres_fdt_filled_ = 0;
+    std::atomic<uint64_t> last_pres_enter_ns_{0};
+    std::atomic<uint64_t> last_pres_queued_ns_{0};
+    std::atomic<uint64_t> last_pres_exit_ns_{0};
+    std::atomic<uint64_t> last_guest_cpu_ns_{0};
+    std::atomic<uint64_t> last_pres_wait_ns_{0};
+    std::atomic<uint64_t> last_pres_snap_ns_{0};
+    std::atomic<uint64_t> last_pres_pace_ns_{0};
+    std::atomic<uint64_t> acc_guest_sp_wait_ns_{0};
+    uint64_t host_vblank_ns_ = 16'683'350ull;
+    uint64_t pace_last_deadline_ns_ = 0;
+    uint32_t last_swap_word_ = 0xFFFFFFFFu;
+    std::atomic<uint32_t> last_swap_interval_{1};
+
+    struct NvMapEntry {
+        uint32_t handle = 0;
+        uint32_t size = 0;
+        uint64_t guest_va = 0;
+        uint64_t gpu_iova = 0;
+    };
+    static constexpr size_t kMaxNvMaps = 1024;
+    NvMapEntry nvmaps_[kMaxNvMaps]{};
+    uint32_t next_nvmap_handle_ = 1;
+    uint64_t next_gpu_iova_ = 0x100000000ull;
+    uint64_t as_va_start_ = 0x04000000ull;
+    uint64_t as_va_split_ = 0x100000000ull;
+    uint64_t as_va_end_ = 0x10000000000ull;
+    bool as_has_big_pages_ = true;
+    struct NvAsState {
+        uint64_t va_start = 0x04000000ull;
+        uint64_t va_split = 0x100000000ull;
+        uint64_t va_end = 0x10000000000ull;
+        uint32_t big_page_size = 0x20000u;
+        bool has_big_pages = true;
+    };
+    std::unordered_map<uint32_t, NvAsState> nv_as_state_;
+    std::unordered_map<uint32_t, uint32_t> nv_ch_syncpt_;
+    uint32_t nv_ch_syncpt_rr_ = 0;
+    uint32_t GetOrAllocGpuChannelSyncpt(uint32_t fd);
+    uint32_t syncpoints_[kMaxSyncpoints]{};
+    struct GpuMemReg {
+        uint32_t handle = 0;
+        uint64_t cpu_va = 0;
+        uint64_t size = 0;
+    };
+    struct GpuVaMap {
+        uint64_t gpu_va = 0;
+        uint64_t cpu_va = 0;
+        uint64_t size = 0;
+        uint32_t handle = 0;
+        uint64_t mem_offset = 0;
+    };
+    static constexpr size_t kMaxGpuRegs = 8192;
+    static constexpr size_t kMaxGpuMaps = 32768;
+    static constexpr size_t kGpuRegHashSize = 16384;
+    static constexpr size_t kGpuMapBuckets = 4096;
+    static constexpr size_t kMaxGpuMapNodes = 262144;
+    static constexpr size_t kMaxBigGpuMaps = 512;
+    struct GpuMapNode {
+        uint32_t map_idx = 0;
+        int32_t next = -1;
+    };
+    GpuMemReg gpu_regs_[kMaxGpuRegs]{};
+    size_t gpu_reg_count_ = 0;
+    int32_t gpu_reg_hash_[kGpuRegHashSize]{};
+    GpuVaMap gpu_maps_[kMaxGpuMaps]{};
+    std::atomic<uint8_t> gpu_map_overlapped_[kMaxGpuMaps]{};
+    std::atomic<size_t> gpu_map_count_{0};
+    // Only advances after all buckets and the translation epoch are visible.
+    std::atomic<size_t> indexed_map_count_{0};
+    std::atomic<int32_t> gpu_map_buckets_[kGpuMapBuckets]{};
+    std::vector<GpuMapNode> gpu_map_nodes_;
+    uint32_t gpu_map_node_used_ = 0;
+    uint32_t gpu_big_maps_[kMaxBigGpuMaps]{};
+    std::atomic<size_t> gpu_big_map_count_{0};
+    std::atomic<bool> gpu_map_index_overflow_{false};
+    mutable GpuVaMap gpu_tlb_[4096]{};
+    mutable GpuVaMap ipc_gpu_tlb_[512]{};
+    mutable uint64_t ipc_gpu_tlb_seen_epoch_ = 0;
+    // Completed-slot readback may dispatch all four workers while the
+    // renderer translates a prefix. Keep their span caches independent.
+    static constexpr uint32_t kPrefixLane = 4u;
+    mutable GpuVaMap worker_tlb_[kPrefixLane + 1][4096]{};
+    mutable uint64_t worker_tlb_epoch_[kPrefixLane + 1]{};
+    static constexpr size_t kSemRegionTableSize = 16384;
+    static constexpr size_t kSemDirectTableSize = 2048;
+    static constexpr uint64_t kSemRegionTombstone = 2ull;
+    std::atomic<uint64_t> sem_region_table_[kSemRegionTableSize]{};
+    std::atomic<uint64_t> sem_direct_words_[kSemDirectTableSize]{};
+    size_t sem_region_count_ = 0;
+
+    void AddSemRegion(uint64_t start);
+    void RemoveSemRegion(uint64_t start);
+    bool IsSemRegionFirstPage(uint64_t cpu_va) const;
+    bool IsSemRegionSecondPage(uint64_t cpu_va) const;
+    void AddSemDirectWord(uint64_t cpu_va);
+    bool IsSemDirectWord(uint64_t cpu_va) const;
+
+    void AddGpuReg(uint32_t handle, uint64_t cpu_va, uint64_t size);
+    const GpuMemReg* FindGpuReg(uint32_t handle) const;
+    bool RemoveGpuReg(uint32_t handle, GpuMemReg* out_removed = nullptr);
+    void AddGpuMap(const GpuVaMap& m, bool bump_tlb = true);
+    const GpuVaMap* FindGpuMapLockFree(uint64_t gpu_va) const;
+    GpuVaMap MakeGpuTlbEntry(const GpuVaMap* m, uint64_t gpu_va) const;
+    uint64_t TranslateGpuVa(uint64_t gpu_va) const;
+    uint64_t TranslateGpuVaMapped(uint64_t gpu_va) const;
+    uint64_t TranslateGpuVaLockFree(uint64_t gpu_va) const;
+    uint64_t TranslateGpuVaSpan(uint64_t gpu_va, uint64_t* out_contig) const;
+    uint64_t TranslateGpuVaSpanIpc(uint64_t gpu_va, uint64_t* out_contig) const;
+    uint64_t TranslateGpuVaSpanTS(uint64_t gpu_va, uint64_t* out_contig, uint32_t worker_id) const;
+    uint64_t ResolveNativeImageGpuVa(uint32_t image_id) const;
+    void MirrorSyncptValue(uint32_t id, uint32_t val);
+    void PollSyncptMemory(bool force_ack, int32_t changed_id = -1);
+    void AdvanceCompletedGpuSyncpt(uint32_t sp, uint32_t val);
+    void AdvanceVi2ReleaseSyncpt(uint32_t val);
+    void PollCompletedSlotSyncpt();
+    void DrainSlotReadbacks(uint32_t slot, bool prof_log, double fence_ms,
+                            bool drain_ssbos = true, bool concurrent_guest = false);
+    void WriteGpuSemaphore(uint64_t gpu_va, uint32_t payload, bool long_report);
+    void WriteGpuSemaphoreImmediate(uint64_t gpu_va, uint32_t payload, bool long_report);
+    void FlushPendingSemaphores();
+    void FlushSlotSemaphores(uint32_t slot);
+    bool Stage1HasPendingReadback() const;
+    void ExecuteGpfifoEntry(uint64_t gpu_va, uint32_t num_words);
+    void ExecuteGpfifoWords(const uint32_t* w, uint32_t num_words, uint64_t base_gpu_va = 0, uint32_t next_hdr = 0);
+    static void WaitForVsyncTickCb(uint64_t target_tick, void* user);
+    static void PresentDoneCb(uint64_t pres_seq, uint64_t done_ns, double present_ms, void* user);
+    void EnsureGpuThreadStarted();
+    void DrainGpuThread();
+    static void* GpuThreadEntry(void* arg);
+    void GpuThreadLoop();
+
+    struct PendingGpuSem {
+        uint64_t gpu_va = 0;
+        uint32_t payload = 0;
+        bool long_report = false;
+    };
+    struct Syncpt1Waiter {
+        bool active = false;
+        uint32_t sp_id = 1u;
+        uint32_t target = 0;
+        uint32_t event_handle = 0;
+    };
+    struct GpuWorkItem {
+        bool is_present = false;
+        bool is_offscreen_flush = false;
+        uint64_t present_seq = 0;
+        uint64_t present_rt_va = 0;
+        uint64_t pace_vsync_tick = 0;
+        uint32_t present_shown_size = 0;
+        uint32_t present_flags = 0;
+        uint32_t dirty_table_idx = 0;
+        uint32_t syncpt_id = 1u;
+        uint32_t post_syncpt1 = 0;
+        int32_t channel = 0; // nvdrv fd of the submitting channel
+        uint64_t submit_ns = 0;
+        uint64_t queued_ns = 0;
+        std::vector<uint32_t> entry_lengths;
+        std::vector<uint64_t> entry_gvas;
+        std::vector<uint32_t> words;
+    };
+    void ParseSubmission(GpuWorkItem& item);
+    // Follows exclusive Stage 1 ownership. Published once at EndFrame.
+    struct ParseTiming {
+        struct Channel {
+            int32_t id = 0;
+            uint32_t count = 0, first_fence = 0, last_fence = 0, parked = 0;
+            uint64_t ns = 0;
+        } channels[4]{};
+        uint32_t count = 0, parked = 0, forced = 0, extra = 0;
+        uint64_t first_submit = 0, last_submit = 0, first_queued = 0, last_queued = 0;
+        uint64_t begin = 0, end = 0, ns = 0, max_wait = 0;
+        uint64_t peak_submit = 0, peak_queued = 0, peak_begin = 0, peak_end = 0;
+        uint32_t peak_channel = 0, peak_words = 0;
+    } parse_timing_;
+    void PublishParseTiming(uint64_t seq);
+    void SampleMemoryTiming(uint64_t seq);
+    memory::FaultStats previous_faults_{};
+    struct alignas(64) CoreTiming {
+        std::atomic<uint64_t> jit_ns{0}, wait_ns{0};
+    } guest_timing_[8];
+    uint64_t previous_jit_ns_ = 0, previous_wait_ns_ = 0;
+    uint64_t previous_core_jit_[6]{}, previous_core_wait_[6]{};
+    uint64_t renderer_mask_ = 0;
+    // A single sealed frame can be in the renderer while Stage 1 fills the
+    // other arena. Only the producer pops submissions. gpu_mtx_ publishes
+    // every state transition and protects the one outstanding geometry job.
+    enum class FramePhase : uint8_t { Idle, Sealed, Resolving, Geometry, Recording, Retiring };
+    struct SealedFrame : gpu::Stage1FrontEnd::FrameArena {
+        GpuWorkItem request;
+        gpu::Stage1FrameStats stats{};
+        size_t shader_count = 0;
+        uint32_t gpu_syncpts[kGpuSyncptEnd]{};
+        std::vector<PendingGpuSem> sems;
+    } recording_frame_;
+    FramePhase frame_phase_ = FramePhase::Idle;
+    std::unique_ptr<gpu::GeometryPlan> geometry_;
+    std::unique_ptr<VertexPreflight> preflight_;
+    gpu::Stage1FrontEnd::DrawPrefix pending_prefix_{};
+    bool preparing_prefix_ = false;
+    static void PublishDrawPrefix(gpu::Stage1FrontEnd::DrawPrefix input, void* user);
+    bool PrepareDrawPrefix(gpu::Stage1FrontEnd::DrawPrefix input);
+    static void ValidateIndices(uint32_t begin, uint32_t end, uint32_t wid, void* user);
+    template<bool Early>
+    static void PrepareVertices(uint32_t begin, uint32_t end, uint32_t wid, void* user);
+    static void* RenderThreadEntry(void* arg);
+    void SealFrame(GpuWorkItem&& request);
+    void RenderSealedFrame();
+    void CompletePresent();
+    bool ScheduleGeometry();
+    void JoinGeometry(uint64_t seq);
+    void ServiceRenderer(); // enters and returns with gpu_mtx_ held
+    pthread_t render_thread_{};
+    pthread_cond_t render_cv_ = PTHREAD_COND_INITIALIZER;
+    bool render_started_ = false;
+    bool parse_busy_ = false;
+    uint32_t next_parse_dirty_idx_ = 0;
+    uint64_t parallel_parse_ns_ = 0;
+    uint64_t parallel_parse_end_ns_ = 0;
+    uint64_t overlap_ns_ = 0;
+    uint32_t overlap_frames_ = 0;
+    uint32_t overlap_windows_ = 0;
+    std::vector<PendingGpuSem> pending_sems_;
+    std::vector<PendingGpuSem> slot_pending_sems_[2];
+    bool slot_has_dma_rb_[2]{};
+    uint64_t pending_rb_sem_since_ns_ = 0;
+    uint64_t parked_since_ns_ = 0; // monotonic timestamp when Stage 1 channel first parked on a semaphore
+    uint32_t parked_min_gpu_syncpt_[kGpuSyncptEnd]{}; // fence of the first submit left parked per GPU syncpt; 0 when nothing is parked
+    uint32_t submitted_gpu_syncpt_[kGpuSyncptEnd]{};
+    uint32_t frame_max_gpu_syncpt_[kGpuSyncptEnd]{};
+    uint32_t slot_gpu_syncpt_[2][kGpuSyncptEnd]{};
+    Syncpt1Waiter syncpt1_waiters_[32]{};
+    uint32_t active_syncpt1_waiters_ = 0;
+    std::atomic<uint32_t> syncpt_mem_armed_mask_{0};
+    std::atomic<bool> syncpt1_poll_req_{false};
+    pthread_t gpu_thread_{};
+    bool gpu_thread_started_ = false;
+    bool gpu_stop_ = false;
+    bool gpu_busy_ = false;
+    std::atomic<uint32_t> gpu_drain_waiters_{0};
+    pthread_mutex_t gpu_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t gpu_cv_ = PTHREAD_COND_INITIALIZER;
+    pthread_cond_t gpu_done_cv_ = PTHREAD_COND_INITIALIZER;
+    std::deque<GpuWorkItem> gpu_queue_;
+    std::vector<GpuWorkItem> gpu_free_pool_;
+    uint64_t gpu_present_submitted_ = 0;
+    uint64_t gpu_present_snapped_ = 0;
+    uint64_t gpu_present_done_ = 0;
+    std::atomic<uint64_t> gpu_tlb_epoch_{0};
+    mutable uint64_t gpu_tlb_seen_epoch_ = 0;
+    pthread_mutex_t remap_inval_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<std::pair<uint64_t, uint64_t>> pending_remap_tex_invals_;
+    std::vector<std::pair<uint64_t, uint64_t>> pending_sparse_map_notifies_;
+    std::atomic<uint64_t> unmapped_gpu_bytes_since_3d_{0};
+
+    // Persistent GPU subchannel / DMA / I2M state across GPFIFO entries
+    uint32_t subch_class_[8]{};
+    uint64_t dma_sem_addr_ = 0;
+    uint32_t dma_sem_payload_ = 0;
+    uint64_t dma_src_addr_ = 0;
+    uint64_t dma_dst_addr_ = 0;
+    uint32_t dma_pitch_in_ = 0;
+    uint32_t dma_pitch_out_ = 0;
+    uint32_t dma_line_len_ = 0;
+    uint32_t dma_line_count_ = 0;
+    uint64_t dma_copies_executed_ = 0;
+    uint64_t i2m_uploads_executed_ = 0;
+    uint32_t i2m_line_len_ = 0;
+    uint32_t i2m_line_count_ = 0;
+    uint64_t i2m_dst_addr_ = 0;
+    uint32_t i2m_dst_pitch_ = 0;
+    uint32_t i2m_offset_ = 0;
+    bool i2m_linear_ = false;
+    bool i2m_active_ = false;
+
+    platform::MultiPadSet pads_{};
+    ui::PadMap button_map_{};
+    uint32_t stick_deadzone_pct_ = 10u;
+    uint32_t overlay_hotkey_ = 0u;
+    bool overlay_hotkey_held_ = false;
+    uint32_t quit_hotkey_ = 0u;
+    bool quit_hotkey_armed_ = false;
+    std::atomic<bool> exit_to_menu_requested_{false};
+    ExitRequestFn on_exit_requested_ = nullptr;
+    void* on_exit_ctx_ = nullptr;
+    ui::PerfOverlay* perf_overlay_ = nullptr;
+    gpu::DebugControlState* dbg_state_ = nullptr;
+    uint32_t cached_dm_free_mib_ = 0;
+    std::atomic<uint64_t> hid_shmem_va_{0};
+    uint64_t ipc_calls_ = 0;
+    uint64_t svc_counts_[32]{};
+    uint64_t gpfifo_submits_ = 0;
+    double last_vb_ms_ = 0.0;
+    double last_tex_ms_ = 0.0;
+    double last_gpu_rec_ms_ = 0.0;
+    double last_gpu_wait_ms_ = 0.0;
+    double last_gpu_busy_ms_ = 0.0;
+    double last_acq_ms_ = 0.0;
+    double last_pres_ms_ = 0.0;
+    double last_slot_ms_ = 0.0;
+    double acc_guest_wait_ms_ = 0.0;
+    double acc_sp_wait_ms_ = 0.0;
+    bool frame_open_ = false;
+};
+
+} // namespace mariachii::kernel

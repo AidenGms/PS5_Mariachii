@@ -1,0 +1,67 @@
+#version 450
+layout(local_size_x = 4, local_size_y = 1, local_size_z = 1) in;
+
+struct Vertex {
+    vec4 pos_uv;   // xy = NDC pos, zw = tex2d UV
+    vec4 weights;  // x = tex2d weight, y = offscreen RT weight, zw = offscreen RT UV
+};
+
+layout(std430, set = 0, binding = 0) buffer OutBuf {
+    uint indirect_cmd[4];
+    uint pad[12];
+    Vertex verts[24];
+} out_buf;
+
+void main() {
+    uint q = gl_GlobalInvocationID.x;
+    if (q >= 4u) return;
+
+    if (q == 0u) {
+        out_buf.indirect_cmd[0] = 24u; // vertexCount
+        out_buf.indirect_cmd[1] = 1u;  // instanceCount
+        out_buf.indirect_cmd[2] = 0u;  // firstVertex
+        out_buf.indirect_cmd[3] = 0u;  // firstInstance
+    }
+
+    float x0 = (q == 0u || q == 2u) ? -1.0 : 0.0;
+    float x1 = x0 + 1.0;
+    float y0 = (q == 0u || q == 1u) ? -1.0 : 0.0;
+    float y1 = y0 + 1.0;
+
+    vec2 uv_tex = vec2(0.25, 0.25);
+    vec2 uv_rt = vec2(0.25, 0.50);
+    vec2 w = vec2(1.0, 0.0);
+
+    if (q == 0u) {
+        uv_tex = vec2(0.25, 0.25); // Red tile (230, 30, 30)
+        w = vec2(1.0, 0.0);
+    } else if (q == 1u) {
+        uv_tex = vec2(0.75, 0.75); // Green tile (30, 230, 50)
+        w = vec2(1.0, 0.0);
+    } else if (q == 2u) {
+        uv_rt = vec2(0.25, 0.50);  // Blue offscreen half (30, 70, 235)
+        w = vec2(0.0, 1.0);
+    } else {
+        uv_tex = vec2(0.25, 0.75); // Amber tile (205, 130, 0)
+        uv_rt = vec2(0.75, 0.50);  // Forest offscreen half (30, 70, 30)
+        w = vec2(1.0, 1.0);        // Sum -> Gold (235, 200, 30)
+    }
+
+    uint base = q * 6u;
+    vec2 p0 = vec2(x0, y0);
+    vec2 p1 = vec2(x1, y0);
+    vec2 p2 = vec2(x1, y1);
+    vec2 p3 = vec2(x0, y1);
+
+    out_buf.verts[base + 0u].pos_uv = vec4(p0, uv_tex);
+    out_buf.verts[base + 1u].pos_uv = vec4(p1, uv_tex);
+    out_buf.verts[base + 2u].pos_uv = vec4(p2, uv_tex);
+    out_buf.verts[base + 3u].pos_uv = vec4(p0, uv_tex);
+    out_buf.verts[base + 4u].pos_uv = vec4(p2, uv_tex);
+    out_buf.verts[base + 5u].pos_uv = vec4(p3, uv_tex);
+
+    vec4 wv = vec4(w, uv_rt);
+    for (uint i = 0u; i < 6u; ++i) {
+        out_buf.verts[base + i].weights = wv;
+    }
+}

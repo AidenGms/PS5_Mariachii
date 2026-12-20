@@ -1,0 +1,15 @@
+#version 450
+layout(local_size_x = 1) in;
+#define OUTPUT(n) layout(std430, binding = n) writeonly buffer Buffer##n { uvec4 cmd[2]; } b##n
+OUTPUT(0); OUTPUT(1); OUTPUT(2); OUTPUT(3);
+OUTPUT(4); OUTPUT(5); OUTPUT(6); OUTPUT(7);
+
+void main() {
+    // Heavy mode draws the first 6,400 tiles once, then 3,200 additional
+    // tiles from a second indirect command in the same buffer ranges.
+    for (uint i = 0; i < 2; ++i) {
+#define DRAW(n) b##n.cmd[i] = uvec4(6, 1, 0, 0)
+        DRAW(0); DRAW(1); DRAW(2); DRAW(3);
+        DRAW(4); DRAW(5); DRAW(6); DRAW(7);
+    }
+}

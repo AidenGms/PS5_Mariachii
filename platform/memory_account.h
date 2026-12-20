@@ -1,0 +1,226 @@
+#pragma once
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#ifdef MARIACHII_HOST_BUILD
+#include <vector>
+#endif
+
+namespace mariachii::platform {
+
+enum class MemPool : uint32_t {
+    GuestWarm = 0,       // Active 64 KiB units backed by Direct Memory in GuestMemory
+    GuestPoolFree = 1,   // Free 64 KiB subunits cached in GuestMemory 2 MiB DM blocks / stock ring
+    TexSlabsUsed = 2,    // Live suballocated texture blocks inside TextureCache slabs
+    TexSlabsFree = 3,    // Free suballocated capacity inside TextureCache slabs
+    TexDedicated = 4,    // Dedicated texture VkDeviceMemory + sparse tiles + ASTC GPU scratch
+    RtArenasUsed = 5,    // Live RT/depth allocations inside ParallelRecorder RtMemoryArena
+    RtArenasFree = 6,    // Free capacity inside ParallelRecorder RtMemoryArena chunks
+    GpuFixedRings = 7,   // Committed non-sparse DeviceBumpBuffers (readback, counters, small rings)
+    GpuSparseChunks = 8, // Bound physical chunks in demand-backed sparse DeviceBumpBuffers
+    HeapPw = 9,          // Piecewise Direct Memory fallback allocations (heap_fallback.cpp)
+    PackedDm = 10,       // Physical slabs backing packed pages outside the guest block pool
+    FlexPack = 11,       // Flexible memory slab and read cache capacity (informational)
+    // Additional views of physical owners or reservations, excluded from the budget sum.
+    JitReserved = 12,    // Virtual bytes across RX/RW mappings
+    JitDirect = 13,      // Committed lazy backing in SDK direct allocations
+    JitFlex = 14,        // Eager JIT shared backing, counted once for both views
+    SparseReserved = 15, // Sparse ring VA, including unbound chunks
+    TexRetired = 16,     // Pending reaping at last texture eviction check
+    Count = 17
+};
+
+constexpr bool IsDirectMemoryPool(MemPool pool) {
+    return static_cast<uint32_t>(pool) < static_cast<uint32_t>(MemPool::FlexPack);
+}
+
+const char* MemPoolName(MemPool pool);
+
+struct DmBudgetFigures {
+    uint64_t pool_total_bytes = 0;
+    uint64_t budget_bytes = 0;
+    uint64_t target_bytes = 0;
+    uint64_t usage_bytes = 0;
+    uint64_t free_bytes = 0;
+    uint64_t largest_free_bytes = 0;
+    uint64_t over_target_bytes = 0;
+    uint64_t over_budget_bytes = 0;
+    bool valid = false;
+};
+
+struct MemoryScoreboardSnapshot {
+    uint64_t pool_bytes[static_cast<size_t>(MemPool::Count)]{};
+    uint64_t tracked_dm_bytes = 0;
+    uint64_t untracked_dm_bytes = 0;
+    DmBudgetFigures budget{};
+};
+
+namespace MemoryAccount {
+
+// Independent physical allocation ledger. Logical pool totals can overlap this
+// view and must not be added to it. Captures include partially released blocks.
+struct DirectStats {
+    uint64_t live_bytes = 0, peak_bytes = 0, faults = 0;
+};
+DirectStats DirectUsage();
+// Physical free bytes follow successful allocations, including driver overhead.
+// Largest contiguous range is a hint from the last hardware survey.
+bool QueryImageHeadroom(uint64_t& free_bytes, uint64_t* largest_hint = nullptr);
+void RecordImageReclaim(uint64_t elapsed_ns, bool denied);
+uint64_t LastImageDenialNs();
+#ifdef MARIACHII_HOST_BUILD
+void HostDirectAlloc(int64_t base, size_t bytes, uintptr_t caller);
+void HostDirectFree(int64_t base, size_t bytes);
+struct HostDmExtent {
+    struct Run { int64_t offset; size_t bytes; };
+    int64_t offset = -1;
+    size_t bytes = 0;
+    std::vector<Run> pieces;
+};
+bool ReserveHostGpuDm(size_t bytes, HostDmExtent& out);
+void ReleaseHostGpuDm(HostDmExtent& extent);
+#endif
+
+void AddPoolBytes(MemPool pool, int64_t delta_bytes);
+void SetPoolBytes(MemPool pool, uint64_t bytes);
+uint64_t GetPoolBytes(MemPool pool);
+
+void OnDmStatsRefreshed(uint64_t total_bytes, uint64_t free_bytes, uint64_t largest_bytes);
+void SetBudgetOverrideMiB(uint64_t mib);
+
+DmBudgetFigures QueryDmBudget(uint64_t frame_id = 0);
+MemoryScoreboardSnapshot Snapshot(uint64_t frame_id = 0);
+
+void LogScoreboard(const char* tag, uint64_t frame_id = 0);
+void MaybeLogPeriodic(uint64_t frame_id = 0);
+
+} // namespace MemoryAccount
+
+enum class StallWaitKind : uint32_t {
+    None = 0,
+    DmFallbackWait = 1,
+    UnitLockSpin = 2,
+    HostIoWait = 3,
+    VkFenceWait = 4,
+    VkQueueLock = 5,
+    PipelineCompile = 6,
+    GuestCoreWait = 7,
+    TexCacheWait = 8,
+};
+
+const char* StallWaitKindName(StallWaitKind kind);
+
+struct alignas(64) StallSlot {
+    std::atomic<uint32_t> occupied{0};
+    std::atomic<uint32_t> logical_tid{0};
+    std::atomic<uint32_t> kind{0};
+    std::atomic<uint32_t> depth{0};
+    std::atomic<uint64_t> arg{0};
+    std::atomic<uint64_t> since_ms{0};
+    static constexpr size_t kNameBytes = 32;
+    std::atomic<char> name[kNameBytes]{};
+};
+static_assert(sizeof(StallSlot) == 64, "StallSlot must occupy one 64B cache line");
+
+namespace StallWatchdog {
+
+void TickCoarseClock(uint64_t now_ms);
+uint64_t CoarseNowMs();
+
+void SetCurrentThreadName(const char* name);
+StallSlot* GetCurrentThreadSlot();
+StallSlot* TryGetInitializedThreadSlot() noexcept;
+
+void OnFramePresented();
+uint32_t ActiveWaitCount();
+void DumpActiveWaits(const char* reason);
+bool CheckAndDumpIfStalled(uint64_t threshold_ms);
+
+} // namespace StallWatchdog
+
+class ScopedStallNote {
+public:
+    explicit ScopedStallNote(StallWaitKind kind, uint64_t arg = 0) noexcept {
+        slot_ = StallWatchdog::GetCurrentThreadSlot();
+        if (!slot_) return;
+        const uint32_t d = slot_->depth.load(std::memory_order_relaxed);
+        prev_kind_ = slot_->kind.load(std::memory_order_relaxed);
+        prev_arg_ = slot_->arg.load(std::memory_order_relaxed);
+        prev_since_ = slot_->since_ms.load(std::memory_order_relaxed);
+        slot_->depth.store(d + 1u, std::memory_order_relaxed);
+        slot_->arg.store(arg, std::memory_order_relaxed);
+        slot_->since_ms.store(StallWatchdog::CoarseNowMs(), std::memory_order_relaxed);
+        slot_->kind.store(static_cast<uint32_t>(kind), std::memory_order_release);
+    }
+
+    ~ScopedStallNote() noexcept {
+        if (!slot_) return;
+        const uint32_t d = slot_->depth.load(std::memory_order_relaxed);
+        const uint32_t next_d = (d > 0u) ? (d - 1u) : 0u;
+        slot_->depth.store(next_d, std::memory_order_relaxed);
+        if (next_d == 0u) {
+            slot_->kind.store(static_cast<uint32_t>(StallWaitKind::None), std::memory_order_release);
+            slot_->arg.store(0ull, std::memory_order_relaxed);
+            slot_->since_ms.store(0ull, std::memory_order_relaxed);
+        } else {
+            slot_->arg.store(prev_arg_, std::memory_order_relaxed);
+            slot_->since_ms.store(prev_since_, std::memory_order_relaxed);
+            slot_->kind.store(prev_kind_, std::memory_order_release);
+        }
+    }
+
+    ScopedStallNote(const ScopedStallNote&) = delete;
+    ScopedStallNote& operator=(const ScopedStallNote&) = delete;
+
+private:
+    StallSlot* slot_ = nullptr;
+    uint32_t prev_kind_ = 0;
+    uint64_t prev_arg_ = 0;
+    uint64_t prev_since_ = 0;
+};
+
+// Async-signal-safe variant that updates an already-registered thread slot without allocating
+// or calling snprintf (safe inside SIGSEGV fault handlers such as EnsureWarm).
+class ScopedSignalSafeStallNote {
+public:
+    explicit ScopedSignalSafeStallNote(StallWaitKind kind, uint64_t arg = 0) noexcept {
+        slot_ = StallWatchdog::TryGetInitializedThreadSlot();
+        if (!slot_) return;
+        const uint32_t d = slot_->depth.load(std::memory_order_relaxed);
+        prev_kind_ = slot_->kind.load(std::memory_order_relaxed);
+        prev_arg_ = slot_->arg.load(std::memory_order_relaxed);
+        prev_since_ = slot_->since_ms.load(std::memory_order_relaxed);
+        slot_->depth.store(d + 1u, std::memory_order_relaxed);
+        slot_->arg.store(arg, std::memory_order_relaxed);
+        slot_->since_ms.store(StallWatchdog::CoarseNowMs(), std::memory_order_relaxed);
+        slot_->kind.store(static_cast<uint32_t>(kind), std::memory_order_release);
+    }
+
+    ~ScopedSignalSafeStallNote() noexcept {
+        if (!slot_) return;
+        const uint32_t d = slot_->depth.load(std::memory_order_relaxed);
+        const uint32_t next_d = (d > 0u) ? (d - 1u) : 0u;
+        slot_->depth.store(next_d, std::memory_order_relaxed);
+        if (next_d == 0u) {
+            slot_->kind.store(static_cast<uint32_t>(StallWaitKind::None), std::memory_order_release);
+            slot_->arg.store(0ull, std::memory_order_relaxed);
+            slot_->since_ms.store(0ull, std::memory_order_relaxed);
+        } else {
+            slot_->arg.store(prev_arg_, std::memory_order_relaxed);
+            slot_->since_ms.store(prev_since_, std::memory_order_relaxed);
+            slot_->kind.store(prev_kind_, std::memory_order_release);
+        }
+    }
+
+    ScopedSignalSafeStallNote(const ScopedSignalSafeStallNote&) = delete;
+    ScopedSignalSafeStallNote& operator=(const ScopedSignalSafeStallNote&) = delete;
+
+private:
+    StallSlot* slot_ = nullptr;
+    uint32_t prev_kind_ = 0;
+    uint64_t prev_arg_ = 0;
+    uint64_t prev_since_ = 0;
+};
+
+} // namespace mariachii::platform

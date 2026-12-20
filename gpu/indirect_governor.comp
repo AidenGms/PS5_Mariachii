@@ -1,0 +1,81 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// One independent check for each GPU-generated argument list. A workgroup
+// reservation can lose valid commands simply because another lane won a race.
+layout(local_size_x = 64) in;
+struct Job {
+    uint64_t source;
+    uint dst;
+    uint indexCapacity; // 0xFFFFFFFF = compute dispatch; 0xFFFFFFFE = non-indexed draw; else indexed max indices
+};
+layout(buffer_reference, std430, buffer_reference_align=16) readonly buffer Jobs { Job items[]; };
+layout(buffer_reference, std430, buffer_reference_align=4) readonly buffer Source { uint words[]; };
+layout(buffer_reference, std430, buffer_reference_align=4) writeonly buffer Output { uint words[]; };
+layout(buffer_reference, std430, buffer_reference_align=4) buffer Stats { uint badIndices; uint badGrid; };
+layout(push_constant, std430) uniform Params {
+    Jobs jobs;
+    Output outputBuffer;
+    Stats stats;
+    uint count;
+    uint limitX;
+    uint limitY;
+    uint limitZ;
+};
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= count) return;
+    Job job = jobs.items[i];
+    Source args = Source(job.source);
+    uint dst = job.dst;
+    uint x = args.words[0], y = args.words[1], z = args.words[2];
+    if (job.indexCapacity == 0xffffffffu) {
+        // Compute DispatchIndirect: zero corrupt/oversized grids instead of clamping to huge products.
+        uint64_t xy = uint64_t(x) * uint64_t(y);
+        if (x > limitX || y > limitY || z > limitZ || xy > 4194304ul || xy * uint64_t(z) > 4194304ul) {
+            atomicAdd(stats.badGrid, 1u);
+            x = 0u;
+            y = 0u;
+            z = 0u;
+        }
+    } else if (job.indexCapacity == 0xfffffffeu) {
+        // Non-indexed DrawArraysIndirect: {vertexCount, instanceCount, firstVertex, firstInstance}
+        uint w = args.words[3];
+        if (x > 16777216u || y > 65536u || uint64_t(x) * uint64_t(y) > 67108864ul) {
+            atomicAdd(stats.badIndices, 1u);
+            x = 0u;
+            y = 0u;
+        }
+        outputBuffer.words[dst + 3] = w;
+    } else {
+        // Indexed DrawIndexedIndirect: {indexCount, instanceCount, firstIndex, vertexOffset, firstInstance}
+        if (y > 65536u || z > job.indexCapacity) {
+            atomicAdd(stats.badIndices, 1u);
+            x = 0u;
+            y = 0u;
+            z = 0u;
+        } else {
+            uint available = job.indexCapacity - z;
+            if (x > available) {
+                atomicAdd(stats.badIndices, 1u);
+                if (x > 16777216u) {
+                    x = 0u;
+                    y = 0u;
+                } else {
+                    x = available;
+                }
+            }
+            if (uint64_t(x) * uint64_t(y) > 67108864ul) {
+                atomicAdd(stats.badIndices, 1u);
+                x = 0u;
+                y = 0u;
+            }
+        }
+        outputBuffer.words[dst + 3] = args.words[3];
+        outputBuffer.words[dst + 4] = args.words[4];
+    }
+    outputBuffer.words[dst] = x;
+    outputBuffer.words[dst + 1] = y;
+    outputBuffer.words[dst + 2] = z;
+}

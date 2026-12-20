@@ -1,0 +1,154 @@
+"""Offline checks for release provenance and cache isolation."""
+import struct
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+import gamedb_seed as seed
+import package_homebrew as release
+
+
+def label(owner, tag, text):
+    return {"game": {"value": "http://www.wikidata.org/entity/" + owner},
+            "name": {"xml:lang": tag, "value": text}, "id": {"value": "0400000000000000"}}
+
+
+class GameDBPackaging(unittest.TestCase):
+    def test_audited_snapshot(self):
+        data = seed.SEED.read_bytes()
+        count, languages, native, works = seed.check(data)
+        self.assertGreater(count, 100)
+        self.assertGreater(native, 0)
+        self.assertGreater(works, 100)
+        self.assertTrue({"en", "fr", "ja", "zh-hans", "ko"} <= languages.keys())
+        with self.assertRaises(ValueError):
+            seed.check(data + b"private")
+        with self.assertRaises(ValueError):
+            seed.check(data[:-5], approved=False)
+
+    def test_labels_only(self):
+        rows = [label("Q1", "fr", "Nuages"), label("Q1", "ja", "雲の旅"), label("Q1", "de", "<img>")]
+        for row in rows:
+            row["image"] = {"value": "private"}
+        data = seed.build(rows)
+        self.assertEqual(seed.check(data, approved=False)[1], {"fr": 1, "ja": 1})
+        self.assertEqual(seed.build(reversed(rows)), data)
+        with self.assertRaises(ValueError):
+            seed.build([*rows, label("Q2", "en", "Conflicting ID")])
+
+    def test_launcher_assets(self):
+        self.assertNotIn("sky.png", release.STATIC_UI)
+        for name in ("flags.png", "LICENSE-flag-icons.txt", "x-mark.png", "LICENSE-bootstrap-icons.txt"):
+            self.assertIn(name, release.STATIC_UI)
+            self.assertTrue((release.ROOT / "ui/assets" / name).is_file())
+
+    def test_ps5_icon_refresh_without_relink(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / release.TITLE
+            icon = root / "sce_sys/icon0.png"
+            icon.parent.mkdir(parents=True)
+            src = (release.ROOT / "platform/ps5/sce_sys/icon0.png").read_bytes()
+            self.assertEqual(src[:8], b"\x89PNG\r\n\x1a\n")
+            self.assertEqual(struct.unpack_from(">II", src, 16), (512, 512))
+            icon.write_bytes(bytes(len(src)))
+            release.stage(root)
+            self.assertEqual(icon.read_bytes(), src)
+            self.assertEqual(release.MEMBERS.count("sce_sys/icon0.png"), 1)
+
+    def test_ps5_backgrounds(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / release.TITLE
+            (root / "sce_sys").mkdir(parents=True)
+            # A replaced background has the same length as its predecessor.
+            size = 148 + 3840 * 2160
+            (root / "sce_sys/pic0.dds").write_bytes(bytes(size))
+            release.stage(root)
+            for name in ("sce_sys/pic0.dds", "sce_sys/pic1.dds"):
+                self.assertIn(name, release.MEMBERS)
+                data = release.read(root, name)
+                self.assertEqual(data, (release.ROOT / "platform/ps5" / name).read_bytes())
+                self.assertEqual(len(data), size)
+                self.assertEqual(data[:4], b"DDS ")
+                self.assertEqual(struct.unpack_from("<II", data, 12), (2160, 3840))
+                self.assertEqual(struct.unpack_from("<I", data, 28), (1,))
+                self.assertEqual(data[84:88], b"DX10")
+                self.assertEqual(struct.unpack_from("<5I", data, 128), (98, 3, 0, 1, 1))
+            self.assertEqual(release.read(root, "sce_sys/pic0.dds"), release.read(root, "sce_sys/pic1.dds"))
+            (root / "sce_sys/pic1.dds").unlink()
+            (root / "sce_sys/pic1.dds").symlink_to(root / "sce_sys/pic0.dds")
+            with self.assertRaises(ValueError):
+                release.stage(root)
+
+    def test_license_inventory(self):
+        notices = set((release.ROOT / "LICENSES").glob("*.txt"))
+        expected = {release.ROOT / f"LICENSES/{name}.txt" for name in release.LICENSES}
+        self.assertEqual(notices, expected)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / release.TITLE
+            out = Path(d) / "test.zip"
+            release.stage(root)
+            for item in release.RUNTIME:
+                path = root / item
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"test runtime")
+            release.package(root, out)
+            with zipfile.ZipFile(out) as z:
+                credit = z.read(release.TITLE + "/NOTICE.md").decode()
+                for entry in expected:
+                    key = str(entry.relative_to(release.ROOT))
+                    self.assertIn(key, credit)
+                    self.assertEqual(z.read(release.TITLE + "/" + key), entry.read_bytes())
+                for name in ("FFmpeg", "Taohid Animation", "Eden Emulator Project", "BlackBearReloaded"):
+                    self.assertIn(name, credit)
+            valid = out.read_bytes()
+            missing = root / "LICENSES/LGPL-2.1.txt"
+            missing.unlink()
+            with self.assertRaisesRegex(ValueError, "Missing"):
+                release.package(root, out)
+            missing.write_bytes(b"stale")
+            with self.assertRaisesRegex(ValueError, "Stale"):
+                release.package(root, out)
+            self.assertEqual(out.read_bytes(), valid)
+            release.stage(root)
+            release.verify(out, root)
+
+    def test_zip_isolation(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / release.TITLE
+            out = Path(d) / "test.zip"
+            release.stage(root)
+            for item in release.RUNTIME:
+                p = root / item
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"app")
+            private_marker = b"unapproved-local-cache-fixture-027"
+            for unexpected in ("ui/applications.idx", "ui/obsolete.idx", "ui/catalog.idx", "ui/extra.png",
+                               "ui/pocket-sky.ogg", "ui/sky.png", "artwork.img", "config.ini", "ui/gamedb.cc0.part",
+                               "sce_sys/background-source.png", "sce_sys/launch-background-source.png"):
+                (root / unexpected).write_bytes(private_marker)
+            release.package(root, out)
+            first = out.read_bytes()
+            with zipfile.ZipFile(out) as z:
+                self.assertTrue(all(private_marker not in z.read(key) for key in z.namelist()))
+            release.package(root, out)
+            self.assertEqual(out.read_bytes(), first)
+            (root / "ui/gamedb.cc0").write_bytes(b"downloaded")
+            with self.assertRaises(ValueError):
+                release.package(root, out)
+            self.assertEqual(out.read_bytes(), first)
+            (root / "ui/gamedb.cc0").unlink()
+            (root / "ui/gamedb.cc0").symlink_to(seed.SEED)
+            with self.assertRaises(ValueError):
+                release.package(root, out)
+            self.assertEqual(out.read_bytes(), first)
+            with zipfile.ZipFile(out, "a") as z:
+                z.writestr("extra.idx", "Unexpected cache entry")
+            with self.assertRaises(ValueError):
+                release.verify(out, root)
+
+
+if __name__ == "__main__":
+    unittest.main()

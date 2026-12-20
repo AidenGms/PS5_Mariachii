@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1840" height="208" viewBox="0 0 1840 208" role="img" aria-labelledby="title">
+  <title id="title">Important warning</title>
+  <defs>
+    <linearGradient id="red" x2="0" y2="1">
+      <stop stop-color="#d91f32"/>
+      <stop offset="1" stop-color="#ba102c"/>
+    </linearGradient>
+    <path id="petal" d="M0-20C-37-66-12-86 0-93C12-86 37-66 0-20Z"/>
+    <g id="flower">
+      <circle r="12"/>
+      <use href="#petal"/>
+      <use href="#petal" transform="rotate(45)"/>
+      <use href="#petal" transform="rotate(90)"/>
+      <use href="#petal" transform="rotate(135)"/>
+      <use href="#petal" transform="rotate(180)"/>
+      <use href="#petal" transform="rotate(225)"/>
+      <use href="#petal" transform="rotate(270)"/>
+      <use href="#petal" transform="rotate(315)"/>
+    </g>
+    <g id="edge" fill="#fff">
+      <use href="#flower" transform="translate(61 104) rotate(22.5) scale(1.33)" opacity=".095"/>
+      <path d="M203 84Q206 101 220 104Q206 107 203 124Q200 107 186 104Q200 101 203 84" opacity=".65"/>
+      <path d="m238 96 7 8-7 8-7-8Z" opacity=".45"/>
+    </g>
+    <clipPath id="frame"><rect width="1840" height="208" rx="24"/></clipPath>
+  </defs>
+  <g clip-path="url(#frame)">
+    <rect width="1840" height="208" fill="url(#red)"/>
+    <use href="#edge"/>
+    <use href="#edge" transform="translate(1840) scale(-1 1)"/>
+  </g>
+  <g fill="#fff">
+    <path fill-rule="evenodd" d="M333 64Q342 49 351 64L394 136Q402 151 385 151H299Q282 151 290 136Z
+      M334 91A8 8 0 0 1 350 91L348 115A6 6 0 0 1 336 115Z
+      M342 126a7 7 0 1 0 0 14a7 7 0 1 0 0-14"/>
+    <text x="986" y="136" text-anchor="middle" textLength="1118" lengthAdjust="spacingAndGlyphs"
+          font-family="DejaVu Sans, Verdana, sans-serif" font-weight="bold" font-size="87" letter-spacing="3">IMPORTANT WARNING</text>
+  </g>
+</svg>

@@ -1,0 +1,48 @@
+#version 450
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+struct StarVert {
+    vec4 pos_pad; // xyz = NDC pos, w = 0
+    vec4 nrm_uv;  // xy = dummy nrm, zw = in_uv (brightness, hue) at byte offset 24..31
+};
+
+struct StarQuad {
+    StarVert v[6]; // 6 x 32 B = 192 B per quad (matches 32 B MeshVert stride)
+};
+
+layout(push_constant) uniform CompPush {
+    float time_sec;
+    float theme;
+    float speed;
+    float pad;
+} pc;
+
+layout(std430, set = 0, binding = 0) buffer StarBuf {
+    StarQuad quads[64];
+} sb;
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= 64u) return;
+
+    float fid = float(id);
+    float ang = fid * 0.3926991 + pc.time_sec * (0.25 + 0.01 * float(id & 7u)) * pc.speed;
+    float rad = 0.28 + 0.62 * fract(fid * 0.1731 + pc.time_sec * 0.08);
+    float cx = cos(ang) * rad * 0.5625;
+    float cy = sin(ang) * rad;
+    float sz = 0.008 + 0.006 * sin(pc.time_sec * 3.0 + fid);
+
+    vec2 p0 = vec2(cx - sz, cy - sz * 1.7);
+    vec2 p1 = vec2(cx + sz, cy - sz * 1.7);
+    vec2 p2 = vec2(cx + sz, cy + sz * 1.7);
+    vec2 p3 = vec2(cx - sz, cy + sz * 1.7);
+    vec2 meta = vec2(0.65 + 0.35 * sin(fid + pc.time_sec * 2.0), fract(fid * 0.125 + pc.theme * 0.25));
+
+    vec4 nuv = vec4(0.0, 0.0, meta);
+    sb.quads[id].v[0] = StarVert(vec4(p0, 0.99, 0.0), nuv);
+    sb.quads[id].v[1] = StarVert(vec4(p1, 0.99, 0.0), nuv);
+    sb.quads[id].v[2] = StarVert(vec4(p2, 0.99, 0.0), nuv);
+    sb.quads[id].v[3] = StarVert(vec4(p0, 0.99, 0.0), nuv);
+    sb.quads[id].v[4] = StarVert(vec4(p2, 0.99, 0.0), nuv);
+    sb.quads[id].v[5] = StarVert(vec4(p3, 0.99, 0.0), nuv);
+}

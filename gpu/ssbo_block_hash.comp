@@ -1,0 +1,91 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Computes a collision-resistant, position-sensitive 128-bit digest for each
+// <= 4 KiB (1024-word) SSBO block via VK_KHR_buffer_device_address so CPU
+// readback skips unchanged blocks without scanning tens of MiB of GDDR6.
+layout(local_size_x = 64) in;
+
+struct HashJob {
+    uint64_t src_va;
+    uint word_count;
+    uint pad;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Jobs { HashJob items[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Words { uint data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer OutHashes { uvec4 digests[]; };
+
+layout(push_constant, std430) uniform Params {
+    Jobs jobs;
+    OutHashes out_hashes;
+    uint job_count;
+    uint pad0;
+};
+
+shared uvec4 s_acc[64];
+
+uvec4 mix_word(uvec4 h, uint w, uint idx) {
+    uint a = h.x ^ (w * 0x9E3779B1u + idx * 0x85EBCA77u + 0xC2B2AE3Du);
+    a = (a << 13) | (a >> 19);
+    a *= 0x85EBCA77u;
+
+    uint b = h.y + (w ^ (idx * 0x27D4EB2Du)) * 0xC2B2AE3Du;
+    b = (b << 17) | (b >> 15);
+    b *= 0x165667B1u;
+
+    uint c = h.z ^ (a + (w * 0x165667B1u));
+    c = (c << 11) | (c >> 21);
+    c *= 0x9E3779B1u;
+
+    uint d = h.w + (b ^ (c >> 16) ^ w);
+    d = (d << 15) | (d >> 17);
+    d *= 0x27D4EB2Du;
+
+    return uvec4(a ^ (d >> 13), b ^ (a >> 17), c ^ (b >> 11), d ^ (c >> 15));
+}
+
+uvec4 combine_acc(uvec4 x, uvec4 y, uint salt) {
+    uvec4 r = mix_word(x, y.x, salt);
+    r = mix_word(r, y.y, salt + 1u);
+    r = mix_word(r, y.z, salt + 2u);
+    r = mix_word(r, y.w, salt + 3u);
+    return r;
+}
+
+void main() {
+    uint gid = gl_WorkGroupID.x;
+    if (gid >= job_count) return;
+    uint tid = gl_LocalInvocationID.x;
+    HashJob job = jobs.items[gid];
+    Words src = Words(job.src_va);
+    uint cnt = job.word_count;
+
+    uvec4 h = uvec4(
+        0x243F6A88u ^ (tid * 0x9E3779B1u) ^ cnt,
+        0x85A308D3u ^ (tid * 0x85EBCA77u),
+        0x13198A2Eu ^ (tid * 0xC2B2AE3Du) ^ (cnt * 0x165667B1u),
+        0x03707344u ^ (tid * 0x27D4EB2Du)
+    );
+
+    for (uint i = tid; i < cnt; i += 64u) {
+        h = mix_word(h, src.data[i], i);
+    }
+
+    s_acc[tid] = h;
+    barrier();
+
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_acc[tid] = combine_acc(s_acc[tid], s_acc[tid + stride], stride * 17u + tid);
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        uvec4 res = s_acc[0];
+        res = mix_word(res, cnt, 0x7F4A7C15u);
+        out_hashes.digests[gid] = res;
+    }
+}

@@ -1,0 +1,1775 @@
+#include "platform/ps5/flip_observer.h"
+#include "kernel/frame_timeline.h"
+#include "gpu/parallel_recorder_internal.h"
+#include "gpu/indirect_governor_spv.h"
+#include "gpu/mesh_dist_atomic_spv.h"
+#include "gpu/ssbo_block_hash_spv.h"
+#include "gpu/test_shaders.h"
+#include "platform/ps5/log.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#ifndef MARIACHII_HOST_BUILD
+#include <ps5platform/heap.h>
+#include <unistd.h>
+extern "C" int scePthreadSetaffinity(pthread_t thread, uint64_t mask);
+extern "C" int scePthreadSetprio(pthread_t thread, int prio);
+#endif
+
+namespace mariachii::gpu {
+
+bool ParallelRecorder::Init(VkContext* ctx, uint64_t program_id) {
+    if (initialized_) {
+        return true;
+    }
+    static std::atomic<uint32_t> s_rec_session_gen{0};
+    session_gen_ = s_rec_session_gen.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+    ctx_ = ctx;
+    rt_format_ = ctx_->has_swapchain ? ctx_->swapchain_format : VK_FORMAT_R8G8B8A8_UNORM;
+    wsi_frames_presented_ = 0;
+    for (auto& e : primary_buf_cache_) e = {};
+
+    if (!CreateRenderTarget() || !CreateDepthTarget() || !CreatePipeline()) {
+        Shutdown();
+        return false;
+    }
+    const bool is_radv = (ctx_->props.vendorID == 0x1002u);
+    const uint32_t host_sg =
+        (ctx_->has_subgroup_size_control && (ctx_->subgroup_size_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u)
+            ? 32u
+            : ((ctx_->props.vendorID == 0x10DEu) ? 32u : 64u);
+    shader::SetHostShaderProfile(host_sg, is_radv,
+                                 ctx_->has_subgroup_size_control ? ctx_->subgroup_size_stages : 0u,
+                                 ctx_->has_cooperative_hmma_16x8x16,
+                                 ctx_->has_cooperative_hmma_16x16x16,
+                                 ctx_->has_maximal_reconvergence,
+                                 ctx_->props.limits.maxComputeSharedMemorySize);
+    {
+        shader::HostFloatControls fc{};
+        const auto& p12 = ctx_->vk12_props;
+        fc.separate_denorm = (p12.denormBehaviorIndependence == VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL);
+        fc.separate_rounding = (p12.roundingModeIndependence == VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL);
+        fc.fp16_independent_of_fp32 =
+            (p12.denormBehaviorIndependence != VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE &&
+             p12.roundingModeIndependence != VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE);
+        fc.fp16_denorm_preserve = (p12.shaderDenormPreserveFloat16 == VK_TRUE);
+        fc.fp32_denorm_preserve = (p12.shaderDenormPreserveFloat32 == VK_TRUE);
+        fc.fp64_denorm_preserve = (p12.shaderDenormPreserveFloat64 == VK_TRUE);
+        fc.fp16_denorm_flush = (p12.shaderDenormFlushToZeroFloat16 == VK_TRUE);
+        fc.fp32_denorm_flush = (p12.shaderDenormFlushToZeroFloat32 == VK_TRUE);
+        fc.fp16_rounding_rte = (p12.shaderRoundingModeRTEFloat16 == VK_TRUE);
+        fc.fp64_rounding_rte = (p12.shaderRoundingModeRTEFloat64 == VK_TRUE);
+        fc.fp16_signed_zero_nan_preserve = (p12.shaderSignedZeroInfNanPreserveFloat16 == VK_TRUE);
+        fc.fp32_signed_zero_nan_preserve = (p12.shaderSignedZeroInfNanPreserveFloat32 == VK_TRUE);
+        fc.fp64_signed_zero_nan_preserve = (p12.shaderSignedZeroInfNanPreserveFloat64 == VK_TRUE);
+        shader::SetHostFloatControls(fc);
+    }
+    pipe_cache_.Init(ctx_, pipe_layout_, rt_format_, program_id);
+    sw2_pipes_.Reset();
+
+    // Preserve the full static and dynamic vertex banks. Back touched ranges on demand
+    // and retain them for the session so cached offsets always remain resident.
+    // Leave one additional 2 MiB page per slot for deferred constants after Stage 1.
+    size_t staging_bytes = 128ull << 20;
+    size_t readback_bytes = kPassImageBytes + 4ull * 1024 * 1024;
+#ifdef MARIACHII_HOST_BUILD
+    if (replay_staging_bytes > staging_bytes) staging_bytes = replay_staging_bytes;
+    if (replay_compare_targets) readback_bytes += 512ull << 20;
+#endif
+    // Inline writes and pointer-list updates copy from these rings into SSBOs.
+    // Use demand-sparse backing on PS5 RADV so oversized peak rings only commit
+    // 2 MiB chunks actually touched and trim idle chunks back to Direct Memory.
+    if (!ubo_ring_.Init(ctx_, 256ull * 1024 * 1024,
+                        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                            VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
+                            VK_BUFFER_USAGE_TRANSFER_SRC_BIT, /*demand_sparse=*/true) ||
+        !vtx_ring_.Init(ctx_, 512ull * 1024 * 1024,
+                        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                            VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, /*demand_sparse=*/true) ||
+        !desc_buf_.Init(ctx_, 48ull * 1024 * 1024,
+                        VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
+                            VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT, /*demand_sparse=*/true) ||
+        !readback_buf_.Init(ctx_, readback_bytes,
+                            VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT) ||
+        !ssbo_pool_.Init(ctx_,
+#ifdef MARIACHII_HOST_BUILD
+                         ([]() -> size_t {
+                             if (const char* env = std::getenv("MARIACHII_SSBO_POOL_MIB")) {
+                                 const unsigned long m = std::strtoul(env, nullptr, 10);
+                                 if (m >= 256ul && m <= 1024ul) return static_cast<size_t>(m) * 1024 * 1024;
+                             }
+                             return 448ull * 1024 * 1024;
+                         })(),
+#else
+                         (ctx_->has_sparse_buffer ? 768ull : 448ull) * 1024 * 1024,
+#endif
+                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+                             VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                             VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
+                             VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
+                             VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                             VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                             VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                             (ctx_->has_transform_feedback
+                                  ? static_cast<VkBufferUsageFlags>(VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT)
+                                  : 0u), /*demand_sparse=*/true) ||
+        !mesh_counter_.Init(ctx_, kMeshCountersPerSlot * MeshCounterStride() * kFramesInFlight,
+                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT) ||
+        !copy_readback_.Init(ctx_, static_cast<size_t>(kCopyReadbackSlotBytes) * kFramesInFlight,
+                             VK_BUFFER_USAGE_TRANSFER_DST_BIT) ||
+        !occ_readback_buf_.Init(ctx_, static_cast<size_t>(kOccReadbackSlotBytes) * kFramesInFlight,
+                                VK_BUFFER_USAGE_TRANSFER_DST_BIT) ||
+        !ind_clamp_buf_.Init(ctx_, kIndClampSlotBytes * kFramesInFlight,
+                             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                                 VK_BUFFER_USAGE_TRANSFER_DST_BIT) ||
+        !tex_cache_.Init(ctx_, staging_bytes)) {
+        Shutdown();
+        return false;
+    }
+    ssbo_hash_buf_.Init(ctx_, kSsboHashSlotBytes * kFramesInFlight,
+                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    for (uint32_t f = 0; f < kFramesInFlight; ++f) {
+        ssbo_hash_meta_[f].clear();
+        ssbo_hash_job_count_[f] = 0u;
+    }
+    // Keep both halves' DefaultUboVa() base pages permanently resident.
+    (void)ubo_ring_.EnsureRangeCommitted(0u, 256u);
+    (void)ubo_ring_.EnsureRangeCommitted(ubo_ring_.Capacity() / kFramesInFlight, 256u);
+    ssbo_alloc_.Init(ssbo_pool_.Capacity());
+    retired_ssbo_slices_.clear();
+    free_ssbo_entry_slots_.clear();
+    ssbo_relocs_.clear();
+    tex_cache_.SetParallelFor(
+        [](uint32_t count, void (*fn)(uint32_t, uint32_t, uint32_t, void*), void* u, void* pctx) {
+            static_cast<ParallelRecorder*>(pctx)->RunParallelFor(count, fn, u);
+        },
+        this);
+    ssbo_entries_.clear();
+    ssbo_entries_.reserve(2048);
+    ro_ssbo_indices_.clear();
+    large_ro_ssbo_indices_.clear();
+    gpu_written_ssbo_indices_.clear();
+    all_gw_ranges_.clear();
+    all_gw_ranges_dirty_ = true;
+    ssbo_hash_.assign(kSsboCacheBuckets, -1);
+    sw2_compute_pipes_.clear();
+    sw2_compute_pipe_hash_.assign(kSw2ComputePipeHashBuckets, -1);
+    draw_bound_arena_.reserve(262144u); // 4 MiB flat arena up-front (avoids late flex RAM reallocs!)
+    draw_bound_off_.reserve(16384u);
+    draw_bound_cnt_.reserve(16384u);
+    vol_pool_active_ = 0;
+
+    // Double-buffered primary command pools, CBs, query pools, fences, and semaphores
+    VkCommandPoolCreateInfo pci{};
+    pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    pci.queueFamilyIndex = ctx_->graphics_queue_family;
+    pci.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+
+    VkQueryPoolCreateInfo qpci{};
+    qpci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+    qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    qpci.queryCount = 512;
+
+    VkQueryPoolCreateInfo occ_qpci{};
+    occ_qpci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+    occ_qpci.queryType = VK_QUERY_TYPE_OCCLUSION;
+    occ_qpci.queryCount = kMaxOccQueries;
+
+    VkFenceCreateInfo fci{};
+    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+
+    VkSemaphoreCreateInfo smci{};
+    smci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+
+    for (uint32_t f = 0; f < kFramesInFlight; ++f) {
+        if (ctx_->CreateCommandPool(ctx_->device, &pci, nullptr, &primary_pools_[f]) != VK_SUCCESS ||
+            ctx_->CreateCommandPool(ctx_->device, &pci, nullptr, &upload_pools_[f]) != VK_SUCCESS) {
+            Shutdown();
+            return false;
+        }
+        VkCommandBufferAllocateInfo cbai{};
+        cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cbai.commandPool = primary_pools_[f];
+        cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cbai.commandBufferCount = 1;
+        VkCommandBufferAllocateInfo ucbai = cbai;
+        ucbai.commandPool = upload_pools_[f];
+        if (ctx_->AllocateCommandBuffers(ctx_->device, &cbai, &primary_cbs_[f]) != VK_SUCCESS ||
+            ctx_->AllocateCommandBuffers(ctx_->device, &ucbai, &upload_cbs_[f]) != VK_SUCCESS ||
+            ctx_->CreateQueryPool(ctx_->device, &qpci, nullptr, &query_pools_[f]) != VK_SUCCESS ||
+            ctx_->CreateQueryPool(ctx_->device, &occ_qpci, nullptr, &occ_query_pools_[f]) != VK_SUCCESS ||
+            ctx_->CreateFence(ctx_->device, &fci, nullptr, &fences_[f]) != VK_SUCCESS ||
+            ctx_->CreateSemaphore(ctx_->device, &smci, nullptr, &img_avail_sems_[f]) != VK_SUCCESS) {
+            Shutdown();
+            return false;
+        }
+        fence_submitted_[f] = false;
+    }
+    for (uint32_t s = 0; s < kMaxSwapImages; ++s) {
+        if (ctx_->CreateSemaphore(ctx_->device, &smci, nullptr, &render_done_sems_[s]) != VK_SUCCESS) {
+            Shutdown();
+            return false;
+        }
+    }
+    cur_slot_ = 0;
+    last_gpu_busy_ms_ = 0.0;
+    primary_pool_ = primary_pools_[0];
+    primary_cb_ = primary_cbs_[0];
+    upload_pool_ = upload_pools_[0];
+    upload_cb_ = upload_cbs_[0];
+    query_pool_ = query_pools_[0];
+    occ_query_pool_ = occ_query_pools_[0];
+    fence_ = fences_[0];
+    img_avail_sem_ = img_avail_sems_[0];
+    render_done_sem_ = render_done_sems_[0];
+
+    // Upload a 4x4 white fallback texture once so Switch 2 shader sampler bindings are always valid
+    {
+        ctx_->ResetCommandPool(ctx_->device, primary_pool_, 0);
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        ctx_->BeginCommandBuffer(primary_cb_, &bi);
+        uint8_t white_tex[64 * 8]{};
+        std::memset(white_tex, 0xFF, sizeof(white_tex));
+        fallback_tex_ = tex_cache_.UploadBlockLinearRgba8(primary_cb_, 0xFFFF0000ull, white_tex, 4, 4, 1);
+        uint8_t fog_tex[64 * 8]{};
+        for (size_t i = 3; i < sizeof(fog_tex); i += 4) fog_tex[i] = 0xFFu; // {0, 0, 0, 1.0}
+        neutral_fog_tex_ = tex_cache_.UploadBlockLinearRgba8(primary_cb_, 0xFFFF0001ull, fog_tex, 4, 4, 1);
+        uint8_t chroma_tex[64 * 8]{};
+        for (size_t i = 0; i < sizeof(chroma_tex); i += 4) {
+            chroma_tex[i + 0] = 0x80u;
+            chroma_tex[i + 1] = 0x80u;
+            chroma_tex[i + 2] = 0x80u;
+            chroma_tex[i + 3] = 0xFFu; // {0.5, 0.5, 0.5, 1.0}: achromatic in YCoCg & flat normal in BC5
+        }
+        neutral_chroma_tex_ = tex_cache_.UploadBlockLinearRgba8(primary_cb_, 0xFFFF0002ull, chroma_tex, 4, 4, 1);
+        tex_cache_.Ensure2dArrayView(fallback_tex_);
+        tex_cache_.Ensure2dArrayView(neutral_fog_tex_);
+        tex_cache_.Ensure2dArrayView(neutral_chroma_tex_);
+        ctx_->EndCommandBuffer(primary_cb_);
+        ctx_->ResetFence(fence_);
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &primary_cb_;
+        ctx_->LockQueue();
+        const VkResult init_qr = ctx_->QueueSubmit(ctx_->graphics_queue, 1, &si, fence_);
+        ctx_->UnlockQueue();
+        if (init_qr == VK_SUCCESS) {
+            ctx_->WaitFence(fence_);
+        }
+    }
+
+    // GPU-indirect mesh draw argument prep compute shader (converts {count, first} ->
+    // VkDispatchIndirectCommand {min(count, max_g), 1, 1} + VkDrawIndirectCommand {g*vpg, 1, 0, 0})
+    if (ctx_->CreateComputePipelines != nullptr && ctx_->GetDescriptorSetLayoutBindingOffsetEXT != nullptr) {
+        static constexpr uint32_t kMeshIndPrepSpv[] = {
+            0x07230203u, 0x00010500u, 0x0008000bu, 0x00000038u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
+            0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
+            0x0008000fu, 0x00000005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x0000000cu, 0x00000016u, 0x0000001eu,
+            0x00060010u, 0x00000004u, 0x00000011u, 0x00000001u, 0x00000001u, 0x00000001u, 0x00030003u, 0x00000002u,
+            0x000001c2u, 0x00040005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00030005u, 0x00000008u, 0x00746e63u,
+            0x00040005u, 0x0000000au, 0x72416e49u, 0x00007367u, 0x00060006u, 0x0000000au, 0x00000000u, 0x775f6e69u,
+            0x7364726fu, 0x00000000u, 0x00030005u, 0x0000000cu, 0x00000000u, 0x00030005u, 0x00000012u, 0x00000067u,
+            0x00030005u, 0x00000014u, 0x00004350u, 0x00060006u, 0x00000014u, 0x00000000u, 0x5f78616du, 0x756f7267u,
+            0x00007370u, 0x00070006u, 0x00000014u, 0x00000001u, 0x74726576u, 0x65705f73u, 0x72675f72u, 0x0070756fu,
+            0x00030005u, 0x00000016u, 0x00000000u, 0x00040005u, 0x0000001cu, 0x4174754fu, 0x00736772u, 0x00060006u,
+            0x0000001cu, 0x00000000u, 0x5f74756fu, 0x64726f77u, 0x00000073u, 0x00030005u, 0x0000001eu, 0x00000000u,
+            0x00040047u, 0x00000009u, 0x00000006u, 0x00000004u, 0x00030047u, 0x0000000au, 0x00000002u, 0x00040048u,
+            0x0000000au, 0x00000000u, 0x00000018u, 0x00050048u, 0x0000000au, 0x00000000u, 0x00000023u, 0x00000000u,
+            0x00030047u, 0x0000000cu, 0x00000018u, 0x00040047u, 0x0000000cu, 0x00000021u, 0x00000000u, 0x00040047u,
+            0x0000000cu, 0x00000022u, 0x00000000u, 0x00030047u, 0x00000014u, 0x00000002u, 0x00050048u, 0x00000014u,
+            0x00000000u, 0x00000023u, 0x00000000u, 0x00050048u, 0x00000014u, 0x00000001u, 0x00000023u, 0x00000004u,
+            0x00040047u, 0x0000001bu, 0x00000006u, 0x00000004u, 0x00030047u, 0x0000001cu, 0x00000002u, 0x00040048u,
+            0x0000001cu, 0x00000000u, 0x00000019u, 0x00050048u, 0x0000001cu, 0x00000000u, 0x00000023u, 0x00000000u,
+            0x00030047u, 0x0000001eu, 0x00000019u, 0x00040047u, 0x0000001eu, 0x00000021u, 0x00000001u, 0x00040047u,
+            0x0000001eu, 0x00000022u, 0x00000000u, 0x00040047u, 0x00000037u, 0x0000000bu, 0x00000019u, 0x00020013u,
+            0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u, 0x00040015u, 0x00000006u, 0x00000020u, 0x00000000u,
+            0x00040020u, 0x00000007u, 0x00000007u, 0x00000006u, 0x0003001du, 0x00000009u, 0x00000006u, 0x0003001eu,
+            0x0000000au, 0x00000009u, 0x00040020u, 0x0000000bu, 0x0000000cu, 0x0000000au, 0x0004003bu, 0x0000000bu,
+            0x0000000cu, 0x0000000cu, 0x00040015u, 0x0000000du, 0x00000020u, 0x00000001u, 0x0004002bu, 0x0000000du,
+            0x0000000eu, 0x00000000u, 0x00040020u, 0x0000000fu, 0x0000000cu, 0x00000006u, 0x0004001eu, 0x00000014u,
+            0x00000006u, 0x00000006u, 0x00040020u, 0x00000015u, 0x00000009u, 0x00000014u, 0x0004003bu, 0x00000015u,
+            0x00000016u, 0x00000009u, 0x00040020u, 0x00000017u, 0x00000009u, 0x00000006u, 0x0003001du, 0x0000001bu,
+            0x00000006u, 0x0003001eu, 0x0000001cu, 0x0000001bu, 0x00040020u, 0x0000001du, 0x0000000cu, 0x0000001cu,
+            0x0004003bu, 0x0000001du, 0x0000001eu, 0x0000000cu, 0x0004002bu, 0x0000000du, 0x00000021u, 0x00000001u,
+            0x0004002bu, 0x00000006u, 0x00000022u, 0x00000001u, 0x0004002bu, 0x0000000du, 0x00000024u, 0x00000002u,
+            0x0004002bu, 0x0000000du, 0x00000026u, 0x00000003u, 0x0004002bu, 0x0000000du, 0x00000029u, 0x00000004u,
+            0x0004002bu, 0x0000000du, 0x0000002fu, 0x00000005u, 0x0004002bu, 0x0000000du, 0x00000031u, 0x00000006u,
+            0x0004002bu, 0x00000006u, 0x00000032u, 0x00000000u, 0x0004002bu, 0x0000000du, 0x00000034u, 0x00000007u,
+            0x00040017u, 0x00000036u, 0x00000006u, 0x00000003u, 0x0006002cu, 0x00000036u, 0x00000037u, 0x00000022u,
+            0x00000022u, 0x00000022u, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u,
+            0x00000005u, 0x0004003bu, 0x00000007u, 0x00000008u, 0x00000007u, 0x0004003bu, 0x00000007u, 0x00000012u,
+            0x00000007u, 0x00060041u, 0x0000000fu, 0x00000010u, 0x0000000cu, 0x0000000eu, 0x0000000eu, 0x0004003du,
+            0x00000006u, 0x00000011u, 0x00000010u, 0x0003003eu, 0x00000008u, 0x00000011u, 0x0004003du, 0x00000006u,
+            0x00000013u, 0x00000008u, 0x00050041u, 0x00000017u, 0x00000018u, 0x00000016u, 0x0000000eu, 0x0004003du,
+            0x00000006u, 0x00000019u, 0x00000018u, 0x0007000cu, 0x00000006u, 0x0000001au, 0x00000001u, 0x00000026u,
+            0x00000013u, 0x00000019u, 0x0003003eu, 0x00000012u, 0x0000001au, 0x0004003du, 0x00000006u, 0x0000001fu,
+            0x00000012u, 0x00060041u, 0x0000000fu, 0x00000020u, 0x0000001eu, 0x0000000eu, 0x0000000eu, 0x0003003eu,
+            0x00000020u, 0x0000001fu, 0x00060041u, 0x0000000fu, 0x00000023u, 0x0000001eu, 0x0000000eu, 0x00000021u,
+            0x0003003eu, 0x00000023u, 0x00000022u, 0x00060041u, 0x0000000fu, 0x00000025u, 0x0000001eu, 0x0000000eu,
+            0x00000024u, 0x0003003eu, 0x00000025u, 0x00000022u, 0x0004003du, 0x00000006u, 0x00000027u, 0x00000008u,
+            0x00060041u, 0x0000000fu, 0x00000028u, 0x0000001eu, 0x0000000eu, 0x00000026u, 0x0003003eu, 0x00000028u,
+            0x00000027u, 0x0004003du, 0x00000006u, 0x0000002au, 0x00000012u, 0x00050041u, 0x00000017u, 0x0000002bu,
+            0x00000016u, 0x00000021u, 0x0004003du, 0x00000006u, 0x0000002cu, 0x0000002bu, 0x00050084u, 0x00000006u,
+            0x0000002du, 0x0000002au, 0x0000002cu, 0x00060041u, 0x0000000fu, 0x0000002eu, 0x0000001eu, 0x0000000eu,
+            0x00000029u, 0x0003003eu, 0x0000002eu, 0x0000002du, 0x00060041u, 0x0000000fu, 0x00000030u, 0x0000001eu,
+            0x0000000eu, 0x0000002fu, 0x0003003eu, 0x00000030u, 0x00000022u, 0x00060041u, 0x0000000fu, 0x00000033u,
+            0x0000001eu, 0x0000000eu, 0x00000031u, 0x0003003eu, 0x00000033u, 0x00000032u, 0x00060041u, 0x0000000fu,
+            0x00000035u, 0x0000001eu, 0x0000000eu, 0x00000034u, 0x0003003eu, 0x00000035u, 0x00000032u, 0x000100fdu,
+            0x00010038u,
+        };
+        VkDescriptorSetLayoutBinding b[2]{};
+        b[0] = {0u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        b[1] = {1u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        VkDescriptorSetLayoutCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        dci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+        dci.bindingCount = 2u;
+        dci.pBindings = b;
+        if (ctx_->CreateDescriptorSetLayout(ctx_->device, &dci, nullptr, &mesh_ind_prep_dlayout_) == VK_SUCCESS) {
+            ctx_->GetDescriptorSetLayoutBindingOffsetEXT(ctx_->device, mesh_ind_prep_dlayout_, 0u, &mesh_ind_prep_off_[0]);
+            ctx_->GetDescriptorSetLayoutBindingOffsetEXT(ctx_->device, mesh_ind_prep_dlayout_, 1u, &mesh_ind_prep_off_[1]);
+            VkDeviceSize prep_sz = 0;
+            if (ctx_->GetDescriptorSetLayoutSizeEXT) {
+                ctx_->GetDescriptorSetLayoutSizeEXT(ctx_->device, mesh_ind_prep_dlayout_, &prep_sz);
+            }
+            const VkDeviceSize ssbo_sz = (ctx_->desc_buf_props.storageBufferDescriptorSize > 16u)
+                                             ? ctx_->desc_buf_props.storageBufferDescriptorSize
+                                             : 16u;
+            const VkDeviceSize min_prep = mesh_ind_prep_off_[1] + ssbo_sz;
+            mesh_ind_prep_desc_size_ = (prep_sz > min_prep) ? prep_sz : min_prep;
+            VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0u, 8u};
+            VkPipelineLayoutCreateInfo lci{};
+            lci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+            lci.setLayoutCount = 1u;
+            lci.pSetLayouts = &mesh_ind_prep_dlayout_;
+            lci.pushConstantRangeCount = 1u;
+            lci.pPushConstantRanges = &pcr;
+            if (ctx_->CreatePipelineLayout(ctx_->device, &lci, nullptr, &mesh_ind_prep_layout_) == VK_SUCCESS) {
+                VkShaderModuleCreateInfo smci{};
+                smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+                smci.codeSize = sizeof(kMeshIndPrepSpv);
+                smci.pCode = kMeshIndPrepSpv;
+                VkShaderModule sm = VK_NULL_HANDLE;
+                if (ctx_->CreateShaderModule(ctx_->device, &smci, nullptr, &sm) == VK_SUCCESS) {
+                    VkComputePipelineCreateInfo cpci{};
+                    cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+                    cpci.flags = VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+                    cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+                    cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+                    cpci.stage.module = sm;
+                    cpci.stage.pName = "main";
+                    cpci.layout = mesh_ind_prep_layout_;
+                    (void)ctx_->CreateComputePipelines(ctx_->device, VK_NULL_HANDLE, 1u, &cpci, nullptr, &mesh_ind_prep_pipe_);
+                    ctx_->DestroyShaderModule(ctx_->device, sm, nullptr);
+                }
+            }
+        }
+    }
+    if (ctx_->CreateComputePipelines && ctx_->CreateShaderModule && ctx_->CreatePipelineLayout &&
+        ctx_->CreateDescriptorSetLayout && ctx_->GetDescriptorSetLayoutBindingOffsetEXT) {
+        VkDescriptorSetLayoutBinding b[4]{};
+        for (uint32_t i = 0; i < 4u; ++i) {
+            b[i].binding = i;
+            b[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            b[i].descriptorCount = 1u;
+            b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        }
+        VkDescriptorSetLayoutCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        dci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+        dci.bindingCount = 4u;
+        dci.pBindings = b;
+        if (ctx_->CreateDescriptorSetLayout(ctx_->device, &dci, nullptr, &mesh_dist_atomic_dlayout_) == VK_SUCCESS) {
+            for (uint32_t i = 0; i < 4u; ++i) {
+                ctx_->GetDescriptorSetLayoutBindingOffsetEXT(ctx_->device, mesh_dist_atomic_dlayout_, i,
+                                                             &mesh_dist_atomic_off_[i]);
+            }
+            VkDeviceSize dist_sz = 0;
+            if (ctx_->GetDescriptorSetLayoutSizeEXT) {
+                ctx_->GetDescriptorSetLayoutSizeEXT(ctx_->device, mesh_dist_atomic_dlayout_, &dist_sz);
+            }
+            const VkDeviceSize ssbo_sz = (ctx_->desc_buf_props.storageBufferDescriptorSize > 16u)
+                                             ? ctx_->desc_buf_props.storageBufferDescriptorSize
+                                             : 16u;
+            const VkDeviceSize min_dist = mesh_dist_atomic_off_[3] + ssbo_sz;
+            mesh_dist_atomic_desc_size_ = (dist_sz > min_dist) ? dist_sz : min_dist;
+            VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0u, 24u};
+            VkPipelineLayoutCreateInfo lci{};
+            lci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+            lci.setLayoutCount = 1u;
+            lci.pSetLayouts = &mesh_dist_atomic_dlayout_;
+            lci.pushConstantRangeCount = 1u;
+            lci.pPushConstantRanges = &pcr;
+            if (ctx_->CreatePipelineLayout(ctx_->device, &lci, nullptr, &mesh_dist_atomic_layout_) == VK_SUCCESS) {
+                VkShaderModuleCreateInfo smci{};
+                smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+                smci.codeSize = sizeof(kMeshDistAtomicSpv);
+                smci.pCode = kMeshDistAtomicSpv;
+                VkShaderModule sm = VK_NULL_HANDLE;
+                if (ctx_->CreateShaderModule(ctx_->device, &smci, nullptr, &sm) == VK_SUCCESS) {
+                    VkComputePipelineCreateInfo cpci{};
+                    cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+                    cpci.flags = VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+                    cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+                    cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+                    cpci.stage.module = sm;
+                    cpci.stage.pName = "main";
+                    cpci.layout = mesh_dist_atomic_layout_;
+                    (void)ctx_->CreateComputePipelines(ctx_->device, VK_NULL_HANDLE, 1u, &cpci, nullptr, &mesh_dist_atomic_pipe_);
+                    ctx_->DestroyShaderModule(ctx_->device, sm, nullptr);
+                }
+            }
+        }
+    }
+    if (ctx_->CreateComputePipelines && ctx_->CreateShaderModule && ctx_->CreatePipelineLayout &&
+        ctx_->props.limits.maxPushConstantsSize >= sizeof(IndClampPushConsts)) {
+        VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(IndClampPushConsts)};
+        VkPipelineLayoutCreateInfo lci{};
+        lci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        lci.setLayoutCount = 0u;
+        lci.pSetLayouts = nullptr;
+        lci.pushConstantRangeCount = 1u;
+        lci.pPushConstantRanges = &pcr;
+        if (ctx_->CreatePipelineLayout(ctx_->device, &lci, nullptr, &ind_clamp_layout_) == VK_SUCCESS) {
+            VkShaderModuleCreateInfo smci{};
+            smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+            smci.codeSize = sizeof(kIndClampSpv);
+            smci.pCode = kIndClampSpv;
+            VkShaderModule sm = VK_NULL_HANDLE;
+            if (ctx_->CreateShaderModule(ctx_->device, &smci, nullptr, &sm) == VK_SUCCESS) {
+                VkComputePipelineCreateInfo cpci{};
+                cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+                cpci.flags = VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+                cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+                cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+                cpci.stage.module = sm;
+                cpci.stage.pName = "main";
+                cpci.layout = ind_clamp_layout_;
+                (void)ctx_->CreateComputePipelines(ctx_->device, VK_NULL_HANDLE, 1u, &cpci, nullptr, &ind_clamp_pipe_);
+                ctx_->DestroyShaderModule(ctx_->device, sm, nullptr);
+            }
+        }
+    }
+    if (ssbo_hash_buf_.MappedBase() != nullptr && ssbo_hash_buf_.GpuBase() != 0ull &&
+        ctx_->CreateComputePipelines && ctx_->CreateShaderModule && ctx_->CreatePipelineLayout &&
+        ctx_->props.limits.maxPushConstantsSize >= sizeof(SsboHashPushConsts)) {
+        VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(SsboHashPushConsts)};
+        VkPipelineLayoutCreateInfo lci{};
+        lci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        lci.setLayoutCount = 0u;
+        lci.pSetLayouts = nullptr;
+        lci.pushConstantRangeCount = 1u;
+        lci.pPushConstantRanges = &pcr;
+        if (ctx_->CreatePipelineLayout(ctx_->device, &lci, nullptr, &ssbo_hash_layout_) == VK_SUCCESS) {
+            VkShaderModuleCreateInfo smci{};
+            smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+            smci.codeSize = sizeof(kSsboBlockHashSpv);
+            smci.pCode = kSsboBlockHashSpv;
+            VkShaderModule sm = VK_NULL_HANDLE;
+            if (ctx_->CreateShaderModule(ctx_->device, &smci, nullptr, &sm) == VK_SUCCESS) {
+                VkComputePipelineCreateInfo cpci{};
+                cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+                cpci.flags = VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+                cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+                cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+                cpci.stage.module = sm;
+                cpci.stage.pName = "main";
+                cpci.layout = ssbo_hash_layout_;
+                (void)ctx_->CreateComputePipelines(ctx_->device, VK_NULL_HANDLE, 1u, &cpci, nullptr, &ssbo_hash_pipe_);
+                ctx_->DestroyShaderModule(ctx_->device, sm, nullptr);
+            }
+        }
+    }
+
+    // The renderer runs worker 0 inline. Workers 1..3 are persistent.
+    stop_workers_.store(false, std::memory_order_relaxed);
+    for (uint32_t i = 0; i < kMaxWorkers; ++i) {
+        Worker& w = workers_[i];
+        w.owner = this;
+        w.id = i;
+        for (uint32_t f = 0; f < kFramesInFlight; ++f) {
+            if (ctx_->CreateCommandPool(ctx_->device, &pci, nullptr, &w.pools[f]) != VK_SUCCESS) {
+                Shutdown();
+                return false;
+            }
+            VkCommandBufferAllocateInfo sec_ai{};
+            sec_ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+            sec_ai.commandPool = w.pools[f];
+            sec_ai.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+            sec_ai.commandBufferCount = kSecCbAllocBatch;
+            if (ctx_->AllocateCommandBuffers(ctx_->device, &sec_ai, w.sec_cbs[f]) != VK_SUCCESS) {
+                Shutdown();
+                return false;
+            }
+            w.sec_cb_allocated[f] = kSecCbAllocBatch;
+        }
+        if (i == 0) {
+            w.running = false;
+            continue;
+        }
+        pthread_attr_t w_attr{};
+        pthread_attr_init(&w_attr);
+        pthread_attr_setstacksize(&w_attr, 8u * 1024u * 1024u);
+        const int w_rc = pthread_create(&w.thread, &w_attr, WorkerEntry, &w);
+        pthread_attr_destroy(&w_attr);
+        if (w_rc != 0) {
+            Shutdown();
+            return false;
+        }
+        w.running = true;
+    }
+
+    async_stop_ = false;
+    async_outstanding_ = 0;
+    async_workers_running_ = false;
+#ifdef MARIACHII_HOST_BUILD
+    if (std::getenv("MARIACHII_TEST_ASYNC")) {
+#endif
+    pthread_attr_t async_attr{};
+    pthread_attr_init(&async_attr);
+    pthread_attr_setstacksize(&async_attr, 8u * 1024u * 1024u);
+    for (uint32_t i = 0; i < kMaxAsyncCompileThreads; ++i) {
+        async_thread_running_[i] = false;
+        async_worker_ctx_[i] = {this, i};
+        if (pthread_create(&async_threads_[i], &async_attr, AsyncCompileWorkerEntry, &async_worker_ctx_[i]) == 0) {
+            async_thread_running_[i] = true;
+            async_workers_running_ = true;
+        }
+    }
+    pthread_attr_destroy(&async_attr);
+#ifdef MARIACHII_HOST_BUILD
+    }
+#endif
+
+    initialized_ = true;
+    platform::Log("gpu_rec: init OK | RT=%ux%u | desc_set=%zu B (stride=%zu B, cis=%zu ubo=%zu ssbo=%zu) | cached(u=%d v=%d s=%d d=%d) | 4 CCX-1 workers ready",
+                  kRtWidth, kRtHeight, desc_set_size_, desc_stride_,
+                  ctx_->desc_buf_props.combinedImageSamplerDescriptorSize,
+                  ctx_->desc_buf_props.uniformBufferDescriptorSize,
+                  ctx_->desc_buf_props.storageBufferDescriptorSize,
+                  ubo_ring_.IsCached() ? 1 : 0, vtx_ring_.IsCached() ? 1 : 0,
+                  ssbo_pool_.IsCached() ? 1 : 0, desc_buf_.IsCached() ? 1 : 0);
+    return true;
+}
+
+void ParallelRecorder::BeginFrameSlot(uint32_t slot) {
+    if (!initialized_) return;
+    {
+        const uint32_t sd = desc_skip_draws_.exchange(0, std::memory_order_relaxed);
+        const uint32_t sc = desc_skip_computes_.exchange(0, std::memory_order_relaxed);
+        const uint32_t sm = desc_skip_mesh_.exchange(0, std::memory_order_relaxed);
+        if ((sd | sc | sm) != 0u) {
+            ++desc_skip_frames_;
+            // First 8 frames that hit it, then every 300th, so a long race doesn't flood the log.
+            if (desc_skip_frames_ <= 8u || desc_skip_frames_ % 300u == 0u) {
+                const size_t half_mib = (desc_buf_.Capacity() / kFramesInFlight) >> 20;
+                platform::Log("gpu: descriptor buffer full (%zu MiB/frame): skipped %u draws, %u computes, %u mesh draws (frame #%u that hit it)",
+                              half_mib, sd, sc, sm, desc_skip_frames_);
+            }
+        }
+    }
+    cur_slot_ = slot % kFramesInFlight;
+    primary_pool_ = primary_pools_[cur_slot_];
+    primary_cb_ = primary_cbs_[cur_slot_];
+    upload_pool_ = upload_pools_[cur_slot_];
+    upload_cb_ = upload_cbs_[cur_slot_];
+    has_pending_upload_cb_ = false;
+    query_pool_ = query_pools_[cur_slot_];
+    occ_query_pool_ = occ_query_pools_[cur_slot_];
+    fence_ = fences_[cur_slot_];
+    img_avail_sem_ = img_avail_sems_[cur_slot_];
+    render_done_sem_ = render_done_sems_[cur_slot_];
+    CompleteSlotFence(cur_slot_);
+    if (ind_clamp_buf_.MappedBase() != nullptr) {
+        auto* st_w = reinterpret_cast<uint32_t*>(
+            ind_clamp_buf_.MappedBase() + static_cast<size_t>(cur_slot_) * kIndClampSlotBytes);
+        const uint32_t clamped_cnt = st_w[0] + st_w[1];
+        last_ind_clamped_count_ = clamped_cnt;
+        if (clamped_cnt > 0u) {
+            ++ind_clamp_frames_;
+            if (ind_clamp_frames_ <= 8u || (ind_clamp_frames_ % 300u) == 0u) {
+                platform::Log("gpu_rec: indirect argument overflow indices=%u grids=%u (affected frame #%u)",
+                              st_w[0], st_w[1], ind_clamp_frames_);
+            }
+        }
+        st_w[0] = 0u;
+        st_w[1] = 0u;
+    }
+}
+
+bool ParallelRecorder::EnsureMeshArena() {
+    if (mesh_arena_.Handle() != VK_NULL_HANDLE) return true;
+    if (!ctx_ || !ctx_->device) return false;
+    if (!mesh_arena_.Init(ctx_, kMeshArenaBytes,
+                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                              VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                          /*demand_sparse=*/true, /*gpu_only=*/true)) {
+        return false;
+    }
+    platform::Log("gpu_rec: lazily reserved %.0f MiB sparse mesh_arena",
+                  static_cast<double>(kMeshArenaBytes) / (1024.0 * 1024.0));
+    return true;
+}
+
+bool ParallelRecorder::PollSlotFence(uint32_t s) {
+    if (!initialized_ || s >= kFramesInFlight) return false;
+    if (!fence_submitted_[s]) return true;
+    const VkResult polled = ctx_->GetFenceStatus(ctx_->device, fences_[s]);
+    if (polled == VK_NOT_READY) return false;
+    if (polled != VK_SUCCESS) VkContext::StopOnGpuError("GetFenceStatus", polled);
+    CompleteSlotFence(s);
+    return true;
+}
+
+void ParallelRecorder::CompleteSlotFence(uint32_t s) {
+    if (!initialized_ || s >= kFramesInFlight || !fence_submitted_[s]) return;
+    {
+        platform::ScopedStallNote note(platform::StallWaitKind::VkFenceWait, s);
+        ctx_->WaitFence(fences_[s]);
+    }
+    fence_submitted_[s] = false;
+    const uint64_t seq = fence_seq_[s];
+    fence_seq_[s] = 0;
+    timeline::Set(seq, timeline::FenceNs, platform::NowNs());
+    uint64_t ts[2]{0, 0};
+    if (ctx_->GetQueryPoolResults(ctx_->device, query_pools_[s], 0, 2, sizeof(ts), ts, sizeof(uint64_t),
+                                  VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+        const auto busy_ns = static_cast<double>(ts[1] - ts[0]) * ctx_->timestamp_period_ns;
+        last_gpu_busy_ms_ = busy_ns / 1e6;
+        timeline::Set(seq, timeline::GpuStartTicks, ts[0]);
+        timeline::Set(seq, timeline::GpuEndTicks, ts[1]);
+        timeline::Set(seq, timeline::GpuBusyNs, static_cast<uint64_t>(busy_ns));
+    }
+}
+
+void ParallelRecorder::Shutdown() {
+    StopPresentThread();
+    pthread_mutex_lock(&async_mtx_);
+    async_stop_ = true;
+    async_jobs_.clear();
+    pthread_cond_broadcast(&async_cv_);
+    pthread_cond_broadcast(&async_idle_);
+    pthread_mutex_unlock(&async_mtx_);
+    for (uint32_t i = 0; i < kMaxAsyncCompileThreads; ++i) {
+        if (async_thread_running_[i]) {
+            pthread_join(async_threads_[i], nullptr);
+            async_thread_running_[i] = false;
+        }
+    }
+    async_workers_running_ = false;
+    for (auto& r : async_completed_) {
+        if (r.ok) pipe_cache_.DestroyCompiledPipeline(r.cp);
+    }
+    async_completed_.clear();
+
+    stop_workers_.store(true, std::memory_order_release);
+    WakeWorkers();
+    for (uint32_t i = 0; i < kMaxWorkers; ++i) {
+        if (workers_[i].running) {
+            pthread_join(workers_[i].thread, nullptr);
+            workers_[i].running = false;
+        }
+    }
+    // Wait before destroying any secondary pool, descriptor or texture still in use.
+    WaitAllInFlight();
+    FreeStagedSsboDeltas();
+    for (uint32_t i = 0; i < kMaxWorkers; ++i) {
+        if (ctx_ && ctx_->device) {
+            for (uint32_t f = 0; f < kFramesInFlight; ++f) {
+                if (workers_[i].pools[f]) {
+                    ctx_->DestroyCommandPool(ctx_->device, workers_[i].pools[f], nullptr);
+                    workers_[i].pools[f] = VK_NULL_HANDLE;
+                }
+                workers_[i].sec_cb_allocated[f] = 0;
+            }
+        }
+    }
+
+    ubo_ring_.Shutdown();
+    vtx_ring_.Shutdown();
+    desc_buf_.Shutdown();
+    readback_buf_.Shutdown();
+    ssbo_pool_.Shutdown();
+    if (mesh_ind_prep_pipe_) { ctx_->DestroyPipeline(ctx_->device, mesh_ind_prep_pipe_, nullptr); mesh_ind_prep_pipe_ = VK_NULL_HANDLE; }
+    if (mesh_ind_prep_layout_) { ctx_->DestroyPipelineLayout(ctx_->device, mesh_ind_prep_layout_, nullptr); mesh_ind_prep_layout_ = VK_NULL_HANDLE; }
+    if (mesh_ind_prep_dlayout_) { ctx_->DestroyDescriptorSetLayout(ctx_->device, mesh_ind_prep_dlayout_, nullptr); mesh_ind_prep_dlayout_ = VK_NULL_HANDLE; }
+    if (mesh_dist_atomic_pipe_) { ctx_->DestroyPipeline(ctx_->device, mesh_dist_atomic_pipe_, nullptr); mesh_dist_atomic_pipe_ = VK_NULL_HANDLE; }
+    if (mesh_dist_atomic_layout_) { ctx_->DestroyPipelineLayout(ctx_->device, mesh_dist_atomic_layout_, nullptr); mesh_dist_atomic_layout_ = VK_NULL_HANDLE; }
+    if (mesh_dist_atomic_dlayout_) { ctx_->DestroyDescriptorSetLayout(ctx_->device, mesh_dist_atomic_dlayout_, nullptr); mesh_dist_atomic_dlayout_ = VK_NULL_HANDLE; }
+    if (ind_clamp_pipe_) { ctx_->DestroyPipeline(ctx_->device, ind_clamp_pipe_, nullptr); ind_clamp_pipe_ = VK_NULL_HANDLE; }
+    if (ind_clamp_layout_) { ctx_->DestroyPipelineLayout(ctx_->device, ind_clamp_layout_, nullptr); ind_clamp_layout_ = VK_NULL_HANDLE; }
+    ind_clamp_buf_.Shutdown();
+    if (ssbo_hash_pipe_) { ctx_->DestroyPipeline(ctx_->device, ssbo_hash_pipe_, nullptr); ssbo_hash_pipe_ = VK_NULL_HANDLE; }
+    if (ssbo_hash_layout_) { ctx_->DestroyPipelineLayout(ctx_->device, ssbo_hash_layout_, nullptr); ssbo_hash_layout_ = VK_NULL_HANDLE; }
+    ssbo_hash_buf_.Shutdown();
+    for (uint32_t f = 0; f < kFramesInFlight; ++f) {
+        ssbo_hash_meta_[f].clear();
+        ssbo_hash_job_count_[f] = 0u;
+    }
+    mesh_arena_.Shutdown();
+    mesh_counter_.Shutdown();
+    copy_readback_.Shutdown();
+    occ_readback_buf_.Shutdown();
+    for (uint32_t f = 0; f < kFramesInFlight; ++f) pending_occ_queries_[f].clear();
+    ssbo_entries_.clear();
+    ssbo_hash_.clear();
+    retired_ssbo_slices_.clear();
+    free_ssbo_entry_slots_.clear();
+    ssbo_relocs_.clear();
+    ssbo_alloc_.Init(0);
+    for (uint32_t f = 0; f < kFramesInFlight; ++f) pending_ssbo_readback_[f].clear();
+    tex_cache_.Shutdown();
+    fallback_tex_ = nullptr;
+    neutral_fog_tex_ = nullptr;
+    neutral_chroma_tex_ = nullptr;
+    pipe_cache_.Shutdown();
+
+    if (ctx_ && ctx_->device) {
+        ctx_->LockQueue();
+        ctx_->WaitDevice();
+        ctx_->UnlockQueue();
+        for (uint32_t s = 0; s < kMaxSwapImages; ++s) {
+            if (render_done_sems_[s]) ctx_->DestroySemaphore(ctx_->device, render_done_sems_[s], nullptr);
+            render_done_sems_[s] = VK_NULL_HANDLE;
+        }
+        for (uint32_t f = 0; f < kFramesInFlight; ++f) {
+            if (img_avail_sems_[f]) ctx_->DestroySemaphore(ctx_->device, img_avail_sems_[f], nullptr);
+            if (fences_[f]) ctx_->DestroyFence(ctx_->device, fences_[f], nullptr);
+            if (query_pools_[f]) ctx_->DestroyQueryPool(ctx_->device, query_pools_[f], nullptr);
+            if (occ_query_pools_[f]) ctx_->DestroyQueryPool(ctx_->device, occ_query_pools_[f], nullptr);
+            if (primary_pools_[f]) ctx_->DestroyCommandPool(ctx_->device, primary_pools_[f], nullptr);
+            if (upload_pools_[f]) ctx_->DestroyCommandPool(ctx_->device, upload_pools_[f], nullptr);
+            img_avail_sems_[f] = VK_NULL_HANDLE;
+            fences_[f] = VK_NULL_HANDLE;
+            query_pools_[f] = VK_NULL_HANDLE;
+            occ_query_pools_[f] = VK_NULL_HANDLE;
+            primary_pools_[f] = VK_NULL_HANDLE;
+            upload_pools_[f] = VK_NULL_HANDLE;
+            fence_submitted_[f] = false;
+        }
+        if (pipeline_) ctx_->DestroyPipeline(ctx_->device, pipeline_, nullptr);
+        if (pipe_layout_) ctx_->DestroyPipelineLayout(ctx_->device, pipe_layout_, nullptr);
+        if (desc_layout_) ctx_->DestroyDescriptorSetLayout(ctx_->device, desc_layout_, nullptr);
+        if (depth_view_) ctx_->DestroyImageView(ctx_->device, depth_view_, nullptr);
+        if (depth_image_) ctx_->DestroyImage(ctx_->device, depth_image_, nullptr);
+        if (depth_mem_) ctx_->FreeMemory(ctx_->device, depth_mem_, nullptr);
+        for (auto& rr : retired_rts_) {
+            DestroyRetiredRt(rr);
+        }
+        retired_rts_.clear();
+        ReapAllRetiredDepths();
+        ReapAllRetiredVols();
+        for (uint32_t s = 0; s < kMaxRtSlots; ++s) {
+            DestroyRtSlotImmediate(s);
+        }
+        for (uint32_t s = 0; s < kMaxVolSlots; ++s) {
+            DestroyVolSlot(s);
+        }
+        vol_pool_active_ = 0;
+        for (uint32_t s = 0; s < kMaxDepthSlots; ++s) {
+            DestroyDepthSlot(s);
+        }
+        for (uint32_t s = 0; s < kMaxBcReinterpSlots; ++s) {
+            DestroyBcReinterpSlot(s);
+        }
+        pending_bc_copies_.clear();
+        for (uint32_t a = 0; a < rt_arena_count_; ++a) {
+            if (rt_arenas_[a].mem) {
+                ctx_->FreeMemory(ctx_->device, rt_arenas_[a].mem, nullptr);
+                rt_arenas_[a].mem = VK_NULL_HANDLE;
+            }
+            rt_arenas_[a].mem_type = UINT32_MAX;
+            rt_arenas_[a].alloc.Init(0);
+            rt_arenas_[a].large_count = 0;
+        }
+        rt_arena_count_ = 0;
+        SyncRtArenaMemoryAccount();
+    }
+    depth_view_ = VK_NULL_HANDLE;
+    depth_image_ = VK_NULL_HANDLE;
+    depth_mem_ = VK_NULL_HANDLE;
+    depth_width_ = 0;
+    depth_height_ = 0;
+    depth_initialized_layout_ = false;
+    render_done_sem_ = VK_NULL_HANDLE;
+    img_avail_sem_ = VK_NULL_HANDLE;
+    fence_ = VK_NULL_HANDLE;
+    query_pool_ = VK_NULL_HANDLE;
+    primary_pool_ = VK_NULL_HANDLE;
+    primary_cb_ = VK_NULL_HANDLE;
+    upload_pool_ = VK_NULL_HANDLE;
+    upload_cb_ = VK_NULL_HANDLE;
+    pipeline_ = VK_NULL_HANDLE;
+    pipe_layout_ = VK_NULL_HANDLE;
+    desc_layout_ = VK_NULL_HANDLE;
+    rt_view_ = VK_NULL_HANDLE;
+    rt_image_ = VK_NULL_HANDLE;
+    rt_mem_ = VK_NULL_HANDLE;
+    rt_pool_active_ = 0;
+    swapchain_rt_va_ = 0;
+    present_crop_w_ = 0;
+    present_crop_h_ = 0;
+    present_flip_v_ = false;
+    swapchain_drawn_w_ = 0;
+    swapchain_drawn_h_ = 0;
+    last_logged_present_layout_ = 0;
+    initialized_ = false;
+}
+
+bool ParallelRecorder::CreatePipeline() {
+    VkDescriptorSetLayoutBinding b0{};
+    b0.binding = 0;
+    b0.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    b0.descriptorCount = 1;
+    b0.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+
+    VkDescriptorSetLayoutCreateInfo dslci{};
+    dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dslci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+    dslci.bindingCount = 1;
+    dslci.pBindings = &b0;
+    if (ctx_->CreateDescriptorSetLayout(ctx_->device, &dslci, nullptr, &desc_layout_) != VK_SUCCESS) {
+        return false;
+    }
+
+    ctx_->GetDescriptorSetLayoutSizeEXT(ctx_->device, desc_layout_, &desc_set_size_);
+    ctx_->GetDescriptorSetLayoutBindingOffsetEXT(ctx_->device, desc_layout_, 0, &desc_binding0_off_);
+    const size_t prop_align = static_cast<size_t>(ctx_->desc_buf_props.descriptorBufferOffsetAlignment);
+    desc_align_ = (prop_align > 64u) ? prop_align : 64u;
+    const size_t min_stride = desc_set_size_ > 4096u ? desc_set_size_ : 4096u;
+    desc_stride_ = AlignUp(min_stride, prop_align);
+    if (desc_stride_ < 4096u) desc_stride_ = 4096u;
+
+    VkPipelineLayoutCreateInfo plci{};
+    plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    plci.setLayoutCount = 1;
+    plci.pSetLayouts = &desc_layout_;
+    if (ctx_->CreatePipelineLayout(ctx_->device, &plci, nullptr, &pipe_layout_) != VK_SUCCESS) {
+        return false;
+    }
+
+    VkShaderModuleCreateInfo vsci{};
+    vsci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    vsci.codeSize = sizeof(kTestVertSpv);
+    vsci.pCode = kTestVertSpv;
+    VkShaderModule vs_mod = VK_NULL_HANDLE;
+    if (ctx_->CreateShaderModule(ctx_->device, &vsci, nullptr, &vs_mod) != VK_SUCCESS) return false;
+
+    VkShaderModuleCreateInfo fsci{};
+    fsci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    fsci.codeSize = sizeof(kTestFragSpv);
+    fsci.pCode = kTestFragSpv;
+    VkShaderModule fs_mod = VK_NULL_HANDLE;
+    if (ctx_->CreateShaderModule(ctx_->device, &fsci, nullptr, &fs_mod) != VK_SUCCESS) {
+        ctx_->DestroyShaderModule(ctx_->device, vs_mod, nullptr);
+        return false;
+    }
+
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vs_mod;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = fs_mod;
+    stages[1].pName = "main";
+
+    VkPipelineVertexInputStateCreateInfo vi{};
+    vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    VkPipelineInputAssemblyStateCreateInfo ia{};
+    ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo vp{};
+    vp.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vp.viewportCount = 1;
+    vp.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo rs{};
+    rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms{};
+    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState cba{};
+    cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                         VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineColorBlendStateCreateInfo cb{};
+    cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cb.attachmentCount = 1;
+    cb.pAttachments = &cba;
+
+    VkDynamicState dyn_states[20] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
+                                     VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_DEPTH_BIAS,
+                                     VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
+                                     VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
+                                     VK_DYNAMIC_STATE_STENCIL_REFERENCE};
+    uint32_t dyn_cnt = 7u;
+    if (ctx_->has_vk13_dyn_state) {
+        dyn_states[dyn_cnt++] = VK_DYNAMIC_STATE_CULL_MODE;
+        dyn_states[dyn_cnt++] = VK_DYNAMIC_STATE_FRONT_FACE;
+        dyn_states[dyn_cnt++] = VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE;
+        dyn_states[dyn_cnt++] = VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE;
+        dyn_states[dyn_cnt++] = VK_DYNAMIC_STATE_DEPTH_COMPARE_OP;
+        dyn_states[dyn_cnt++] = VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE;
+        dyn_states[dyn_cnt++] = VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE;
+        dyn_states[dyn_cnt++] = VK_DYNAMIC_STATE_STENCIL_OP;
+        dyn_states[dyn_cnt++] = VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY;
+        dyn_states[dyn_cnt++] = VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE;
+    }
+    VkPipelineDynamicStateCreateInfo dyn{};
+    dyn.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dyn.dynamicStateCount = dyn_cnt;
+    dyn.pDynamicStates = dyn_states;
+
+    VkFormat color_fmt = rt_format_;
+    VkPipelineRenderingCreateInfo rend_ci{};
+    rend_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+    rend_ci.colorAttachmentCount = 1;
+    rend_ci.pColorAttachmentFormats = &color_fmt;
+    rend_ci.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT_S8_UINT;
+    rend_ci.stencilAttachmentFormat = VK_FORMAT_D32_SFLOAT_S8_UINT;
+
+    VkPipelineDepthStencilStateCreateInfo ds{};
+    ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    ds.depthTestEnable = VK_FALSE;
+    ds.depthWriteEnable = VK_FALSE;
+
+    VkGraphicsPipelineCreateInfo gpci{};
+    gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    gpci.pNext = &rend_ci;
+    gpci.flags = VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+    gpci.stageCount = 2;
+    gpci.pStages = stages;
+    gpci.pVertexInputState = &vi;
+    gpci.pInputAssemblyState = &ia;
+    gpci.pViewportState = &vp;
+    gpci.pRasterizationState = &rs;
+    gpci.pMultisampleState = &ms;
+    gpci.pDepthStencilState = &ds;
+    gpci.pColorBlendState = &cb;
+    gpci.pDynamicState = &dyn;
+    gpci.layout = pipe_layout_;
+
+    const VkResult vr = ctx_->CreateGraphicsPipelines(ctx_->device, VK_NULL_HANDLE, 1, &gpci, nullptr, &pipeline_);
+    ctx_->DestroyShaderModule(ctx_->device, fs_mod, nullptr);
+    ctx_->DestroyShaderModule(ctx_->device, vs_mod, nullptr);
+    if (vr != VK_SUCCESS) {
+        platform::Log("gpu_rec: vkCreateGraphicsPipelines failed: %d", vr);
+        return false;
+    }
+    return true;
+}
+
+void ParallelRecorder::EnsurePresentThreadStarted() {
+    if (present_thread_running_) return;
+    pthread_mutex_lock(&present_mtx_);
+    if (!present_thread_running_) {
+        present_stop_ = false;
+        present_active_ = false;
+        if (pthread_create(&present_thread_, nullptr, PresentThreadEntry, this) == 0) {
+            present_thread_running_ = true;
+        }
+    }
+    pthread_mutex_unlock(&present_mtx_);
+}
+
+void ParallelRecorder::FlushPendingPresents() {
+    if (!present_thread_running_) return;
+    pthread_mutex_lock(&present_mtx_);
+    while (!present_queue_.empty() || present_active_) {
+        pthread_cond_wait(&present_space_cv_, &present_mtx_);
+    }
+    pthread_mutex_unlock(&present_mtx_);
+}
+
+void ParallelRecorder::StopPresentThread() {
+    if (!present_thread_running_) return;
+    pthread_mutex_lock(&present_mtx_);
+    present_stop_ = true;
+    pthread_cond_broadcast(&present_work_cv_);
+    pthread_mutex_unlock(&present_mtx_);
+    pthread_join(present_thread_, nullptr);
+    pthread_mutex_lock(&present_mtx_);
+    present_thread_running_ = false;
+    present_active_ = false;
+    present_queue_.clear();
+    pthread_cond_broadcast(&present_space_cv_);
+    pthread_mutex_unlock(&present_mtx_);
+}
+
+bool ParallelRecorder::EnqueueAsyncPresent(uint32_t swap_idx, VkSemaphore wait_sem,
+                                           uint64_t pace_tick, uint64_t pres_seq) {
+    EnsurePresentThreadStarted();
+    if (!present_thread_running_) return false;
+    const size_t max_pending =
+        (ctx_ != nullptr && ctx_->swapchain_image_count > 1u)
+            ? std::min<size_t>(kMaxPendingPresents, static_cast<size_t>(ctx_->swapchain_image_count - 1u))
+            : 2u;
+    pthread_mutex_lock(&present_mtx_);
+    while (!present_stop_ &&
+           (present_queue_.size() + (present_active_ ? 1u : 0u)) >= max_pending) {
+        pthread_cond_wait(&present_space_cv_, &present_mtx_);
+    }
+    if (present_stop_) {
+        pthread_mutex_unlock(&present_mtx_);
+        return false;
+    }
+    present_queue_.push_back({swap_idx, wait_sem, pace_tick, pres_seq});
+    pthread_cond_signal(&present_work_cv_);
+    pthread_mutex_unlock(&present_mtx_);
+    return true;
+}
+
+void* ParallelRecorder::PresentThreadEntry(void* arg) {
+    static_cast<ParallelRecorder*>(arg)->PresentThreadLoop();
+    return nullptr;
+}
+
+void ParallelRecorder::PresentThreadLoop() {
+#ifndef MARIACHII_HOST_BUILD
+    (void)scePthreadSetaffinity(pthread_self(), 1ull << 5); // Dedicated VSync/WSI core 5
+    (void)scePthreadSetprio(pthread_self(), 355);           // Realtime prio right beside videoout_flip_thread (350)
+#endif
+    for (;;) {
+        PendingPresent item{};
+        pthread_mutex_lock(&present_mtx_);
+        while (!present_stop_ && present_queue_.empty()) {
+            pthread_cond_wait(&present_work_cv_, &present_mtx_);
+        }
+        if (present_queue_.empty() && present_stop_) {
+            pthread_mutex_unlock(&present_mtx_);
+            break;
+        }
+        item = present_queue_.front();
+        present_queue_.pop_front();
+        present_active_ = true;
+        pthread_mutex_unlock(&present_mtx_);
+
+        if (present_pace_fn_ != nullptr && item.pace_tick != 0) {
+            present_pace_fn_(item.pace_tick, present_pace_user_);
+        }
+        const uint64_t t_qp0 = platform::NowNs();
+        VkPresentInfoKHR pi{};
+        pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+        pi.waitSemaphoreCount = 1;
+        pi.pWaitSemaphores = &item.wait_sem;
+        pi.swapchainCount = 1;
+        pi.pSwapchains = &ctx_->swapchain;
+        pi.pImageIndices = &item.swap_idx;
+        ctx_->LockQueue();
+        platform::ExpectFlip(item.pres_seq, item.swap_idx);
+        const VkResult result = ctx_->QueuePresentKHR(ctx_->graphics_queue, &pi);
+        ctx_->UnlockQueue();
+        const bool queued = result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR;
+        if (!queued) platform::CancelFlip(item.pres_seq, item.swap_idx);
+        timeline::Set(item.pres_seq, timeline::PresentOk, queued);
+        const uint64_t t_qp1 = platform::NowNs();
+        const double pres_ms = static_cast<double>(t_qp1 - t_qp0) / 1e6;
+        if (queued && present_done_fn_ != nullptr) {
+            present_done_fn_(item.pres_seq, t_qp1, pres_ms, present_done_user_);
+        }
+
+        pthread_mutex_lock(&present_mtx_);
+        present_active_ = false;
+        pthread_cond_broadcast(&present_space_cv_);
+        pthread_mutex_unlock(&present_mtx_);
+    }
+}
+
+void* ParallelRecorder::AsyncCompileWorkerEntry(void* arg) {
+    auto* ctx = static_cast<AsyncWorkerCtx*>(arg);
+    ctx->owner->AsyncCompileWorkerLoop(ctx->id);
+    return nullptr;
+}
+
+void ParallelRecorder::AsyncCompileWorkerLoop(uint32_t worker_id) {
+#ifndef MARIACHII_HOST_BUILD
+    // Worker 0 runs on CPU 12 (parser core, idle during DrainCompletedAsyncPipelines);
+    // Worker 1 runs on CPU 5 (idle CCX-1 worker core during cold pipeline drains).
+    const uint64_t aff = (worker_id == 0u) ? (1ull << 12) : (1ull << 5);
+    (void)scePthreadSetaffinity(pthread_self(), aff);
+    (void)scePthreadSetprio(pthread_self(), 400);
+#endif
+    uint32_t compiled_since_trim = 0;
+    for (;;) {
+        AsyncCompileJob job{};
+        pthread_mutex_lock(&async_mtx_);
+        for (;;) {
+            if (async_stop_) break;
+            bool can_take = !async_jobs_.empty();
+#ifndef MARIACHII_HOST_BUILD
+            if (can_take && worker_id > 0u && async_active_compilers_ >= 1u) {
+                uint64_t free_dm = 0, largest = 0;
+                const bool ok_dm = platform::GetCachedDmStats(&free_dm, &largest) &&
+                                   free_dm >= (160ull << 20);
+                if (!ok_dm) can_take = false;
+            }
+#endif
+            if (can_take) break;
+            if (compiled_since_trim >= 4u) {
+                compiled_since_trim = 0;
+                pthread_mutex_unlock(&async_mtx_);
+#ifndef MARIACHII_HOST_BUILD
+                (void)scePthreadSetprio(pthread_self(), 715);
+                ps5_heap_trim();
+                (void)scePthreadSetprio(pthread_self(), 400);
+#endif
+                pthread_mutex_lock(&async_mtx_);
+                continue;
+            }
+            pthread_cond_wait(&async_cv_, &async_mtx_);
+        }
+        if (async_stop_) {
+            pthread_mutex_unlock(&async_mtx_);
+            break;
+        }
+        job = std::move(async_jobs_.front());
+        async_jobs_.pop_front();
+        ++async_active_compilers_;
+        pthread_mutex_unlock(&async_mtx_);
+        ++compiled_since_trim;
+
+        CompileQueuedPipeline(job);
+    }
+}
+
+void ParallelRecorder::CompileQueuedPipeline(const AsyncCompileJob& job) {
+            shader::ShaderEnvContext env_ctx{};
+            env_ctx.fastmem_base = job.fastmem_base;
+            env_ctx.translate_va = job.translate_va_ts;
+            env_ctx.translate_user = job.user;
+            env_ctx.tic_pool_ptr = job.tic_pool_ptr;
+            env_ctx.tic_pool_gpu_va = job.tic_pool_gpu_va;
+            env_ctx.depth_zero_to_one = ((job.draw_flags >> 10) & 1u) != 0;
+            env_ctx.f2i_nan_indefinite = job.f2i_nan_indefinite;
+            env_ctx.is_maxwell_sass = job.is_maxwell_sass;
+            env_ctx.y_negate = ((job.draw_flags >> 31) & 1u) != 0;
+            env_ctx.topology = job.topology;
+            env_ctx.point_size = job.point_size;
+            if (job.has_hle_draw_params) {
+                env_ctx.has_hle_draw_params = true;
+                env_ctx.hle_cb_bank = job.hle_cb_bank;
+                env_ctx.hle_bv_off = job.hle_bv_off;
+                env_ctx.hle_bi_off = job.hle_bi_off;
+            }
+            if (job.has_vtx_attribs) {
+                env_ctx.has_vtx_attribs = true;
+                std::memcpy(env_ctx.vtx_attrib_regs, job.vtx_attrib_regs, sizeof(env_ctx.vtx_attrib_regs));
+            }
+            if (job.has_xfb) {
+                env_ctx.has_xfb = true;
+                env_ctx.xfb_raster_discard = job.xfb_raster_discard;
+                env_ctx.xfb_layout_hash = job.xfb_layout_hash;
+                std::memcpy(env_ctx.xfb_stream, job.xfb_stream, sizeof(env_ctx.xfb_stream));
+                std::memcpy(env_ctx.xfb_varying_count, job.xfb_varying_count, sizeof(env_ctx.xfb_varying_count));
+                std::memcpy(env_ctx.xfb_stride, job.xfb_stride, sizeof(env_ctx.xfb_stride));
+                std::memcpy(env_ctx.xfb_layout, job.xfb_layout, sizeof(env_ctx.xfb_layout));
+            }
+            for (uint32_t st = 0; st < 3u; ++st) {
+                for (uint32_t cb = 0; cb < 18u; ++cb) {
+                    if (job.cbuf_off[st][cb] != UINT32_MAX && job.cbuf_sz[st][cb] > 0u && job.cbuf_blob) {
+                        env_ctx.cbuf_ptrs[st][cb] = job.cbuf_blob.get() + job.cbuf_off[st][cb];
+                        env_ctx.cbuf_sizes[st][cb] = job.cbuf_sz[st][cb];
+                    }
+                }
+            }
+            if (job.is_maxwell_sass) {
+                env_ctx.tex_cb_slot = (job.tex_cb_slot != 0u && job.tex_cb_slot < 18u) ? job.tex_cb_slot : 2u;
+                env_ctx.has_tex_cb_slot = true;
+            } else if (env_ctx.cbuf_ptrs[0][17] != nullptr && job.tex_cb_slot != 2u) {
+                env_ctx.is_proprietary_driver = false;
+                env_ctx.tex_cb_slot = job.tex_cb_slot;
+                env_ctx.has_tex_cb_slot = true;
+            }
+
+            AsyncCompileResult res{};
+            res.sw2_idx = job.sw2_idx;
+            res.fs_gpu_va = job.fs_gpu_va;
+            // Shader memory is acquired at pipeline creation. Sleeping once per
+            // queued job here can hold the sealed frame for several seconds.
+            if (job.is_mesh) {
+                env_ctx.mesh_regs[0] = job.mesh_regs[0];
+                env_ctx.mesh_regs[1] = job.mesh_regs[1];
+                env_ctx.mesh_regs[2] = job.mesh_regs[2];
+                if (job.has_mesh_prim_hdr) {
+                    env_ctx.mesh_prim_hdr_ptr = job.mesh_prim_hdr;
+                }
+                res.log_vs_va = job.mesh_gpu_va;
+                res.log_gs_va = job.task_gpu_va;
+                res.hint_vs_key = job.mesh_gpu_va | 1ull;
+                res.hint_gs_key = job.task_gpu_va;
+                auto bundle = shader::CompileSwitch2MeshBundleToSpirv(
+                    job.fastmem_base, job.task_cpu_va, job.task_gpu_va, job.mesh_cpu_va, job.mesh_gpu_va,
+                    job.fs_cpu_va, job.fs_gpu_va, &env_ctx);
+                if (bundle.ok) {
+                    res.ok = pipe_cache_.ReflectSwitch2MeshPipeline(
+                        job.task_gpu_va, job.mesh_gpu_va, job.fs_gpu_va, std::move(bundle), job.draw_flags,
+                        job.target_fmt, job.att_cnt, job.cmask_packed, job.att_fmts,
+                        job.has_rt_blend ? job.rt_blend : nullptr, job.stencil_st, job.eff_depth_fmt,
+                        /*async_tag=*/true, &res.cp, &res.pending_aco);
+                    res.has_pending_aco = res.ok;
+                } else {
+                    if (std::strstr(bundle.error, "bad_alloc") != nullptr) res.retry_transient = true;
+                    platform::Log("pipe_cache: Switch2 MESH(ASYNC) SPIR-V fail task=0x%llx mesh=0x%llx fs=0x%llx | %s",
+                                  static_cast<unsigned long long>(job.task_gpu_va),
+                                  static_cast<unsigned long long>(job.mesh_gpu_va),
+                                  static_cast<unsigned long long>(job.fs_gpu_va), bundle.error);
+                }
+            } else {
+                res.log_vs_va = job.vs_gpu_va;
+                res.log_gs_va = job.gs_gpu_va;
+                res.hint_vs_key = job.vs_gpu_va;
+                res.hint_gs_key = job.gs_gpu_va;
+                auto pair = shader::CompileSwitch2GraphicsPairToSpirv(
+                    job.fastmem_base, job.vs_cpu_va, job.vs_gpu_va, job.fs_cpu_va, job.fs_gpu_va,
+                    &env_ctx, job.gs_cpu_va, job.gs_gpu_va);
+                if (pair.ok) {
+                    res.ok = pipe_cache_.ReflectSwitch2Pipeline(
+                        job.vs_gpu_va, job.fs_gpu_va, std::move(pair),
+                        job.has_vtx_attribs ? job.vtx_attrib_regs : nullptr,
+                        job.has_vb_stride ? job.vb_stride : nullptr,
+                        job.topology, job.draw_flags, job.target_fmt, job.att_cnt, job.inst_mask,
+                        job.cmask_packed, job.att_fmts, job.has_rt_blend ? job.rt_blend : nullptr,
+                        job.stencil_st, job.eff_depth_fmt, job.gs_gpu_va, /*async_tag=*/true,
+                        &res.cp, &res.pending_aco);
+                    res.has_pending_aco = res.ok;
+                } else {
+                    if (std::strstr(pair.error, "bad_alloc") != nullptr) res.retry_transient = true;
+                    platform::Log("pipe_cache: Switch2(ASYNC) SPIR-V pair fail vs=0x%llx gs=0x%llx fs=0x%llx | %s",
+                                  static_cast<unsigned long long>(job.vs_gpu_va),
+                                  static_cast<unsigned long long>(job.gs_gpu_va),
+                                  static_cast<unsigned long long>(job.fs_gpu_va), pair.error);
+                }
+            }
+
+            pthread_mutex_lock(&async_mtx_);
+            if (async_active_compilers_ > 0u) --async_active_compilers_;
+            if (async_stop_) {
+                pthread_mutex_unlock(&async_mtx_);
+                if (res.ok) pipe_cache_.DestroyCompiledPipeline(res.cp);
+                return;
+            }
+            async_completed_.push_back(std::move(res));
+            if (--async_outstanding_ == 0) pthread_cond_signal(&async_idle_);
+            else if (!async_jobs_.empty()) pthread_cond_broadcast(&async_cv_);
+            pthread_mutex_unlock(&async_mtx_);
+}
+
+size_t ParallelRecorder::DrainCompletedAsyncPipelines(std::vector<AsyncPublishedPipe>* out_published) {
+    if (!async_workers_running_) return 0;
+    std::vector<AsyncCompileResult> ready;
+    pthread_mutex_lock(&async_mtx_);
+    // On a cold batch, keep the submitter working while the compiler drains the
+    // other end. Only publish after both readers have released the guest inputs.
+    while (async_outstanding_ && !async_stop_) {
+        bool assist = !async_jobs_.empty();
+#ifndef MARIACHII_HOST_BUILD
+        uint64_t free_dm = 0, largest = 0;
+        if (assist) {
+            // ShaderReserve provides 8x8 MiB arenas for RADV shader allocations, so submitter
+            // assist only needs aggregate DM headroom for transient NIR/ACO heaps (not 32 MiB contiguous).
+            assist = platform::GetCachedDmStats(&free_dm, &largest) &&
+                     free_dm >= (144ull << 20);
+        }
+#endif
+        if (!assist) {
+            pthread_cond_wait(&async_idle_, &async_mtx_);
+            continue;
+        }
+        AsyncCompileJob job = std::move(async_jobs_.back());
+        async_jobs_.pop_back();
+        ++async_active_compilers_;
+        pthread_mutex_unlock(&async_mtx_);
+        CompileQueuedPipeline(job);
+        pthread_mutex_lock(&async_mtx_);
+    }
+    if (!async_completed_.empty()) {
+        ready.swap(async_completed_);
+    }
+    pthread_mutex_unlock(&async_mtx_);
+    // Keep pipeline IDs independent of worker completion order.
+    std::sort(ready.begin(), ready.end(), [](const auto& a, const auto& b) {
+        return a.sw2_idx < b.sw2_idx;
+    });
+    size_t published_cnt = 0;
+    for (auto& r : ready) {
+        if (!r.ok) {
+            // One synchronous retry is possible at the sealed-frame join.
+            if (r.retry_transient) sw2_pipes_.Retry(r.sw2_idx, wsi_frames_presented_);
+            continue;
+        }
+        bool is_new = false;
+        const auto* cp = pipe_cache_.PublishCompiledPipeline(
+            std::move(r.cp), r.log_vs_va, r.log_gs_va, r.fs_gpu_va, /*async_tag=*/true, &is_new);
+        if (cp != nullptr) {
+            if (is_new && r.has_pending_aco) {
+                r.pending_aco.pipeline_id = cp->pipeline_id;
+                pipe_cache_.EnqueuePendingAco(std::move(r.pending_aco));
+            }
+            sw2_pipes_.Publish(r.sw2_idx, cp->pipeline_id);
+            if (out_published != nullptr) {
+                out_published->push_back({cp->pipeline_id, r.hint_vs_key, r.hint_gs_key, r.fs_gpu_va});
+            }
+            ++published_cnt;
+        } else {
+            sw2_pipes_.Retry(r.sw2_idx, wsi_frames_presented_);
+        }
+    }
+    return published_cnt;
+}
+
+void ParallelRecorder::FinalizePendingPipelines() {
+    if (!pipe_cache_.HasPendingAco()) return;
+    auto jobs = pipe_cache_.TakePendingAcoJobs();
+    const uint32_t nj = static_cast<uint32_t>(jobs.size());
+    if (nj == 0u) return;
+
+    uint32_t max_w = kMaxWorkers;
+#ifndef MARIACHII_HOST_BUILD
+    uint64_t free_dm = 0, largest = 0;
+    if (platform::GetCachedDmStats(&free_dm, &largest)) {
+        if (free_dm < (160ull << 20)) max_w = 1u;
+        else if (free_dm < (224ull << 20)) max_w = 2u;
+    } else {
+        max_w = 2u;
+    }
+#endif
+    std::vector<shader::CompiledPipeline> built(nj);
+    std::vector<uint8_t> ok_flags(nj, 0u);
+    std::vector<uint8_t> oom_flags(nj, 0u);
+
+    struct AcoCtx {
+        const shader::PipelineCache* cache;
+        const shader::PipelineCache::PendingAcoJob* jobs;
+        shader::CompiledPipeline* built;
+        uint8_t* ok_flags;
+        uint8_t* oom_flags;
+        uint32_t count;
+        std::atomic<uint32_t> next_job{0u};
+    } actx{&pipe_cache_, jobs.data(), built.data(), ok_flags.data(), oom_flags.data(), nj, {0u}};
+
+    RunParallelExact(
+        nj, max_w,
+        [](uint32_t /*begin*/, uint32_t /*end*/, uint32_t /*wid*/, void* u) {
+            auto* c = static_cast<AcoCtx*>(u);
+            for (;;) {
+                const uint32_t ji = c->next_job.fetch_add(1u, std::memory_order_relaxed);
+                if (ji >= c->count) break;
+                bool toom = false;
+                const bool ok = c->cache->CompilePendingAco(c->jobs[ji], &c->built[ji], &toom);
+                c->ok_flags[ji] = ok ? 1u : 0u;
+                c->oom_flags[ji] = toom ? 1u : 0u;
+            }
+        },
+        &actx);
+
+    for (uint32_t ji = 0u; ji < nj; ++ji) {
+        pipe_cache_.CommitPendingAco(std::move(jobs[ji]), std::move(built[ji]),
+                                     ok_flags[ji] != 0u, oom_flags[ji] != 0u);
+    }
+}
+
+uint32_t ParallelRecorder::ResolveSwitch2Pipeline(const uint8_t* fastmem_base,
+                                                  uint64_t vs_gpu_va, uint64_t fs_gpu_va,
+                                                  uint64_t (*translate_va)(uint64_t gpu_va, void* user),
+                                                  void* user,
+                                                  const uint32_t* vtx_attrib_regs,
+                                                  const uint32_t* vb_stride,
+                                                  uint32_t topology,
+                                                  uint32_t draw_flags,
+                                                  bool is_swapchain,
+                                                  const DrawResources* dr,
+                                                  uint32_t color_att_count,
+                                                  VkFormat color_fmt_override,
+                                                  const VkFormat* color_fmts,
+                                                  VkFormat depth_fmt,
+                                                  bool allow_async,
+                                                  uint64_t (*translate_va_ts)(uint64_t gpu_va, void* user)) {
+    const uint32_t att_cnt = (color_att_count <= 8u) ? color_att_count : 1u;
+    const bool is_mesh_early = (dr != nullptr && dr->is_mesh_draw && dr->mesh != nullptr && dr->mesh->mesh_gpu_va != 0);
+    if (!initialized_ || vs_gpu_va == 0 || (is_mesh_early && fs_gpu_va == 0 && att_cnt > 0u)) return 0;
+    const DrawRenderState* st_p = dr ? &dr->State() : nullptr;
+    const DrawMeshInfo* mi_p = (dr && dr->mesh) ? dr->mesh : nullptr;
+    const VkFormat eff_depth_fmt = depth_fmt;
+    const VkFormat target_fmt = (color_fmt_override != VK_FORMAT_UNDEFINED)
+                                    ? color_fmt_override
+                                    : ((is_swapchain || !ctx_->has_swapchain) ? rt_format_ : VK_FORMAT_R16G16B16A16_SFLOAT);
+    VkFormat att_fmts[8]{};
+    for (uint32_t ai = 0; ai < att_cnt; ++ai) {
+        att_fmts[ai] = (color_fmts != nullptr) ? color_fmts[ai] : target_fmt;
+    }
+    const bool dyn13 = (ctx_ != nullptr && ctx_->has_vk13_dyn_state);
+    const bool is_mesh = (dr != nullptr && dr->is_mesh_draw && mi_p != nullptr && mi_p->mesh_gpu_va != 0);
+    const uint64_t gs_gpu_va = (dr != nullptr && !is_mesh) ? dr->gs_gpu_va : 0ull;
+    const bool dyn_topo = (dyn13 && !is_mesh && gs_gpu_va == 0);
+    const bool dyn_vi = (ctx_ != nullptr && ctx_->has_vertex_input_dynamic_state && !is_mesh);
+    const uint32_t key_draw_flags = dyn13 ? (dr != nullptr ? (draw_flags & 0x80000400u)
+                                                           : (draw_flags & 0xFFFFF408u))
+                                          : (draw_flags & 0xFFFFFFFEu);
+    const uint32_t stencil_st = st_p ? st_p->stencil_state : 0u;
+    const uint32_t key_stencil = dyn13 ? (stencil_st & 0x06000000u) : stencil_st;
+    // Points need their own variant: the vertex shader must write the fixed PointSize.
+    const uint32_t key_topo = dyn_topo ? (topology == 0u ? 0xFu : 0u) : topology;
+    uint32_t used_streams = 0u;
+    if (!dyn_vi && vtx_attrib_regs != nullptr && vb_stride != nullptr && !is_mesh) {
+        for (uint32_t a = 0; a < kMaxVtxAttribs; ++a) {
+            const uint32_t reg = vtx_attrib_regs[a];
+            if (reg == 0 || ((reg >> 6) & 1u) != 0) continue;
+            const uint32_t buf = reg & 0x1Fu;
+            if (buf < kMaxVbStreams) used_streams |= (1u << buf);
+        }
+    }
+    const uint16_t inst_mask = (st_p && !dyn_vi)
+                                   ? static_cast<uint16_t>(st_p->vb_instanced_mask & (is_mesh ? 0xFFFFu : used_streams))
+                                   : 0u;
+    const uint32_t cmask_packed = st_p ? st_p->color_mask_packed : 0xFFFFFFFFu;
+    uint64_t vh = (dr && dr->f2i_nan_indefinite ? (1ull << 61) : 0ull) |
+                  key_topo | (static_cast<uint64_t>(key_draw_flags) << 8) |
+                  (static_cast<uint64_t>(att_cnt) << 56) |
+                  (is_swapchain ? (1ull << 62) : 0ull);
+    if (eff_depth_fmt != VK_FORMAT_D32_SFLOAT_S8_UINT) {
+        vh ^= (static_cast<uint64_t>(eff_depth_fmt) + 1ull) * 0x9e3779b97f4a7c15ull;
+    }
+    vh ^= (static_cast<uint64_t>(inst_mask) * 0x94d049bb133111ebull) ^
+          (static_cast<uint64_t>(cmask_packed) * 0x2545f4914f6cdd1dull) ^
+          (static_cast<uint64_t>(target_fmt) * 0x9e3779b97f4a7c15ull) ^
+          (static_cast<uint64_t>(key_stencil) * 0x369dea0f31a53f85ull);
+    for (uint32_t ai = 0; ai < att_cnt; ++ai) {
+        vh = (vh * 1315423911ull) ^ static_cast<uint64_t>(att_fmts[ai]);
+        if (st_p != nullptr) {
+            vh = (vh * 1315423911ull) ^ static_cast<uint64_t>(st_p->rt_blend[ai]);
+        }
+    }
+    if (topology == 0u && st_p != nullptr) {
+        uint32_t ps_bits;
+        std::memcpy(&ps_bits, &st_p->point_size, sizeof(ps_bits));
+        vh ^= static_cast<uint64_t>(ps_bits) * 0xd6e8feb86659fd93ull;
+    }
+    if (is_mesh) {
+        vh ^= (mi_p->task_gpu_va * 0x94d049bb133111ebull) ^ (mi_p->mesh_gpu_va * 0x517cc1b727220a95ull) ^
+              (static_cast<uint64_t>(mi_p->mesh_regs[0]) << 17) ^ (static_cast<uint64_t>(mi_p->mesh_regs[1]) << 33) ^
+              (static_cast<uint64_t>(mi_p->mesh_regs[2]) << 49) ^ 0x4D455348ull;
+    } else if (gs_gpu_va != 0) {
+        vh ^= gs_gpu_va * 0x517cc1b727220a95ull;
+    }
+    const bool has_xfb = (!is_mesh && dr != nullptr && dr->xfb != nullptr && ctx_ != nullptr && ctx_->has_transform_feedback);
+    if (has_xfb) {
+        vh ^= dr->xfb->layout_hash * 0x94d049bb133111ebull ^
+              (dr->xfb->raster_discard ? 0x58464252ull : 0x58464231ull);
+    }
+    const bool has_hle_dp = (dr != nullptr && (dr->hle_bv_off != UINT32_MAX || dr->hle_bi_off != UINT32_MAX));
+    if (has_hle_dp) {
+        vh ^= (static_cast<uint64_t>(dr->hle_cb_bank) << 48) ^
+              (static_cast<uint64_t>(dr->hle_bv_off) * 0x9e3779b97f4a7c15ull) ^
+              (static_cast<uint64_t>(dr->hle_bi_off) * 0xbf58476d1ce4e5b9ull) ^ 0x484C454450ull;
+    }
+    if (dyn_vi) {
+        vh ^= tegra::PackVtxAttribTypeKey(vtx_attrib_regs) * 0x9e3779b97f4a7c15ull;
+    } else if (vtx_attrib_regs != nullptr && vb_stride != nullptr && !is_mesh) {
+        for (uint32_t s = 0; s < kMaxVbStreams; ++s) {
+            if ((used_streams & (1u << s)) != 0u) vh = (vh * 1315423911ull) ^ vb_stride[s];
+        }
+        for (uint32_t a = 0; a < kMaxVtxAttribs; ++a) {
+            const uint32_t reg = vtx_attrib_regs[a];
+            if (reg != 0 && ((reg >> 6) & 1u) == 0 && (reg & 0x1Fu) < kMaxVbStreams) {
+                vh = (vh * 1315423911ull) ^ (reg + a);
+            }
+        }
+    }
+    const auto lookup = sw2_pipes_.Begin({vs_gpu_va, fs_gpu_va, vh}, wsi_frames_presented_);
+    if (!lookup.compile) return lookup.pipeline;
+    const uint64_t vs_cpu_va = translate_va ? translate_va(vs_gpu_va, user) : vs_gpu_va;
+    const uint64_t gs_cpu_va = (gs_gpu_va != 0 && translate_va) ? translate_va(gs_gpu_va, user) : gs_gpu_va;
+    const uint64_t fs_cpu_va = (fs_gpu_va != 0 && translate_va) ? translate_va(fs_gpu_va, user) : fs_gpu_va;
+    const uint64_t tic_cpu = (dr && dr->tic_pool_va != 0 && translate_va) ? translate_va(dr->tic_pool_va, user) : 0ull;
+    shader::ShaderEnvContext env_ctx{};
+    env_ctx.fastmem_base = fastmem_base;
+    env_ctx.translate_va = translate_va;
+    env_ctx.translate_user = user;
+    env_ctx.tic_pool_ptr = (tic_cpu >= 0x100000ull && tic_cpu < 0x4000000000ull) ? (fastmem_base + tic_cpu) : nullptr;
+    env_ctx.tic_pool_gpu_va = dr ? dr->tic_pool_va : 0ull;
+    env_ctx.depth_zero_to_one = ((draw_flags >> 10) & 1u) != 0;
+    env_ctx.f2i_nan_indefinite = dr && dr->f2i_nan_indefinite;
+    env_ctx.y_negate = ((draw_flags >> 31) & 1u) != 0;
+    env_ctx.topology = topology;
+    if (st_p != nullptr) env_ctx.point_size = st_p->point_size;
+    if (has_hle_dp) {
+        env_ctx.has_hle_draw_params = true;
+        env_ctx.hle_cb_bank = dr->hle_cb_bank;
+        env_ctx.hle_bv_off = dr->hle_bv_off;
+        env_ctx.hle_bi_off = dr->hle_bi_off;
+    }
+    if (vtx_attrib_regs != nullptr && !is_mesh) {
+        env_ctx.has_vtx_attribs = true;
+        std::memcpy(env_ctx.vtx_attrib_regs, vtx_attrib_regs, sizeof(env_ctx.vtx_attrib_regs));
+    }
+    if (has_xfb) {
+        env_ctx.has_xfb = true;
+        env_ctx.xfb_raster_discard = (dr->xfb->raster_discard != 0u);
+        env_ctx.xfb_layout_hash = dr->xfb->layout_hash;
+        std::memcpy(env_ctx.xfb_stream, dr->xfb->stream, sizeof(env_ctx.xfb_stream));
+        std::memcpy(env_ctx.xfb_varying_count, dr->xfb->varying_count, sizeof(env_ctx.xfb_varying_count));
+        std::memcpy(env_ctx.xfb_stride, dr->xfb->stride, sizeof(env_ctx.xfb_stride));
+        std::memcpy(env_ctx.xfb_layout, dr->xfb->layout, sizeof(env_ctx.xfb_layout));
+    }
+    uint64_t cbuf_guest_va[3][18]{};
+    if (dr != nullptr && dr->cbufs != nullptr) {
+        const DrawCbufBlock* blk = dr->cbufs;
+        const uint64_t ring_base = ubo_ring_.GpuBase();
+        const uint8_t* ring_cpu = ubo_ring_.MappedBase();
+        for (uint32_t st = 0; st < 3u; ++st) {
+            uint32_t cm = blk->valid_mask[st] | blk->guest_mask[st];
+            while (cm != 0) {
+                const uint32_t cb = static_cast<uint32_t>(__builtin_ctz(cm));
+                cm &= cm - 1u;
+                if (cb >= 18u) continue;
+                const uint32_t bit = 1u << cb;
+                const auto& ce = blk->Entry(st, cb);
+                if ((blk->valid_mask[st] & bit) != 0 && ce.host_va >= ring_base && ce.size > 0) {
+                    env_ctx.cbuf_ptrs[st][cb] = ring_cpu + (ce.host_va - ring_base);
+                    env_ctx.cbuf_sizes[st][cb] = ce.size;
+                } else if ((blk->guest_mask[st] & bit) != 0 && ce.guest_va >= 0x100000ull && translate_va != nullptr) {
+                    const uint64_t ccpu = translate_va(ce.guest_va, user);
+                    if (ccpu >= 0x100000ull && ccpu < 0x4000000000ull) {
+                        env_ctx.cbuf_ptrs[st][cb] = fastmem_base + ccpu;
+                        env_ctx.cbuf_sizes[st][cb] = ce.size > 0 ? ce.size : 256u;
+                        cbuf_guest_va[st][cb] = ce.guest_va;
+                    }
+                }
+            }
+        }
+        env_ctx.is_maxwell_sass = dr->is_maxwell_sass;
+        if (dr->is_maxwell_sass) {
+            env_ctx.tex_cb_slot = (dr->tex_cb_slot != 0u && dr->tex_cb_slot < 18u) ? dr->tex_cb_slot : 2u;
+            env_ctx.has_tex_cb_slot = true;
+        } else if (env_ctx.cbuf_ptrs[0][17] != nullptr && dr->tex_cb_slot != 2u) {
+            env_ctx.is_proprietary_driver = false;
+            env_ctx.tex_cb_slot = dr->tex_cb_slot;
+            env_ctx.has_tex_cb_slot = true;
+        }
+    }
+    if (allow_async && !is_swapchain && async_workers_running_ && translate_va_ts != nullptr) {
+        pthread_mutex_lock(&async_mtx_);
+        const bool can_queue = !async_stop_ && async_outstanding_ < 24u;
+        pthread_mutex_unlock(&async_mtx_);
+        // On saturation, compile on this thread while the worker drains queued jobs.
+        if (can_queue) {
+            AsyncCompileJob job{};
+            job.sw2_idx = lookup.index;
+            job.is_mesh = is_mesh;
+            job.fastmem_base = fastmem_base;
+            job.translate_va_ts = translate_va_ts;
+            job.user = user;
+            job.vs_gpu_va = vs_gpu_va;
+            job.gs_gpu_va = gs_gpu_va;
+            job.fs_gpu_va = fs_gpu_va;
+            job.vs_cpu_va = vs_cpu_va;
+            job.gs_cpu_va = gs_cpu_va;
+            job.fs_cpu_va = fs_cpu_va;
+            job.tic_pool_ptr = env_ctx.tic_pool_ptr;
+            job.tic_pool_gpu_va = env_ctx.tic_pool_gpu_va;
+            job.topology = topology;
+            job.draw_flags = draw_flags;
+            job.point_size = env_ctx.point_size;
+            job.has_hle_draw_params = env_ctx.has_hle_draw_params;
+            job.hle_cb_bank = env_ctx.hle_cb_bank;
+            job.hle_bv_off = env_ctx.hle_bv_off;
+            job.hle_bi_off = env_ctx.hle_bi_off;
+            if (vtx_attrib_regs != nullptr && !is_mesh) {
+                job.has_vtx_attribs = true;
+                std::memcpy(job.vtx_attrib_regs, vtx_attrib_regs, sizeof(job.vtx_attrib_regs));
+            }
+            if (vb_stride != nullptr && !is_mesh) {
+                job.has_vb_stride = true;
+                std::memcpy(job.vb_stride, vb_stride, sizeof(job.vb_stride));
+            }
+            job.target_fmt = target_fmt;
+            job.att_cnt = att_cnt;
+            std::memcpy(job.att_fmts, att_fmts, sizeof(job.att_fmts));
+            if (dr != nullptr) {
+                job.has_rt_blend = true;
+                std::memcpy(job.rt_blend, st_p->rt_blend, sizeof(job.rt_blend));
+                job.f2i_nan_indefinite = dr->f2i_nan_indefinite;
+                job.tex_cb_slot = dr->tex_cb_slot;
+                job.is_maxwell_sass = dr->is_maxwell_sass;
+            }
+            if (has_xfb) {
+                job.has_xfb = true;
+                job.xfb_raster_discard = env_ctx.xfb_raster_discard;
+                job.xfb_layout_hash = env_ctx.xfb_layout_hash;
+                std::memcpy(job.xfb_stream, env_ctx.xfb_stream, sizeof(job.xfb_stream));
+                std::memcpy(job.xfb_varying_count, env_ctx.xfb_varying_count, sizeof(job.xfb_varying_count));
+                std::memcpy(job.xfb_stride, env_ctx.xfb_stride, sizeof(job.xfb_stride));
+                std::memcpy(job.xfb_layout, env_ctx.xfb_layout, sizeof(job.xfb_layout));
+            }
+            job.inst_mask = inst_mask;
+            job.cmask_packed = cmask_packed;
+            job.stencil_st = stencil_st;
+            job.eff_depth_fmt = eff_depth_fmt;
+            size_t total_cbuf = 0;
+            for (uint32_t st = 0; st < 3u; ++st) {
+                for (uint32_t cb = 0; cb < 18u; ++cb) {
+                    job.cbuf_off[st][cb] = UINT32_MAX;
+                    job.cbuf_sz[st][cb] = 0u;
+                    if (env_ctx.cbuf_ptrs[st][cb] != nullptr && env_ctx.cbuf_sizes[st][cb] > 0u) {
+                        const uint32_t csz = (env_ctx.cbuf_sizes[st][cb] <= 65536u)
+                                                 ? env_ctx.cbuf_sizes[st][cb] : 65536u;
+                        job.cbuf_off[st][cb] = static_cast<uint32_t>(total_cbuf);
+                        job.cbuf_sz[st][cb] = csz;
+                        total_cbuf += csz;
+                    }
+                }
+            }
+            if (total_cbuf > 0u) {
+                uint8_t* raw = static_cast<uint8_t*>(std::calloc(1u, total_cbuf));
+                if (!raw) {
+                    sw2_pipes_.Retry(lookup.index, wsi_frames_presented_);
+                    return 0u;
+                }
+                job.cbuf_blob.reset(raw);
+                for (uint32_t st = 0; st < 3u; ++st) {
+                    for (uint32_t cb = 0; cb < 18u; ++cb) {
+                        if (job.cbuf_off[st][cb] == UINT32_MAX || job.cbuf_sz[st][cb] == 0u) continue;
+                        const size_t off = job.cbuf_off[st][cb];
+                        const uint32_t csz = job.cbuf_sz[st][cb];
+                        if (cbuf_guest_va[st][cb] != 0ull && translate_va != nullptr) {
+                            uint32_t done = 0;
+                            while (done < csz) {
+                                const uint64_t gaddr = cbuf_guest_va[st][cb] + done;
+                                const uint32_t pg_rem = 0x1000u - static_cast<uint32_t>(gaddr & 0xFFFu);
+                                const uint32_t take = (csz - done < pg_rem) ? (csz - done) : pg_rem;
+                                const uint64_t pcpu = translate_va(gaddr, user);
+                                if (pcpu < 0x100000ull || pcpu >= 0x4000000000ull) break;
+                                std::memcpy(raw + off + done, fastmem_base + pcpu, take);
+                                done += take;
+                            }
+                        } else {
+                            std::memcpy(raw + off, env_ctx.cbuf_ptrs[st][cb], csz);
+                        }
+                    }
+                }
+            }
+            if (is_mesh) {
+                job.task_gpu_va = mi_p->task_gpu_va;
+                job.mesh_gpu_va = mi_p->mesh_gpu_va;
+                job.mesh_has_task = dr->mesh_has_task;
+                job.mesh_regs[0] = mi_p->mesh_regs[0];
+                job.mesh_regs[1] = mi_p->mesh_regs[1];
+                job.mesh_regs[2] = mi_p->mesh_regs[2];
+                if (mi_p->mesh_prim_hdr_va != 0 && translate_va) {
+                    uint32_t ph_done = 0;
+                    while (ph_done < 80u) {
+                        const uint64_t ga = mi_p->mesh_prim_hdr_va + ph_done;
+                        const uint32_t rem = 0x1000u - static_cast<uint32_t>(ga & 0xFFFu);
+                        const uint32_t take = (80u - ph_done < rem) ? (80u - ph_done) : rem;
+                        const uint64_t pcpu = translate_va(ga, user);
+                        if (pcpu < 0x100000ull || pcpu >= 0x4000000000ull) break;
+                        std::memcpy(job.mesh_prim_hdr + ph_done, fastmem_base + pcpu, take);
+                        ph_done += take;
+                    }
+                    if (ph_done > 0u) job.has_mesh_prim_hdr = true;
+                }
+                job.task_cpu_va = (dr->mesh_has_task && mi_p->task_gpu_va != 0 && translate_va)
+                                      ? translate_va(mi_p->task_gpu_va, user) : 0ull;
+                job.mesh_cpu_va = translate_va ? translate_va(mi_p->mesh_gpu_va, user) : mi_p->mesh_gpu_va;
+            }
+            pthread_mutex_lock(&async_mtx_);
+            async_jobs_.push_back(std::move(job));
+            ++async_outstanding_;
+            pthread_cond_broadcast(&async_cv_);
+            pthread_mutex_unlock(&async_mtx_);
+            return 0u;
+        }
+    }
+    uint32_t pid = 0;
+    bool retry = false;
+    if (is_mesh) {
+        env_ctx.mesh_regs[0] = mi_p->mesh_regs[0];
+        env_ctx.mesh_regs[1] = mi_p->mesh_regs[1];
+        env_ctx.mesh_regs[2] = mi_p->mesh_regs[2];
+        if (mi_p->mesh_prim_hdr_va != 0 && translate_va) {
+            const uint64_t ph_cpu = translate_va(mi_p->mesh_prim_hdr_va, user);
+            if (ph_cpu >= 0x100000ull && ph_cpu < 0x4000000000ull) {
+                env_ctx.mesh_prim_hdr_ptr = fastmem_base + ph_cpu;
+            }
+        }
+        const uint64_t task_cpu = (dr->mesh_has_task && mi_p->task_gpu_va != 0 && translate_va)
+                                      ? translate_va(mi_p->task_gpu_va, user) : 0ull;
+        const uint64_t mesh_cpu = translate_va ? translate_va(mi_p->mesh_gpu_va, user) : mi_p->mesh_gpu_va;
+        auto bundle = shader::CompileSwitch2MeshBundleToSpirv(
+            fastmem_base, task_cpu, mi_p->task_gpu_va, mesh_cpu, mi_p->mesh_gpu_va, fs_cpu_va, fs_gpu_va, &env_ctx);
+        if (bundle.ok) {
+            shader::CompiledPipeline rcp{};
+            shader::PipelineCache::PendingAcoJob pjob{};
+            if (pipe_cache_.ReflectSwitch2MeshPipeline(
+                    mi_p->task_gpu_va, mi_p->mesh_gpu_va, fs_gpu_va, std::move(bundle), draw_flags,
+                    target_fmt, att_cnt, cmask_packed, att_fmts,
+                    st_p ? st_p->rt_blend : nullptr, stencil_st, eff_depth_fmt,
+                    /*async_tag=*/false, &rcp, &pjob)) {
+                bool is_new = false;
+                const auto* cp = pipe_cache_.PublishCompiledPipeline(
+                    std::move(rcp), mi_p->mesh_gpu_va, mi_p->task_gpu_va, fs_gpu_va, false, &is_new);
+                if (cp != nullptr) {
+                    pid = cp->pipeline_id;
+                    if (is_new) {
+                        pjob.pipeline_id = pid;
+                        pipe_cache_.EnqueuePendingAco(std::move(pjob));
+                    }
+                }
+            }
+        } else {
+            retry = std::strstr(bundle.error, "bad_alloc") != nullptr;
+            platform::Log("pipe_cache: Switch2 MESH SPIR-V fail task=0x%llx mesh=0x%llx fs=0x%llx | %s",
+                          static_cast<unsigned long long>(mi_p->task_gpu_va),
+                          static_cast<unsigned long long>(mi_p->mesh_gpu_va),
+                          static_cast<unsigned long long>(fs_gpu_va), bundle.error);
+        }
+    } else {
+        auto pair = shader::CompileSwitch2GraphicsPairToSpirv(
+            fastmem_base, vs_cpu_va, vs_gpu_va, fs_cpu_va, fs_gpu_va, &env_ctx, gs_cpu_va, gs_gpu_va);
+        if (pair.ok) {
+            shader::CompiledPipeline rcp{};
+            shader::PipelineCache::PendingAcoJob pjob{};
+            if (pipe_cache_.ReflectSwitch2Pipeline(
+                    vs_gpu_va, fs_gpu_va, std::move(pair), vtx_attrib_regs, vb_stride, topology, draw_flags,
+                    target_fmt, att_cnt, inst_mask, cmask_packed, att_fmts,
+                    st_p ? st_p->rt_blend : nullptr, stencil_st, eff_depth_fmt, gs_gpu_va,
+                    /*async_tag=*/false, &rcp, &pjob)) {
+                bool is_new = false;
+                const auto* cp = pipe_cache_.PublishCompiledPipeline(
+                    std::move(rcp), vs_gpu_va, gs_gpu_va, fs_gpu_va, false, &is_new);
+                if (cp != nullptr) {
+                    pid = cp->pipeline_id;
+                    if (is_new) {
+                        pjob.pipeline_id = pid;
+                        pipe_cache_.EnqueuePendingAco(std::move(pjob));
+                    }
+                }
+            }
+        } else {
+            retry = std::strstr(pair.error, "bad_alloc") != nullptr;
+            platform::Log("pipe_cache: Switch2 SPIR-V pair fail vs=0x%llx gs=0x%llx fs=0x%llx | %s",
+                          static_cast<unsigned long long>(vs_gpu_va),
+                          static_cast<unsigned long long>(gs_gpu_va),
+                          static_cast<unsigned long long>(fs_gpu_va), pair.error);
+        }
+    }
+    if (!pid && retry) {
+        // Bound retries to one per key per frame even when hundreds of draws
+        // use the same pipeline. Aggregate free memory says nothing about a
+        // particular failed allocation.
+        sw2_pipes_.Retry(lookup.index, wsi_frames_presented_ + 1);
+    } else {
+        sw2_pipes_.Publish(lookup.index, pid);
+    }
+    return pid;
+}
+
+} // namespace mariachii::gpu

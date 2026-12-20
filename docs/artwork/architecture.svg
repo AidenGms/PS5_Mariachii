@@ -1,0 +1,382 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     viewBox="0 0 1200 1040" width="1200" height="1040" role="img" aria-labelledby="title description">
+  <title id="title">Mariachii architecture for PS5 and PS5 Pro</title>
+  <desc id="description">An exploded view of the emulator. The loader opens games and homebrew.
+    The CPU translator and kernel run the game on six virtual cores. Guest memory maps game
+    addresses and tracks changes. The parallel renderer prepares textures, shaders and geometry.
+    Below, graphics commands flow from the decoder through four recording workers, then merge
+    for submission and display through Vulkan on the PS5.</desc>
+  <defs>
+    <style>
+      text { font-family: Arial, "Liberation Sans", sans-serif; fill: #f4f8ff; }
+      .label { font-size: 35px; font-weight: 700; letter-spacing: -.75px; }
+      .detail { font-size: 25px; fill: #d1e0f7; }
+      .eyebrow { font-weight: 700; font-size: 21px; letter-spacing: 4px; }
+      .step { font-weight: 700; font-size: 30px; letter-spacing: -.4px; }
+      .legend { font-size: 23px; fill: #c8d9f6; }
+      .fine { fill: none; stroke-linejoin: round; stroke-linecap: round; }
+      .small { display: none; }
+      /* A compact key keeps the component names readable in a narrow README column. */
+      @media (max-width: 600px) {
+        .full { display: none; }
+        .small { display: inline; }
+        .label { font-size: 43px; }
+        .detail, .legend { font-size: 34px; }
+        .step { font-size: 42px; }
+      }
+    </style>
+    <clipPath id="paper"><rect width="1200" height="1040" rx="32"/></clipPath>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#081c44"/><stop offset=".47" stop-color="#0d234e"/>
+      <stop offset=".76" stop-color="#10183e"/><stop offset="1" stop-color="#18204b"/>
+    </linearGradient>
+    <radialGradient id="blue">
+      <stop stop-color="#245bc5" stop-opacity=".78"/><stop offset="1" stop-color="#174998" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="warm">
+      <stop stop-color="#ff7337" stop-opacity=".72"/><stop offset="1" stop-color="#fd7036" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="pink">
+      <stop stop-color="#ee347b" stop-opacity=".53"/><stop offset="1" stop-color="#d528a0" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="mint">
+      <stop stop-color="#31dfd1" stop-opacity=".64"/><stop offset="1" stop-color="#0dacae" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rule">
+      <stop stop-color="#578bd4" stop-opacity="0"/><stop offset="1" stop-color="#79baff" stop-opacity=".72"/>
+    </linearGradient>
+    <linearGradient id="foot" x2="0" y2="1">
+      <stop stop-color="#502971" stop-opacity="0"/><stop offset="1" stop-color="#a33c78" stop-opacity=".6"/>
+    </linearGradient>
+    <linearGradient id="island" x1="0" y1="0" x2=".65" y2="1">
+      <stop stop-color="#233b76"/><stop offset="1" stop-color="#090f31"/>
+    </linearGradient>
+    <linearGradient id="lit" x1="0" y1="0" x2=".93" y2=".66">
+      <stop stop-color="#fff4b1"/><stop offset=".47" stop-color="#ffc04a"/><stop offset="1" stop-color="#ff782b"/>
+    </linearGradient>
+    <linearGradient id="circuit" x1="0" y1="0" x2=".8" y2=".75">
+      <stop stop-color="#d0fcff"/><stop offset=".37" stop-color="#71e8ff"/><stop offset="1" stop-color="#218edc"/>
+    </linearGradient>
+    <linearGradient id="dram" x1="0" y1="0" x2=".75" y2=".86">
+      <stop stop-color="#d6ffe6"/><stop offset=".47" stop-color="#59f4d6"/><stop offset="1" stop-color="#12b692"/>
+    </linearGradient>
+    <linearGradient id="coral" x1="0" y1="0" x2=".8" y2=".8">
+      <stop stop-color="#ffdcc6"/><stop offset=".45" stop-color="#ff7398"/><stop offset="1" stop-color="#ed2369"/>
+    </linearGradient>
+    <linearGradient id="sunset" x2="0" y2="1">
+      <stop stop-color="#20378d"/><stop offset=".36" stop-color="#ae58a9"/>
+      <stop offset=".64" stop-color="#ff8b5c"/><stop offset="1" stop-color="#ffc552"/>
+    </linearGradient>
+    <pattern id="graph" width="80" height="38" patternUnits="userSpaceOnUse">
+      <path d="M0 0 80 38M80 0 0 38" stroke="#639edb" opacity=".19" fill="none"/>
+    </pattern>
+    <linearGradient id="fade">
+      <stop stop-color="white" stop-opacity="0"/><stop offset=".37" stop-color="white"/>
+      <stop offset=".63" stop-color="white"/><stop offset="1" stop-color="white" stop-opacity="0"/>
+    </linearGradient>
+    <mask id="graphFade"><rect x="220" width="760" height="740" fill="url(#fade)"/></mask>
+    <path id="spark" d="M0-13Q1-2 9 0Q1 1 0 13Q-1 1-9 0Q-1-2 0-13Z"/>
+    <g id="floret" fill="#ffc259">
+      <path d="M0-17Q7-11 0-4Q-7-11 0-17M0 17Q-7 11 0 4Q7 11 0 17M-17 0Q-11-7-4 0Q-11 7-17 0M17 0Q11 7 4 0Q11-7 17 0"/>
+      <path d="M-10-10Q-4-11-3-3Q-11-4-10-10M10 10Q4 11 3 3Q11 4 10 10M10-10Q11-4 3-3Q4-11 10-10M-10 10Q-11 4-3 3Q-4 11-10 10" fill="#ff794a"/>
+      <circle r="3" fill="#ffe8a0"/>
+    </g>
+    <!-- Shared isometric substrate, with a separate set of components on each layer. -->
+    <path id="plate" d="M-185-7-14-88Q0-95 14-88L185-7Q199 0 185 7L14 88Q0 95-14 88L-185 7Q-199 0-185-7Z"/>
+    <path id="rim" d="M-192 0Q-192 4-185 7L-14 88Q0 95 14 88L185 7Q192 4 192 0"/>
+    <g id="traces" class="fine" stroke="currentColor" stroke-width="1.6">
+      <path d="M-85-85v40l17 17h28m-39-57v37l16 16h20m-30-53v31l17 17h11M-60-85v19l10 10h27v18"/>
+      <path d="M3-85v16l-9 9v24m16-49v19l-9 9v23m16-51v22l-9 9v21M47-85v20l-12 12v25M60-85v14l-19 19v18"/>
+      <path d="M-33-85v12h12l8 8m84-20v18L58-54v15h24"/>
+      <g stroke="none" fill="currentColor">
+        <circle cx="-13" cy="-65" r="3"/><circle cx="82" cy="-39" r="2.7"/>
+        <circle cx="-60" cy="-84" r="2.5"/><circle cx="56" cy="-84" r="2.8"/>
+        <circle cx="-44" cy="-79" r="3"/><circle cx="30" cy="-74" r="3"/>
+      </g>
+    </g>
+    <g id="contacts">
+      <rect x="-34" width="68" height="6" rx="2" fill="#04132d"/>
+      <path d="M-28 1v4m7-4v4m7-4v4m7-4v4m7-4v4m7-4v4m7-4v4m7-4v4m7-4v4" stroke="currentColor" stroke-width="4"/>
+    </g>
+    <g id="socket">
+      <use xlink:href="#plate" y="28" fill="#050c27" stroke="#070e27" stroke-width="4"/>
+      <path d="M-192 0h384v20q0 4-7 7L14 108q-14 7-28 0L-185 27q-7-3-7-7Z" fill="#131d40"/>
+      <path d="M-192 0H0v111q-7 0-14-3L-185 27q-7-3-7-7Z" fill="currentColor" opacity=".18"/>
+      <use xlink:href="#rim" y="20" class="fine" stroke="currentColor" stroke-width="2" opacity=".64"/>
+      <use xlink:href="#rim" y="5" class="fine" stroke="currentColor" opacity=".5"/>
+      <use xlink:href="#plate" fill="url(#island)" stroke="currentColor" stroke-width="2.5"/>
+      <use xlink:href="#plate" fill="currentColor" opacity=".18"/>
+      <use xlink:href="#plate" transform="scale(.93)" class="fine" stroke="currentColor" stroke-width="1.5" opacity=".8"/>
+      <g opacity=".55" transform="matrix(1 .474 -1 .474 0 0)">
+        <use xlink:href="#traces"/><use xlink:href="#traces" transform="rotate(90)"/>
+        <use xlink:href="#traces" transform="rotate(180)"/><use xlink:href="#traces" transform="rotate(270)"/>
+      </g>
+      <use xlink:href="#contacts" transform="translate(-121 49) skewY(25.36)"/>
+      <use xlink:href="#contacts" transform="translate(121 49) skewY(-25.36)"/>
+      <path d="M-57 79l30 14m54 0 30-14" class="fine" stroke="currentColor" stroke-width="4"/>
+      <g fill="#0b173b" stroke="currentColor" stroke-width="1.5">
+        <ellipse cx="-160" rx="6" ry="3"/><ellipse cx="160" rx="6" ry="3"/>
+        <ellipse cy="76" rx="6" ry="3"/><ellipse cy="-76" rx="6" ry="3"/>
+      </g>
+    </g>
+    <g id="bus" stroke="currentColor" fill="none">
+      <g opacity=".12" stroke-width="14">
+        <path d="M-147 14v147m99-115v115M48 46v115m99-147v147"/>
+      </g>
+      <path d="M-147 14v147m99-115v115M48 46v115m99-147v147" stroke-width="2" opacity=".68"/>
+      <path d="M-103 16v129m26-115v115M77 30v115m26-129v129" stroke-width="2" stroke-dasharray="5 7" opacity=".69"/>
+      <path d="M-147 76v13m99 29v11M48 127v12m99-78v14" stroke-width="5" stroke-linecap="round"/>
+      <path d="M-128 8v126m256-126v126" stroke-width="1.2" opacity=".48"/>
+    </g>
+    <g id="pins">
+      <path d="M-49-58h98" stroke="#f0ba6b" stroke-width="13" stroke-dasharray="3.7 4.5"/>
+    </g>
+    <g id="core">
+      <rect width="32" height="44" rx="4" fill="#023c78" stroke="#1a508a" stroke-width="3"/>
+      <rect width="32" height="39" rx="4" fill="url(#circuit)" stroke="#ccffff" stroke-width="1.5"/>
+      <path d="M6 31V8h20v23zm4-18h13m-13 5h13m-13 5h13" fill="none" stroke="#0265ab" stroke-width="1.5" opacity=".72"/>
+    </g>
+    <g id="processor">
+      <g transform="matrix(1 .474 -1 .474 0 0)">
+        <rect x="-65" y="-65" width="130" height="130" rx="8" fill="#070e2c" opacity=".8"/>
+        <use xlink:href="#pins"/><use xlink:href="#pins" transform="rotate(90)"/>
+        <use xlink:href="#pins" transform="rotate(180)"/><use xlink:href="#pins" transform="rotate(270)"/>
+      </g>
+      <path d="M-112-18h224V0L0 53-112 0Z" fill="#054e98" stroke="#191d54" stroke-width="2"/>
+      <path d="M-112-18 0 35v18L-112 0Z" fill="#317acb"/>
+      <g transform="matrix(1 .474 -1 .474 0 -18)">
+        <rect x="-57" y="-57" width="114" height="114" rx="5" fill="#0d3676" stroke="#4edcff" stroke-width="2"/>
+        <use xlink:href="#core" x="-52" y="-45"/><use xlink:href="#core" x="-16" y="-45"/><use xlink:href="#core" x="20" y="-45"/>
+        <use xlink:href="#core" x="-52" y="2"/><use xlink:href="#core" x="-16" y="2"/><use xlink:href="#core" x="20" y="2"/>
+      </g>
+    </g>
+    <g id="bank">
+      <path d="M-65-12H65M-65 12H65" stroke="#edd182" stroke-width="6" stroke-dasharray="4 4"/>
+      <rect x="-69" y="-13" width="138" height="26" rx="4" fill="#042736"/>
+      <rect x="-74" y="-18" width="138" height="26" rx="4" stroke="#77ffed" stroke-width="1.6" fill="#118379"/>
+      <rect x="-78" y="-22" width="138" height="26" rx="4" fill="url(#dram)" stroke="#c2ffff" stroke-width="1.5"/>
+      <path d="M-66-9H49" stroke="#064f63" stroke-width="12" stroke-dasharray="10 5" opacity=".84"/>
+    </g>
+    <g id="tile">
+      <path d="M-53-20H53V-3Q53 1 46 4L5 24Q0 27-5 24L-46 4Q-53 1-53-3Z" fill="#8e1f65" stroke="#410e4f" stroke-width="2"/>
+      <path d="M-53-20 0 4V25L-46 4Q-53 1-53-3Z" fill="#d33973"/>
+      <g transform="matrix(1 .474 -1 .474 0 -20)">
+        <rect x="-28" y="-28" width="56" height="56" rx="6" fill="url(#coral)" stroke="#ffe0d3" stroke-width="1.5"/>
+        <path d="M-18-12H18M-18-4H18M-18 4H18M-18 12H18" stroke="#91204f" stroke-width="4" opacity=".7"/>
+      </g>
+    </g>
+    <clipPath id="label"><rect x="-53" y="-54" width="106" height="84" rx="8"/></clipPath>
+    <g id="game">
+      <ellipse cy="35" rx="166" ry="108" fill="url(#warm)" opacity=".61"/>
+      <g transform="rotate(-10)">
+        <path d="M-53-65H39L74-35V65Q74 77 62 77H-48Q-60 77-60 65Z" fill="#854135" stroke="#ffb34b" stroke-width="2"/>
+        <path d="M-55-66H38L65-38V58Q65 70 53 70H-55Q-65 70-65 58V-54Q-65-66-55-66Z" fill="#442441" stroke="url(#lit)" stroke-width="5"/>
+        <g clip-path="url(#label)">
+          <rect x="-53" y="-54" width="106" height="84" fill="#fa4e39"/>
+          <path d="M0-14-13-58H8ZM0-14 35-67 48-53ZM0-14 62-29 62-8ZM0-14-63-29-59-46Z" fill="#ff8f36"/>
+          <circle cy="-15" r="24" fill="#ffe177"/>
+          <path d="M-53-4-36-13-13 3 20-16 53-3V35H-53Z" fill="#b92260"/>
+          <path d="m-54 9 21-6 36 8L46-6 61 3V34H-54Z" fill="#412360"/>
+          <path d="M-54 20-30 13 1 21 35 13 54 19V35H-54Z" fill="#0c2751"/>
+          <path d="M-53 16 53 2" stroke="#ff7b50" stroke-width="3"/>
+          <rect x="-19" y="-3" width="31" height="11" rx="3" fill="#ffbb43" transform="rotate(-8)"/>
+          <path d="M-14 3H10" stroke="#611d4d" stroke-width="5" stroke-dasharray="4 3" transform="rotate(-8)"/>
+          <use xlink:href="#spark" transform="translate(-32 -33) scale(.56)" fill="#fff6b6"/>
+        </g>
+        <rect x="-53" y="-54" width="106" height="84" rx="8" fill="none" stroke="#ffc55d" stroke-width="2"/>
+        <path d="M-43 56V43H43V56" fill="#2a1941" stroke="#241434" stroke-width="8"/>
+        <path d="M-42 51H44" stroke="#ffbf4a" stroke-width="14" stroke-dasharray="6 4"/>
+        <path d="M-42 46H44" stroke="#fff4c4" stroke-width="3" stroke-dasharray="6 4"/>
+      </g>
+    </g>
+    <g id="terminal">
+      <circle r="12" fill="currentColor" opacity=".18"/>
+      <circle r="6.5" fill="#091b44" stroke="currentColor" stroke-width="3"/>
+      <circle r="3" fill="currentColor"/>
+    </g>
+    <linearGradient id="inPath">
+      <stop stop-color="#48b3ff"/><stop offset="1" stop-color="#51e9d1"/>
+    </linearGradient>
+    <linearGradient id="outPath">
+      <stop stop-color="#53decf"/><stop offset=".5" stop-color="#b1a1ec"/><stop offset="1" stop-color="#ff8a93"/>
+    </linearGradient>
+    <g id="worker">
+      <rect x="-73" y="-10" width="146" height="20" rx="5" fill="#124056" stroke="#51e4d0" stroke-width="2"/>
+      <circle cx="-58" r="4.5" fill="#68fcdc"/>
+      <path d="M-42-4V4" stroke="#41989e" stroke-width="1.8"/>
+      <path d="M-31 0h91" stroke="#1d6d74" stroke-width="7" stroke-linecap="round"/>
+    </g>
+    <g id="commands">
+      <rect x="-40" y="-51" width="108" height="79" rx="10" fill="#15408c" stroke="#4a9ce2" stroke-width="2.5"/>
+      <rect x="-54" y="-39" width="108" height="79" rx="10" fill="#1e62a9" stroke="#67afff" stroke-width="2.5"/>
+      <rect x="-68" y="-27" width="108" height="79" rx="10" fill="#072148" stroke="#84e6ff" stroke-width="3"/>
+      <path class="fine" d="m-50-5 12 10-12 10M-25 15H-6" stroke="#ffce62" stroke-width="5.5"/>
+      <path d="M-50 34h15m10 0H14" class="fine" stroke="#57cdfc" stroke-width="5.5"/>
+      <circle cx="25" cy="-12" r="3.5" fill="#47e9bd"/>
+    </g>
+    <clipPath id="screen"><rect x="-66" y="-43" width="132" height="76" rx="4"/></clipPath>
+    <g id="display">
+      <path d="M-10 30V45L-26 53H26L10 45V30" fill="#f46c92"/>
+      <path d="M-26 53H26" stroke="#ffa6a1" stroke-linecap="round" stroke-width="4"/>
+      <rect x="-73" y="-50" width="146" height="90" rx="9" fill="#291544" stroke="#ff9ca3" stroke-width="3"/>
+      <g clip-path="url(#screen)">
+        <rect x="-66" y="-43" width="132" height="76" fill="url(#sunset)"/>
+        <use xlink:href="#spark" transform="translate(-10 -25) scale(.38)" fill="#fff8b8"/>
+        <circle cx="33" cy="-27" r="1.6" fill="#ffd885"/>
+        <circle cx="-40" cy="-31" r="1.5" fill="#ffd885"/>
+        <circle cx="9" cy="-6" r="16" fill="#ffda77"/>
+        <path d="M-69-9-42-20-17-7-4-13 30 2 57-17 73-11V35H-69Z" fill="#77387e"/>
+        <path d="M-69-9-37-4-13 9 44-8 71-4V35H-69Z" fill="#333479"/>
+        <path d="M-54 34V10H54V34M-36 36V24A12 12 0 0 1-12 24V36M-12 36V24A12 12 0 0 1 12 24V36M12 36V24A12 12 0 0 1 36 24V36" stroke="#df6f63" stroke-width="5" fill="none"/>
+        <path d="M-66 31V-13Q-29 2-24 33H36Q38-2 66-21V35Z" fill="#0d3053"/>
+        <rect x="-8" y="-1" width="29" height="9" rx="2" fill="#f54e34"/>
+        <path d="M-5 3H19" stroke="#ffe19a" stroke-width="4" stroke-dasharray="4 2"/>
+        <path d="M-53 6h7m-1 7h8M45 12h8m-4 7h12M-60-1h6" stroke="#ffd867" stroke-width="3" stroke-dasharray="2.7 2.7"/>
+      </g>
+    </g>
+  </defs>
+  <g clip-path="url(#paper)">
+    <rect width="1200" height="1040" fill="url(#sky)"/>
+    <ellipse cx="589" cy="285" rx="594" ry="571" fill="url(#blue)"/>
+    <rect x="220" width="760" height="740" fill="url(#graph)" mask="url(#graphFade)"/>
+    <g fill="#a2d4f4">
+      <circle cx="45" cy="85" r="2"/><circle cx="246" cy="64" r="2"/>
+      <circle cx="164" cy="31" r="1.5"/><circle cx="427" cy="93" r="2"/>
+      <circle cx="332" cy="242" r="2.5"/><circle cx="386" cy="306" r="1.5"/>
+      <circle cx="812" cy="149" r="2.5"/><circle cx="970" cy="108" r="1.5"/>
+      <circle cx="1141" cy="190" r="2"/><circle cx="877" cy="38" r="1.5"/>
+      <circle cx="199" cy="362" r="1.5"/><circle cx="44" cy="660" r="1.5"/>
+      <circle cx="1036" cy="488" r="2"/><circle cx="795" cy="498" r="1.5"/>
+      <circle cx="246" cy="647" r="2.5"/><circle cx="383" cy="678" r="2"/>
+      <circle cx="1164" cy="723" r="2"/><circle cx="942" cy="704" r="1.5"/>
+    </g>
+    <g fill="#ffc564">
+      <use xlink:href="#spark" transform="translate(95 53) scale(.78)"/>
+      <use xlink:href="#spark" transform="translate(890 168) scale(1.1)"/>
+      <use xlink:href="#spark" transform="translate(339 345) scale(.75)"/>
+      <use xlink:href="#spark" transform="translate(1101 416) scale(.85)"/>
+      <use xlink:href="#spark" transform="translate(118 608) scale(1.1)"/>
+      <use xlink:href="#spark" transform="translate(331 603) scale(.56)"/>
+      <path d="M1070 59A35 35 0 1 1 1031 113A39 39 0 0 0 1070 59Z" fill="url(#lit)"/>
+    </g>
+    <g text-anchor="middle">
+      <use xlink:href="#floret" transform="translate(355 46) scale(.76)"/>
+      <text x="600" y="53" class="eyebrow">MARIACHII ARCHITECTURE</text>
+      <use xlink:href="#floret" transform="translate(845 46) scale(.76)"/>
+    </g>
+    <g id="runtime" transform="translate(600 0)">
+      <ellipse cy="434" rx="300" ry="301" fill="url(#mint)" opacity=".55"/>
+      <ellipse cy="620" rx="315" ry="170" fill="url(#pink)" opacity=".76"/>
+      <use xlink:href="#bus" y="453" color="#f767b8"/>
+      <g transform="translate(0 611)" color="#ff729f">
+        <use xlink:href="#socket"/>
+        <use xlink:href="#tile" y="-27"/><use xlink:href="#tile" x="-58"/>
+        <use xlink:href="#tile" x="58"/><use xlink:href="#tile" y="28"/>
+      </g>
+      <use xlink:href="#bus" y="295" color="#3bebed"/>
+      <g transform="translate(0 453)" color="#43e8d4">
+        <use xlink:href="#socket"/>
+        <g transform="matrix(1 .474 -1 .474 0 0)">
+          <use xlink:href="#bank" y="-42"/><use xlink:href="#bank"/><use xlink:href="#bank" y="42"/>
+        </g>
+      </g>
+      <g transform="translate(0 295)" color="#5ecfff">
+        <use xlink:href="#socket"/>
+        <use xlink:href="#processor"/>
+      </g>
+      <path d="M-16 205 0 213 16 205M-16 216 0 224 16 216" class="fine" stroke="#ffda78" stroke-width="4"/>
+      <use xlink:href="#game" transform="translate(0 134) scale(.79)"/>
+    </g>
+    <g id="callouts">
+      <g class="fine" stroke-width="2.5">
+        <g color="#ffbf52">
+          <path d="M309 142H523" stroke="currentColor"/>
+          <use xlink:href="#terminal" x="523" y="142"/>
+        </g>
+        <g color="#69d7ff">
+          <path d="M827 270H805L783 292H758" stroke="currentColor"/>
+          <use xlink:href="#terminal" x="758" y="292"/>
+        </g>
+        <g color="#56efd3">
+          <path d="M326 429H393L417 453H441" stroke="currentColor"/>
+          <use xlink:href="#terminal" x="441" y="453"/>
+        </g>
+        <g color="#ff79a2">
+          <path d="M827 581H805L775 611H758" stroke="currentColor"/>
+          <use xlink:href="#terminal" x="758" y="611"/>
+        </g>
+      </g>
+      <g class="full">
+        <text x="52" y="154" class="label" style="fill:#ffd272">Game loader</text>
+        <text x="52" y="195" class="detail">Loads NUP, NRO and<tspan x="52" dy="32">unpacked game files.</tspan></text>
+        <text x="846" y="282" class="label" style="fill:#83e1ff">CPU &amp; kernel</text>
+        <text x="846" y="323" class="detail">Runs game code across<tspan x="846" dy="32">six emulated CPU cores.</tspan></text>
+        <text x="52" y="441" class="label" style="fill:#63f6d5">Guest memory</text>
+        <text x="52" y="482" class="detail">Maps game addresses and<tspan x="52" dy="32">tracks memory writes.</tspan></text>
+        <text x="846" y="593" class="label" style="fill:#ff92ae">Parallel renderer</text>
+        <text x="846" y="634" class="detail">Prepares textures, shaders<tspan x="846" dy="32">and geometry for the GPU.</tspan></text>
+      </g>
+      <g class="small">
+        <text x="40" y="155" class="label" style="fill:#ffd272">Game loader</text>
+        <text x="40" y="206" class="detail">NUP, NRO and<tspan x="40" dy="42">unpacked files</tspan></text>
+        <text x="846" y="284" class="label" style="fill:#83e1ff">CPU &amp; kernel</text>
+        <text x="846" y="335" class="detail">Six virtual cores<tspan x="846" dy="42">ARM64 to x86-64</tspan></text>
+        <text x="40" y="442" class="label" style="fill:#63f6d5">Memory</text>
+        <text x="40" y="493" class="detail">Address mapping<tspan x="40" dy="42">Write tracking</tspan></text>
+        <text x="846" y="596" class="label" style="fill:#ff92ae">Renderer</text>
+        <text x="846" y="647" class="detail">Textures, shaders<tspan x="846" dy="42">and geometry</tspan></text>
+      </g>
+    </g>
+    <g text-anchor="middle">
+      <path d="M42 761H415" stroke="url(#rule)" stroke-width="2"/>
+      <path d="M42 761H415" stroke="url(#rule)" stroke-width="2" transform="translate(1200) scale(-1 1)"/>
+      <use xlink:href="#spark" transform="translate(424 761) scale(.76)" fill="#ffc161"/>
+      <use xlink:href="#spark" transform="translate(776 761) scale(.76)" fill="#ffc161"/>
+      <text x="600" y="768" class="eyebrow">GRAPHICS PIPELINE</text>
+    </g>
+    <!-- One frame, from the command stream to four recording workers and back to a single submission. -->
+    <g id="recording" transform="translate(0 852)">
+      <g class="fine" stroke-width="3">
+        <path d="M296 0H398Q421 0 435-19T474-39H527M398 0Q424 0 445-8T475-13H527M398 0Q424 0 445 8T475 13H527M398 0Q421 0 435 19T474 39H527" stroke="url(#inPath)"/>
+        <path d="M673-39H726Q748-39 765-19T802 0H904M673-13H726Q737-13 755-8T802 0M673 13H726Q737 13 755 8T802 0M673 39H726Q748 39 765 19T802 0" stroke="url(#outPath)"/>
+        <path d="M345-9 355 0 345 9" stroke="#7ee7ff" stroke-width="4"/>
+        <path d="M889-9 901 0 889 9" stroke="#ffa4b4" stroke-width="4"/>
+      </g>
+      <g fill="#abfff3">
+        <circle cx="476" cy="-39" r="4"/><circle cx="494" cy="13" r="4"/>
+        <circle cx="707" cy="-13" r="4"/><circle cx="729" cy="39" r="4"/>
+      </g>
+      <use xlink:href="#commands" x="210"/>
+      <g transform="translate(600)">
+        <use xlink:href="#worker" y="-39"/><use xlink:href="#worker" y="-13"/>
+        <use xlink:href="#worker" y="13"/><use xlink:href="#worker" y="39"/>
+        <path class="fine" d="M-31-39H44M-31-13H17M-31 13H52M-31 39H33" stroke="url(#dram)" stroke-width="7"/>
+      </g>
+      <use xlink:href="#display" x="990"/>
+      <g text-anchor="middle" class="full">
+        <text class="step" x="210" y="100">Decode commands</text>
+        <text class="legend" x="210" y="134">GPU state and MME64</text>
+        <text class="step" x="600" y="100">Record in parallel</text>
+        <text class="legend" x="600" y="134">Four worker threads</text>
+        <text class="step" x="990" y="100">Submit and present</text>
+        <text class="legend" x="990" y="134">Vulkan on PS5</text>
+      </g>
+      <g text-anchor="middle" class="small">
+        <text class="step" x="210" y="96">Decode</text>
+        <text class="legend" x="210" y="138">GPU commands</text>
+        <text class="step" x="600" y="96">Record</text>
+        <text class="legend" x="600" y="138">Four workers</text>
+        <text class="step" x="990" y="96">Present</text>
+        <text class="legend" x="990" y="138">Vulkan on PS5</text>
+      </g>
+    </g>
+    <g aria-hidden="true">
+      <rect y="990" width="1200" height="50" fill="url(#foot)"/>
+      <path fill="#353367" d="M0 986 43 1001 106 1005 184 1020 275 1009 378 1020 414 1012 490 1017 540 1006 604 1018 693 1009 772 1021 835 1007 878 1002 992 1018 1067 1001 1111 1009 1200 978V1040H0Z"/>
+      <path fill="#202856" d="M0 990 63 1014 141 1026 242 1016 330 1019 416 1033 510 1012 650 1027 699 1019 757 1029 890 1010 991 1031 1082 1018 1152 998 1200 995V1040H0Z"/>
+      <path fill="#0a1636" d="M0 968 29 991 56 999 71 1013 141 1026 197 1028 238 1038 367 1032 417 1036 502 1020 578 1035 700 1037 805 1021 882 1032 989 1031 1078 1015 1150 1000 1200 972V1040H0Z"/>
+      <path d="M11 995h12m9 9h17m4 9h9m22 8h14m355 13h12m6-5h15m20 1h12m259-1h11m3-5h10m273-5h13m19-7h12m17-6h14m9-9h12m10-9h11"
+            stroke="#ffb451" stroke-width="3" stroke-dasharray="3 4" opacity=".87"/>
+    </g>
+  </g>
+</svg>

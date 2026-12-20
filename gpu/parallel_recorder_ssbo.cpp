@@ -1,0 +1,3274 @@
+#include "gpu/parallel_recorder_internal.h"
+#include "gpu/mframe.h"
+#include "gpu/binding_source.h"
+#include "gpu/storage_span.h"
+#include "gpu/word_diff.h"
+#include "platform/ps5/log.h"
+
+#include <algorithm>
+#include <cstring>
+
+namespace mariachii::gpu {
+
+// The caller owns the recorder between the previous fence and the current submit.
+// References are valid only until ResolveDrawTextures resumes.
+void ParallelRecorder::CollectCaptureInputs(MframeCaptureInput& input) {
+    tex_cache_.CollectCaptureRanges(input.texture_ranges);
+    const uint32_t frame = static_cast<uint32_t>(wsi_frames_presented_ + 1u);
+    for (const auto& entry : ssbo_entries_) {
+        // Indirect and GPU-copy consumers can reference an earlier producer without
+        // visiting ResolvePersistentSsbo again. Retain all live writers.
+        if (!entry.gpu_written && entry.last_used_frame != frame) continue;
+        const uint32_t slot = entry.gpu_written ? 0u : entry.active_slot;
+        if (!entry.host_va[slot] || !entry.size || !entry.guest_va ||
+            entry.host_off[slot] + entry.size > ssbo_pool_.Capacity()) continue;
+        const uint32_t flags = (entry.gpu_written ? kStorageWritten : 0u) |
+                               (entry.probed_compute_span ? kStorageProbed : 0u);
+        input.buffers.push_back({entry.guest_va, entry.size, ssbo_pool_.MappedBase() + entry.host_off[slot],
+                                 entry.host_off[slot], flags});
+    }
+    // Match the CPU delta commands at the beginning of the primary command buffer.
+    for (const auto& p : pending_cpu_ssbo_patches_) {
+        if (p.entry_idx >= ssbo_entries_.size()) continue;
+        const auto& e = ssbo_entries_[p.entry_idx];
+        if (e.guest_va && p.word_idx < e.size / 4) {
+            input.buffers.push_back({e.guest_va + 4ull * p.word_idx, 4,
+                                     reinterpret_cast<const uint8_t*>(&p.value), p.host_off, kStorageCpuPatch});
+        }
+    }
+}
+
+void ParallelRecorder::CollectBindings(const std::vector<DrawPacket>& draws,
+                                       const std::vector<ComputeDispatchPacket>& computes,
+                                       std::vector<MframeBinding>& out) const {
+    out.clear();
+    const uint64_t pool = ssbo_pool_.GpuBase();
+    auto append = [&](uint32_t index, bool compute, uint16_t bi, const shader::CompiledPipeline& cp,
+                      uint64_t a, uint64_t b) {
+        const auto type = cp.bindings[bi].type;
+        if (type == 0u) return; // UBO slices and offsets are already in the packet.
+        MframeBinding item{};
+        item.index = index;
+        item.binding = bi;
+        item.type = type;
+        item.compute = compute;
+        item.source = BindingSource(cp.bindings[bi], cp.handle_programs);
+        if (type == 2 || type == 3) {
+            const auto* texture = reinterpret_cast<const CachedTexture*>(a);
+            if (!texture || !texture->view) texture = fallback_tex_;
+            item.fallback = !texture || texture == fallback_tex_ ? 1u :
+                texture == neutral_fog_tex_ ? 2u : texture == neutral_chroma_tex_ ? 3u : 0u;
+            if (texture) {
+                item.gpu_va = texture->gpu_va;
+                item.key = texture->view_key;
+            }
+        } else if (a >= pool && a - pool < ssbo_pool_.Capacity()) {
+            item.key = a - pool;
+            item.size = static_cast<uint32_t>(b);
+        } else {
+            item.fallback = a ? 4u : 1u;
+        }
+        out.push_back(item);
+    };
+    for (uint32_t di = 0; di < draws.size(); ++di) {
+        const auto* cp = draws[di].pipeline_id ? pipe_cache_.FindById(draws[di].pipeline_id) : nullptr;
+        if (!cp) continue;
+        uint32_t cnt = 0;
+        const DrawBoundSlot* db = DrawBoundsFor(di, &cnt);
+        for (uint16_t bi = 0; bi < cp->bindings.size(); ++bi) {
+            const DrawBoundSlot slot = db && bi < cnt && cp->bindings[bi].type != 3 ? db[bi] : DrawBoundSlot{};
+            append(di, false, bi, *cp, slot.a, slot.b);
+        }
+    }
+    for (uint32_t ci = 0; ci < computes.size(); ++ci) {
+        const auto& c = computes[ci];
+        const auto* cp = c.pipeline_id ? pipe_cache_.FindById(c.pipeline_id) : nullptr;
+        if (!cp) continue;
+        for (uint16_t bi = 0; bi < cp->bindings.size() && bi < kMaxShaderBindings; ++bi) {
+            const uint8_t type = cp->bindings[bi].type;
+            const uint64_t a = type == 2 || type == 3 ? reinterpret_cast<uint64_t>(c.bound_tex[bi])
+                                                       : c.bound_ssbo_va[bi];
+            append(ci, true, bi, *cp, a, c.bound_ssbo_sz[bi]);
+        }
+    }
+}
+
+#ifdef MARIACHII_HOST_BUILD
+bool ParallelRecorder::RestoreStorage(const MframeData& frame) {
+    if (!ssbo_entries_.empty() || !ssbo_pool_.MappedBase()) return false;
+    const uint32_t current = static_cast<uint32_t>(wsi_frames_presented_ + 1u);
+    std::vector<const MframeData::SsboPatch*> ranges;
+    for (const auto& b : frame.ssbo_patches) {
+        if (b.flags & kStorageCpuPatch) continue;
+        if (!b.gpu_va || b.data.empty() || (b.flags & ~(kStorageWritten | kStorageProbed)) ||
+            b.data.size() > ssbo_pool_.Capacity() || (b.info.offset & 255u) ||
+            ssbo_entries_.size() + 1 >= kSsboCacheBuckets) return false;
+        const size_t bytes = (b.data.size() + 255u) & ~size_t{255};
+        const size_t off = b.info.offset;
+        if (off > ssbo_pool_.Capacity() - bytes || !ssbo_alloc_.ReserveAt(off, bytes) ||
+            !ssbo_pool_.EnsureRangeCommitted(off, bytes)) return false;
+        uint8_t* ptr = ssbo_pool_.MappedBase() + off;
+        std::memcpy(ptr, b.data.data(), b.data.size());
+        if (MframeChecksum(ptr, b.data.size()) != b.info.checksum) return false;
+        std::memset(ptr + b.data.size(), 0, bytes - b.data.size());
+        PersistentSsboEntry e{};
+        e.guest_va = b.gpu_va;
+        e.host_off[0] = off;
+        e.host_va[0] = ssbo_pool_.GpuBase() + off;
+        e.size = static_cast<uint32_t>(b.data.size());
+        e.pool_sz = static_cast<uint32_t>(bytes);
+        e.last_used_frame = e.last_checked_frame = e.last_upload_frame[0] = e.last_presync_frame = current;
+        e.gpu_written = (b.flags & kStorageWritten) != 0;
+        e.probed_compute_span = (b.flags & kStorageProbed) != 0;
+        e.in_active_ro = !e.gpu_written;
+        const uint32_t index = static_cast<uint32_t>(ssbo_entries_.size());
+        if (e.gpu_written) {
+            MarkGpuWrittenDirty();
+            e.last_gpu_write_frame = current;
+            gpu_written_ssbo_indices_.push_back(index);
+        } else {
+            ro_ssbo_indices_.push_back(index);
+            if (bytes >= 4u * 1024u * 1024u) large_ro_ssbo_indices_.push_back(index);
+        }
+        ssbo_entries_.push_back(std::move(e));
+        ranges.push_back(&b);
+    }
+    std::sort(ranges.begin(), ranges.end(), [](auto* a, auto* b) { return a->info.offset < b->info.offset; });
+    // A guest page may alias several live views. Address the intended one by pool
+    // offset. CPU address translation cannot represent GPU-only tail padding.
+    for (const auto& p : frame.ssbo_patches) {
+        if (!(p.flags & kStorageCpuPatch)) continue;
+        auto it = std::upper_bound(ranges.begin(), ranges.end(), p.info.offset,
+            [](uint64_t off, const auto* v) { return off < v->info.offset; });
+        if (it == ranges.begin() || p.flags != kStorageCpuPatch || p.data.size() != 4) return false;
+        const auto& owner = **--it;
+        const uint64_t delta = p.info.offset - owner.info.offset;
+        if (!(owner.flags & kStorageWritten) || (delta & 3u) || delta > owner.data.size() ||
+            owner.data.size() - delta < 4 || p.gpu_va != owner.gpu_va + delta) return false;
+        std::memcpy(ssbo_pool_.MappedBase() + p.info.offset, p.data.data(), 4);
+    }
+    RebuildSsboHash();
+    ssbo_pool_.FlushWritten();
+    return true;
+}
+#endif
+
+void ParallelRecorder::AbsorbSsboShadowInto(PersistentSsboEntry& dst, uint64_t rel_off,
+                                            const PersistentSsboEntry& src, const uint8_t* dst_pool_base) {
+    if ((rel_off & 3ull) != 0ull || rel_off >= dst.size) return;
+    const uint32_t dst_total_w = dst.size / 4u;
+    const uint32_t base_dw = static_cast<uint32_t>(rel_off >> 2);
+    auto write_word = [&](uint32_t dw, uint32_t sw, uint32_t gw, uint8_t fl) {
+        if (dw >= dst_total_w) return;
+        if (dst.UsesLargeShadow()) {
+            auto* pg = dst.EnsureLargeShadowPage(dw >> kSsboHashBlockShift, dst_pool_base);
+            if (!pg) return;
+            const uint32_t lw = dw & (kLargeSsboPageWords - 1u);
+            if (lw < pg->word_count) {
+                pg->shadow_words[lw] = sw;
+                pg->gpu_words[lw] = gw;
+                pg->shadow_flags[lw] = fl;
+                pg->block_hash.valid = false;
+            }
+        } else if (dw < dst.shadow_words.size()) {
+            dst.shadow_words[dw] = sw;
+            if (dw < dst.gpu_words.size()) dst.gpu_words[dw] = gw;
+            if (dw < dst.shadow_flags.size()) dst.shadow_flags[dw] = fl;
+            dst.InvalidateBlockHash(dw);
+        }
+    };
+    if (src.UsesLargeShadow()) {
+        if (!src.large_shadow) return;
+        for (const auto& spg : src.large_shadow->pages) {
+            if (!spg || spg->word_count == 0u) continue;
+            const uint32_t src_base_w = spg->page_idx << kSsboHashBlockShift;
+            if (dst.UsesLargeShadow()) {
+                dst.EnsureLargeShadowRange(rel_off + static_cast<uint64_t>(src_base_w) * 4ull,
+                                           spg->word_count * 4u, dst_pool_base);
+            }
+            for (uint32_t lw = 0u; lw < spg->word_count; ++lw) {
+                write_word(base_dw + src_base_w + lw, spg->shadow_words[lw], spg->gpu_words[lw], spg->shadow_flags[lw]);
+            }
+        }
+        return;
+    }
+    const uint32_t snw = static_cast<uint32_t>(src.shadow_words.size());
+    if (snw == 0u) {
+        if (dst.UsesLargeShadow() && src.size > 0u) {
+            const uint32_t seed_b = (src.size <= 524288u) ? src.size : 4096u;
+            dst.EnsureLargeShadowRange(rel_off, seed_b, dst_pool_base);
+        }
+        return;
+    }
+    if (dst.UsesLargeShadow()) {
+        dst.EnsureLargeShadowRange(rel_off, snw * 4u, dst_pool_base);
+    }
+    for (uint32_t swi = 0u; swi < snw; ++swi) {
+        const uint32_t gw = (swi < src.gpu_words.size()) ? src.gpu_words[swi] : src.shadow_words[swi];
+        const uint8_t fl = (swi < src.shadow_flags.size()) ? src.shadow_flags[swi] : 0u;
+        write_word(base_dw + swi, src.shadow_words[swi], gw, fl);
+    }
+}
+
+void ParallelRecorder::EvictContainedRoSsbos(uint64_t gw_gva, uint32_t gw_sz, uint64_t gw_hva,
+                                             uint32_t cur_frame, uint32_t exclude_idx) {
+    if (gw_sz == 0u || gw_hva == 0ull || ro_ssbo_indices_.empty()) return;
+    const uint64_t gw_end = gw_gva + gw_sz;
+    uint32_t evicted = 0u;
+    for (const uint32_t ridx : ro_ssbo_indices_) {
+        if (ridx == exclude_idx || ridx >= ssbo_entries_.size()) continue;
+        auto& ro = ssbo_entries_[ridx];
+        if (ro.gpu_written || ro.guest_va == 0ull || ro.host_va[0] == 0ull || ro.size == 0u) continue;
+        if (ro.guest_va < gw_gva || ro.guest_va + ro.size > gw_end) continue;
+        const uint64_t rel = ro.guest_va - gw_gva;
+        const uint32_t avail = static_cast<uint32_t>(gw_sz - rel);
+        ssbo_relocs_.push_back({ro.host_va[0], ro.size, gw_hva + rel, avail});
+        if (ro.host_va[1] != 0ull) {
+            ssbo_relocs_.push_back({ro.host_va[1], ro.size, gw_hva + rel, avail});
+        }
+        if (ro.pool_sz > 0u) {
+            retired_ssbo_slices_.push_back({ro.host_off[0], ro.pool_sz, cur_frame});
+            if (ro.host_va[1] != 0ull) retired_ssbo_slices_.push_back({ro.host_off[1], ro.pool_sz, cur_frame});
+        }
+        ro = {};
+        free_ssbo_entry_slots_.push_back(ridx);
+        ++evicted;
+    }
+    if (evicted == 0u) return;
+    {
+        size_t w = 0;
+        for (size_t i = 0; i < ro_ssbo_indices_.size(); ++i) {
+            const uint32_t ri = ro_ssbo_indices_[i];
+            if (ri < ssbo_entries_.size() && ssbo_entries_[ri].guest_va != 0ull &&
+                !ssbo_entries_[ri].gpu_written && ssbo_entries_[ri].in_active_ro) {
+                ro_ssbo_indices_[w++] = ri;
+            }
+        }
+        ro_ssbo_indices_.resize(w);
+    }
+    {
+        size_t w = 0;
+        for (size_t i = 0; i < large_ro_ssbo_indices_.size(); ++i) {
+            const uint32_t ri = large_ro_ssbo_indices_[i];
+            if (ri < ssbo_entries_.size() && ssbo_entries_[ri].guest_va != 0ull &&
+                !ssbo_entries_[ri].gpu_written && ssbo_entries_[ri].size >= 4u * 1024u * 1024u) {
+                large_ro_ssbo_indices_[w++] = ri;
+            }
+        }
+        large_ro_ssbo_indices_.resize(w);
+    }
+    RebuildSsboHash();
+    if (++ssbo_pool_epoch_ == 0u) ssbo_pool_epoch_ = 1u;
+    if (++desc_cache_epoch_ == 0u) desc_cache_epoch_ = 1u;
+}
+
+void ParallelRecorder::EvictStaleXfbSsbos(uint32_t cur_frame, const uint64_t* new_va,
+                                          const uint64_t* new_end, size_t new_cnt) {
+    if (gpu_written_ssbo_indices_.empty()) return;
+    uint32_t evicted = 0u;
+    for (const uint32_t gidx : gpu_written_ssbo_indices_) {
+        if (gidx >= ssbo_entries_.size()) continue;
+        auto& e = ssbo_entries_[gidx];
+        if (!e.gpu_written || !e.xfb_only || e.guest_va == 0ull || e.host_va[0] == 0ull || e.size == 0u) continue;
+        // 1. Expire cold XFB-only entries neither written nor read as VBs for > 8 frames.
+        bool evict = (e.last_used_frame + 8u < cur_frame) && (e.last_gpu_write_frame + 8u < cur_frame);
+        // 2. When a new XFB write overlaps an older XFB entry not written in the last 2 frames
+        //    (dynamic heap freed & reused for a new mesh), evict instead of snowball-merging.
+        if (!evict && e.last_gpu_write_frame + 2u < cur_frame && new_cnt > 0u) {
+            const uint64_t e_end = e.guest_va + e.size;
+            for (size_t i = 0; i < new_cnt; ++i) {
+                if (new_va[i] < e_end && new_end[i] > e.guest_va) {
+                    evict = true;
+                    break;
+                }
+            }
+        }
+        if (!evict) continue;
+        bool has_rb = false;
+        for (uint32_t sl = 0u; sl < kFramesInFlight; ++sl) {
+            for (const uint32_t rbi : pending_ssbo_readback_[sl]) {
+                if (rbi == gidx) { has_rb = true; break; }
+            }
+            if (has_rb) break;
+        }
+        if (has_rb) continue;
+        if (e.pool_sz > 0u) {
+            retired_ssbo_slices_.push_back({e.host_off[0], e.pool_sz, cur_frame});
+            if (e.host_va[1] != 0ull) retired_ssbo_slices_.push_back({e.host_off[1], e.pool_sz, cur_frame});
+        }
+        e = {};
+        free_ssbo_entry_slots_.push_back(gidx);
+        ++evicted;
+    }
+    if (evicted == 0u) return;
+    size_t w = 0;
+    for (size_t i = 0; i < gpu_written_ssbo_indices_.size(); ++i) {
+        const uint32_t gi = gpu_written_ssbo_indices_[i];
+        if (gi < ssbo_entries_.size() && ssbo_entries_[gi].guest_va != 0ull && ssbo_entries_[gi].gpu_written) {
+            gpu_written_ssbo_indices_[w++] = gi;
+        }
+    }
+    gpu_written_ssbo_indices_.resize(w);
+    RebuildSsboHash();
+    MarkGpuWrittenDirty();
+    if (++ssbo_pool_epoch_ == 0u) ssbo_pool_epoch_ = 1u;
+    if (++desc_cache_epoch_ == 0u) desc_cache_epoch_ = 1u;
+}
+
+bool ParallelRecorder::EvictRemappedSsbos(const std::pair<uint64_t, uint64_t>* ranges, size_t count) {
+    if (!ranges || count == 0u || ssbo_entries_.empty()) return false;
+    const uint32_t cur_frame = static_cast<uint32_t>(wsi_frames_presented_ + 1ull);
+    uint32_t evicted_ro = 0u;
+    uint32_t evicted_gw = 0u;
+    for (uint32_t idx = 0u; idx < static_cast<uint32_t>(ssbo_entries_.size()); ++idx) {
+        auto& e = ssbo_entries_[idx];
+        if (e.guest_va == 0ull || e.host_va[0] == 0ull || e.size == 0u) continue;
+        const uint64_t e_lo = e.guest_va;
+        const uint64_t e_sz = e.size;
+        bool hit = false;
+        for (size_t i = 0; i < count; ++i) {
+            const auto [lo, sz] = ranges[i];
+            if (sz && (e_lo >= lo ? e_lo - lo < sz : lo - e_lo < e_sz)) {
+                hit = true;
+                break;
+            }
+        }
+        if (!hit) continue;
+        if (e.gpu_written) {
+            ++evicted_gw;
+            for (uint32_t sl = 0u; sl < kFramesInFlight; ++sl) {
+                for (uint32_t& rbi : pending_ssbo_readback_[sl]) {
+                    if (rbi == idx) rbi = UINT32_MAX;
+                }
+            }
+        } else {
+            ++evicted_ro;
+        }
+        if (e.pool_sz > 0u) {
+            retired_ssbo_slices_.push_back({e.host_off[0], e.pool_sz, cur_frame});
+            if (e.host_va[1] != 0ull) retired_ssbo_slices_.push_back({e.host_off[1], e.pool_sz, cur_frame});
+        }
+        e = {};
+        free_ssbo_entry_slots_.push_back(idx);
+    }
+    if (evicted_ro == 0u && evicted_gw == 0u) return false;
+    if (evicted_ro > 0u) {
+        size_t w = 0u;
+        for (size_t i = 0; i < ro_ssbo_indices_.size(); ++i) {
+            const uint32_t ri = ro_ssbo_indices_[i];
+            if (ri < ssbo_entries_.size() && ssbo_entries_[ri].guest_va != 0ull &&
+                !ssbo_entries_[ri].gpu_written && ssbo_entries_[ri].in_active_ro) {
+                ro_ssbo_indices_[w++] = ri;
+            }
+        }
+        ro_ssbo_indices_.resize(w);
+        size_t lw = 0u;
+        for (size_t i = 0; i < large_ro_ssbo_indices_.size(); ++i) {
+            const uint32_t ri = large_ro_ssbo_indices_[i];
+            if (ri < ssbo_entries_.size() && ssbo_entries_[ri].guest_va != 0ull &&
+                !ssbo_entries_[ri].gpu_written && ssbo_entries_[ri].size >= 4u * 1024u * 1024u) {
+                large_ro_ssbo_indices_[lw++] = ri;
+            }
+        }
+        large_ro_ssbo_indices_.resize(lw);
+    }
+    if (evicted_gw > 0u) {
+        size_t w = 0u;
+        for (size_t i = 0; i < gpu_written_ssbo_indices_.size(); ++i) {
+            const uint32_t gi = gpu_written_ssbo_indices_[i];
+            if (gi < ssbo_entries_.size() && ssbo_entries_[gi].guest_va != 0ull && ssbo_entries_[gi].gpu_written) {
+                gpu_written_ssbo_indices_[w++] = gi;
+            }
+        }
+        gpu_written_ssbo_indices_.resize(w);
+        MarkGpuWrittenDirty();
+    }
+    RebuildSsboHash();
+    if (++ssbo_pool_epoch_ == 0u) ssbo_pool_epoch_ = 1u;
+    if (++desc_cache_epoch_ == 0u) desc_cache_epoch_ = 1u;
+    return true;
+}
+
+void ParallelRecorder::SyncGpuWrittenEntry(uint32_t eidx, const uint8_t* fastmem_base,
+                                           uint64_t (*translate_va)(uint64_t, void*), void* user,
+                                           TranslateSpanFn translate_span) {
+    if (eidx >= ssbo_entries_.size() || !fastmem_base || !translate_va) return;
+    auto& e = ssbo_entries_[eidx];
+    if (!e.gpu_written || e.host_va[0] == 0 || e.size < 4u) return;
+    const uint32_t cur_frame = static_cast<uint32_t>(wsi_frames_presented_ + 1ull);
+    const uint8_t* pool_entry_base = ssbo_pool_.MappedBase() + e.host_off[0];
+    const bool is_large = e.UsesLargeShadow();
+    const uint32_t dp_win = use_dirty_ring_ ? 2u : 1u;
+    const bool use_dp = HasDirtyPageTracking() && (e.last_presync_frame != 0u) &&
+                        (e.last_presync_frame + dp_win >= cur_frame);
+    const bool can_gpu_patch = (ctx_->CmdUpdateBuffer != nullptr);
+    uint32_t* host_w = reinterpret_cast<uint32_t*>(ssbo_pool_.MappedBase() + e.host_off[0]);
+
+    if (is_large) {
+        e.EnsureLargeShadowPage(0u, pool_entry_base);
+        if (e.last_presync_frame == cur_frame || !e.large_shadow) return;
+        const uint32_t total_words = e.size / 4u;
+        auto emit_large_patch = [&](LargeSsboPageShadow* pg, uint32_t lw, uint32_t wi, uint32_t val) {
+            if (can_gpu_patch) {
+                if (pending_cpu_ssbo_patches_.size() < 262144u) {
+                    pending_cpu_ssbo_patches_.push_back(
+                        {e.host_off[0] + static_cast<size_t>(wi) * 4u, val, eidx, wi});
+                }
+            } else {
+                host_w[wi] = val;
+                pg->gpu_words[lw] = val;
+                pg->block_hash.valid = false;
+            }
+        };
+        if (use_dp) {
+            uint32_t w = 0;
+            while (w < total_words) {
+                const uint64_t gva = e.guest_va + static_cast<uint64_t>(w) * 4ull;
+                uint64_t contig = 0;
+                uint64_t cpu = 0;
+                if (translate_span != nullptr) {
+                    cpu = translate_span(gva, &contig, user);
+                } else {
+                    cpu = translate_va(gva, user);
+                    contig = 0x1000u - static_cast<uint32_t>(gva & 0xFFFu);
+                }
+                if (cpu < 0x100000ull || cpu >= 0x4000000000ull || contig < 4u) {
+                    const uint32_t skip_w = (0x1000u - static_cast<uint32_t>(gva & 0xFFFu)) / 4u;
+                    w += (skip_w > 0u) ? skip_w : 1u;
+                    continue;
+                }
+                const uint32_t avail_w = static_cast<uint32_t>(contig >> 2);
+                const uint32_t run_w = (total_words - w < avail_w) ? (total_words - w) : avail_w;
+                if (!IsCpuDirtyPageRange(cpu, static_cast<uint64_t>(run_w) * 4ull)) {
+                    w += run_w;
+                    continue;
+                }
+                uint32_t k = 0;
+                while (k < run_w) {
+                    const uint64_t caddr = cpu + static_cast<uint64_t>(k) * 4ull;
+                    const uint32_t pg_rem_b = 0x1000u - static_cast<uint32_t>(caddr & 0xFFFu);
+                    uint32_t pg_w = pg_rem_b >> 2;
+                    if (pg_w == 0u) pg_w = 1u;
+                    if (pg_w > run_w - k) pg_w = run_w - k;
+                    const bool cpu_touched =
+                        IsCpuDirtyPage(caddr) || (pg_rem_b < 4u && IsCpuDirtyPage(caddr + 3ull));
+                    if (!cpu_touched) {
+                        const uint32_t dp_rem_w =
+                            (cpu::kDirtyPageSize - static_cast<uint32_t>(caddr & (cpu::kDirtyPageSize - 1u))) >> 2;
+                        const uint32_t skip_w = (dp_rem_w > pg_w) ? dp_rem_w : pg_w;
+                        k += (skip_w < run_w - k) ? skip_w : (run_w - k);
+                        continue;
+                    }
+                    const uint32_t wi_base = w + k;
+                    const uint32_t page_idx = wi_base >> kSsboHashBlockShift;
+                    const uint32_t lw0 = wi_base & (kLargeSsboPageWords - 1u);
+                    const uint32_t lrem = kLargeSsboPageWords - lw0;
+                    const uint32_t chunk_w = (pg_w < lrem) ? pg_w : lrem;
+                    LargeSsboPageShadow* pg = e.large_shadow->EnsurePage(page_idx, total_words, pool_entry_base);
+                    if (!pg) {
+                        k += chunk_w;
+                        continue;
+                    }
+                    const bool cpu_touched_cur =
+                        IsCpuDirtyPageCurFrame(caddr) || (pg_rem_b < 4u && IsCpuDirtyPageCurFrame(caddr + 3ull));
+                    const uint8_t* pptr = fastmem_base + caddr;
+                    if (!cpu_touched_cur &&
+                        std::memcmp(pptr, pg->shadow_words + lw0, static_cast<size_t>(chunk_w) * 4u) == 0) {
+                        k += chunk_w;
+                        continue;
+                    }
+                    for (uint32_t j = 0; j < chunk_w; ++j) {
+                        const uint32_t lw = lw0 + j;
+                        if ((pg->shadow_flags[lw] & kSsboWordForceDmaReadback) != 0u) continue;
+                        uint32_t gv = 0;
+                        std::memcpy(&gv, pptr + static_cast<size_t>(j) * 4u, 4);
+                        const uint32_t wi = wi_base + j;
+                        if (gv != pg->shadow_words[lw]) {
+                            pg->shadow_words[lw] = gv;
+                            if (gv != 0u) {
+                                pg->shadow_flags[lw] = static_cast<uint8_t>(
+                                    (pg->shadow_flags[lw] | kSsboWordCpuWrote) & ~kSsboWordCpuZeroReset);
+                            } else {
+                                pg->shadow_flags[lw] = static_cast<uint8_t>(
+                                    (pg->shadow_flags[lw] | kSsboWordCpuZeroReset) & ~kSsboWordCpuWrote);
+                            }
+                            emit_large_patch(pg, lw, wi, gv);
+                        } else if (cpu_touched_cur && gv == 0u &&
+                                   (pg->shadow_flags[lw] & kSsboWordGpuWrote) != 0u &&
+                                   pg->gpu_words[lw] != 0u) {
+                            pg->shadow_flags[lw] = static_cast<uint8_t>(
+                                (pg->shadow_flags[lw] | kSsboWordCpuZeroReset) & ~kSsboWordCpuWrote);
+                            emit_large_patch(pg, lw, wi, 0u);
+                        }
+                    }
+                    k += chunk_w;
+                }
+                w += run_w;
+            }
+        } else {
+            for (const auto& pg_ptr : e.large_shadow->pages) {
+                LargeSsboPageShadow* pg = pg_ptr.get();
+                if (!pg || pg->word_count == 0u) continue;
+                const uint32_t page_base_w = pg->page_idx << kSsboHashBlockShift;
+                uint32_t lw = 0;
+                while (lw < pg->word_count) {
+                    const uint64_t gva = e.guest_va + static_cast<uint64_t>(page_base_w + lw) * 4ull;
+                    uint64_t contig = 0;
+                    uint64_t cpu = 0;
+                    if (translate_span != nullptr) {
+                        cpu = translate_span(gva, &contig, user);
+                    } else {
+                        cpu = translate_va(gva, user);
+                        contig = 0x1000u - static_cast<uint32_t>(gva & 0xFFFu);
+                    }
+                    if (cpu < 0x100000ull || cpu >= 0x4000000000ull || contig < 4u) {
+                        const uint32_t skip_w = (0x1000u - static_cast<uint32_t>(gva & 0xFFFu)) / 4u;
+                        lw += (skip_w > 0u) ? skip_w : 1u;
+                        continue;
+                    }
+                    const uint32_t avail_w = static_cast<uint32_t>(contig >> 2);
+                    const uint32_t run_w = (pg->word_count - lw < avail_w) ? (pg->word_count - lw) : avail_w;
+                    const uint8_t* pptr = fastmem_base + cpu;
+                    if (std::memcmp(pptr, pg->shadow_words + lw, static_cast<size_t>(run_w) * 4u) != 0) {
+                        for (uint32_t j = 0; j < run_w; ++j) {
+                            const uint32_t cur_lw = lw + j;
+                            if ((pg->shadow_flags[cur_lw] & kSsboWordForceDmaReadback) != 0u) continue;
+                            uint32_t gv = 0;
+                            std::memcpy(&gv, pptr + static_cast<size_t>(j) * 4u, 4);
+                            if (gv != pg->shadow_words[cur_lw]) {
+                                pg->shadow_words[cur_lw] = gv;
+                                if (gv != 0u) {
+                                    pg->shadow_flags[cur_lw] = static_cast<uint8_t>(
+                                        (pg->shadow_flags[cur_lw] | kSsboWordCpuWrote) & ~kSsboWordCpuZeroReset);
+                                } else {
+                                    pg->shadow_flags[cur_lw] = static_cast<uint8_t>(
+                                        (pg->shadow_flags[cur_lw] | kSsboWordCpuZeroReset) & ~kSsboWordCpuWrote);
+                                }
+                                emit_large_patch(pg, cur_lw, page_base_w + cur_lw, gv);
+                            }
+                        }
+                    }
+                    lw += run_w;
+                }
+            }
+        }
+        e.last_presync_frame = cur_frame;
+        return;
+    }
+
+    const uint32_t shad_bytes = e.size;
+    if (e.shadow_words.empty()) {
+        const uint32_t nw = shad_bytes / 4u;
+        e.shadow_words.resize(nw);
+        std::memcpy(e.shadow_words.data(), pool_entry_base, nw * 4u);
+        e.gpu_words = e.shadow_words;
+        e.shadow_flags.assign(nw, 0u);
+    } else if (e.gpu_words.size() != e.shadow_words.size()) {
+        e.gpu_words = e.shadow_words;
+    }
+    if (e.last_presync_frame == cur_frame) return;
+    const uint32_t nwords = static_cast<uint32_t>(e.shadow_words.size());
+    if (e.shadow_flags.size() < nwords) e.shadow_flags.resize(nwords, 0u);
+    uint32_t* shad_w = e.shadow_words.data();
+    uint8_t* flags_w = e.shadow_flags.data();
+    auto emit_patch = [&](uint32_t word_idx, uint32_t val) {
+        if (can_gpu_patch) {
+            if (pending_cpu_ssbo_patches_.size() < 262144u) {
+                pending_cpu_ssbo_patches_.push_back(
+                    {e.host_off[0] + static_cast<size_t>(word_idx) * 4u, val, eidx, word_idx});
+            }
+        } else {
+            host_w[word_idx] = val;
+            if (word_idx < e.gpu_words.size()) {
+                e.gpu_words[word_idx] = val;
+                e.InvalidateBlockHash(word_idx);
+            }
+        }
+    };
+
+    uint32_t w = 0;
+    while (w < nwords) {
+        const uint64_t gva = e.guest_va + static_cast<uint64_t>(w) * 4ull;
+        uint64_t contig = 0;
+        uint64_t cpu = 0;
+        if (translate_span != nullptr) {
+            cpu = translate_span(gva, &contig, user);
+        } else {
+            cpu = translate_va(gva, user);
+            contig = 0x1000u - static_cast<uint32_t>(gva & 0xFFFu);
+        }
+        if (cpu < 0x100000ull || cpu >= 0x4000000000ull || contig < 4u) {
+            const uint32_t skip_w = (0x1000u - static_cast<uint32_t>(gva & 0xFFFu)) / 4u;
+            w += (skip_w > 0u) ? skip_w : 1u;
+            continue;
+        }
+        const uint32_t avail_w = static_cast<uint32_t>(contig >> 2);
+        const uint32_t run_w = (nwords - w < avail_w) ? (nwords - w) : avail_w;
+        if (use_dp && !IsCpuDirtyPageRange(cpu, static_cast<uint64_t>(run_w) * 4ull)) {
+            w += run_w;
+            continue;
+        }
+        uint32_t k = 0;
+        while (k < run_w) {
+            const uint64_t caddr = cpu + static_cast<uint64_t>(k) * 4ull;
+            const uint32_t pg_rem_b = 0x1000u - static_cast<uint32_t>(caddr & 0xFFFu);
+            uint32_t pg_w = pg_rem_b >> 2;
+            if (pg_w == 0u) pg_w = 1u;
+            if (pg_w > run_w - k) pg_w = run_w - k;
+            const bool cpu_touched = (guest_dirty_pages_ != nullptr) &&
+                (IsCpuDirtyPage(caddr) ||
+                 (pg_rem_b < 4u && IsCpuDirtyPage(caddr + 3ull)));
+            if (use_dp && !cpu_touched) {
+                const uint32_t dp_rem_w = (cpu::kDirtyPageSize - static_cast<uint32_t>(caddr & (cpu::kDirtyPageSize - 1u))) >> 2;
+                const uint32_t skip_w = (dp_rem_w > pg_w) ? dp_rem_w : pg_w;
+                k += (skip_w < run_w - k) ? skip_w : (run_w - k);
+                continue;
+            }
+            const bool cpu_touched_cur = cpu_touched &&
+                (IsCpuDirtyPageCurFrame(caddr) ||
+                 (pg_rem_b < 4u && IsCpuDirtyPageCurFrame(caddr + 3ull)));
+            const uint8_t* pptr = fastmem_base + caddr;
+            if (!cpu_touched_cur && std::memcmp(pptr, shad_w + w + k, static_cast<size_t>(pg_w) * 4u) == 0) {
+                k += pg_w;
+                continue;
+            }
+            for (uint32_t j = 0; j < pg_w; ++j) {
+                const uint32_t wi = w + k + j;
+                if ((flags_w[wi] & kSsboWordForceDmaReadback) != 0u) continue;
+                uint32_t gv = 0;
+                std::memcpy(&gv, pptr + static_cast<size_t>(j) * 4u, 4);
+                if (gv != shad_w[wi]) {
+                    shad_w[wi] = gv;
+                    if (gv != 0u) {
+                        flags_w[wi] = static_cast<uint8_t>((flags_w[wi] | kSsboWordCpuWrote) & ~kSsboWordCpuZeroReset);
+                    } else {
+                        flags_w[wi] = static_cast<uint8_t>((flags_w[wi] | kSsboWordCpuZeroReset) & ~kSsboWordCpuWrote);
+                    }
+                    emit_patch(wi, gv);
+                } else if (cpu_touched_cur && gv == 0u && (flags_w[wi] & kSsboWordGpuWrote) != 0u &&
+                           (wi >= e.gpu_words.size() || e.gpu_words[wi] != 0u)) {
+                    flags_w[wi] = static_cast<uint8_t>((flags_w[wi] | kSsboWordCpuZeroReset) & ~kSsboWordCpuWrote);
+                    emit_patch(wi, 0u);
+                }
+            }
+            k += pg_w;
+        }
+        w += run_w;
+    }
+    e.last_presync_frame = cur_frame;
+}
+
+void ParallelRecorder::PreSyncActiveGpuWrittenSsbos(const uint8_t* fastmem_base,
+                                                    uint64_t (*translate_va)(uint64_t, void*), void* user,
+                                                    TranslateSpanFn translate_span,
+                                                    TranslateSpanWorkerFn translate_span_ts) {
+    prof_presync_cnt_ = 0;
+    prof_presync_kb_ = 0;
+    prof_presync_dirty_ = 0;
+    if (!fastmem_base || !translate_va || gpu_written_ssbo_indices_.empty()) return;
+    const uint32_t cf = static_cast<uint32_t>(wsi_frames_presented_ + 1ull);
+    const uint32_t n_gw = static_cast<uint32_t>(gpu_written_ssbo_indices_.size());
+
+    if (translate_span_ts == nullptr || ctx_->CmdUpdateBuffer == nullptr) {
+        uint64_t total_shad_bytes = 0;
+        uint32_t active_cnt = 0;
+        for (const uint32_t gidx : gpu_written_ssbo_indices_) {
+            if (gidx >= ssbo_entries_.size()) continue;
+            auto& e = ssbo_entries_[gidx];
+            if (!e.gpu_written || e.host_va[0] == 0 || e.size < 4u) continue;
+            if (e.last_presync_frame == cf) continue;
+            if (e.last_used_frame + 16u >= cf) {
+                const uint64_t shad_bytes = e.UsesLargeShadow()
+                    ? (e.large_shadow ? static_cast<uint64_t>(e.large_shadow->pages.size()) * kLargeSsboPageBytes : kLargeSsboPageBytes)
+                    : static_cast<uint64_t>(e.size);
+                total_shad_bytes += shad_bytes;
+                ++active_cnt;
+                SyncGpuWrittenEntry(gidx, fastmem_base, translate_va, user, translate_span);
+            }
+        }
+        prof_presync_cnt_ = active_cnt;
+        prof_presync_kb_ = static_cast<uint32_t>(total_shad_bytes >> 10);
+        return;
+    }
+
+    const bool has_dp = HasDirtyPageTracking();
+    const uint32_t dp_win = use_dirty_ring_ ? 2u : 1u;
+    const uint8_t* pool_base = ssbo_pool_.MappedBase();
+    const uint64_t tlb_ep = cur_tlb_epoch_;
+    psync_chunks_.clear();
+    uint32_t active_cnt = 0;
+    uint64_t active_bytes = 0;
+    size_t large_insert_pos = 0;
+    constexpr uint32_t kPreSyncChunkWords = 16384u; // 64 KiB chunks -> zero multi-MiB worker stragglers
+
+    for (uint32_t i = 0; i < n_gw; ++i) {
+        const uint32_t gidx = gpu_written_ssbo_indices_[i];
+        if (gidx >= ssbo_entries_.size()) continue;
+        auto& e = ssbo_entries_[gidx];
+        if (!e.gpu_written || e.host_va[0] == 0 || e.size < 4u) continue;
+        if (e.last_presync_frame == cf) continue;
+        if (e.last_used_frame + 16u < cf) continue;
+        const bool is_large = e.UsesLargeShadow();
+        ++active_cnt;
+        active_bytes += is_large
+            ? (e.large_shadow ? static_cast<uint64_t>(e.large_shadow->pages.size()) * kLargeSsboPageBytes : kLargeSsboPageBytes)
+            : static_cast<uint64_t>(e.size);
+        const bool use_dp = has_dp && (e.last_presync_frame != 0u) &&
+                            (e.last_presync_frame + dp_win >= cf);
+        if (use_dp && (is_large ? (e.large_shadow != nullptr) : !e.shadow_words.empty()) &&
+            tlb_ep != 0ull && e.cached_tlb_epoch == tlb_ep && e.cached_contig >= e.size &&
+            e.cached_cpu_va >= 0x100000ull && e.cached_cpu_va < 0x4000000000ull &&
+            !IsCpuDirtyPageRange(e.cached_cpu_va, e.size)) {
+            e.last_presync_frame = cf;
+            continue;
+        }
+        e.last_presync_frame = cf;
+        if (is_large) {
+            e.EnsureLargeShadowPage(0u, pool_base + e.host_off[0]);
+            if (!e.large_shadow) continue;
+            // Place large entries first so workers begin long scans immediately.
+            psync_chunks_.insert(psync_chunks_.begin() + static_cast<ptrdiff_t>(large_insert_pos++),
+                                 PreSyncChunk{gidx, 0u, e.size / 4u, 1u, static_cast<uint8_t>(use_dp ? 1u : 0u)});
+        } else {
+            const uint32_t nw = e.size / 4u;
+            if (e.shadow_words.empty()) {
+                e.shadow_words.resize(nw);
+                std::memcpy(e.shadow_words.data(), pool_base + e.host_off[0], nw * 4u);
+                e.gpu_words = e.shadow_words;
+                e.shadow_flags.assign(nw, 0u);
+            } else {
+                if (e.gpu_words.size() != e.shadow_words.size()) e.gpu_words = e.shadow_words;
+                if (e.shadow_flags.size() < e.shadow_words.size()) e.shadow_flags.resize(e.shadow_words.size(), 0u);
+            }
+            if (tlb_ep != 0ull && e.cached_tlb_epoch != tlb_ep) {
+                uint64_t contig = 0ull;
+                e.cached_cpu_va = translate_span_ts(e.guest_va, &contig, 0u, user);
+                e.cached_contig = contig;
+                e.cached_tlb_epoch = tlb_ep;
+            }
+            const uint32_t nwords = static_cast<uint32_t>(e.shadow_words.size());
+            if (nwords <= kPreSyncChunkWords) {
+                psync_chunks_.push_back(PreSyncChunk{gidx, 0u, nwords, 0u, static_cast<uint8_t>(use_dp ? 1u : 0u)});
+            } else {
+                for (uint32_t w0 = 0u; w0 < nwords; w0 += kPreSyncChunkWords) {
+                    const uint32_t w1 = (w0 + kPreSyncChunkWords < nwords) ? (w0 + kPreSyncChunkWords) : nwords;
+                    psync_chunks_.push_back(PreSyncChunk{gidx, w0, w1, 0u, static_cast<uint8_t>(use_dp ? 1u : 0u)});
+                }
+            }
+        }
+    }
+
+    prof_presync_cnt_ = active_cnt;
+    prof_presync_kb_ = static_cast<uint32_t>(active_bytes >> 10);
+    if (psync_chunks_.empty()) return;
+
+    for (uint32_t wi = 0; wi < kMaxWorkers; ++wi) psync_patches_[wi].clear();
+
+    struct PreSyncCtx {
+        ParallelRecorder* self;
+        const PreSyncChunk* chunks;
+        uint32_t n_chunks;
+        const uint8_t* fastmem;
+        TranslateSpanWorkerFn tspan_ts;
+        void* user;
+        uint64_t tlb_ep;
+        std::atomic<uint32_t> next_chunk{0};
+        std::atomic<uint32_t> dirty_cnt{0};
+    } pctx{this, psync_chunks_.data(), static_cast<uint32_t>(psync_chunks_.size()),
+           fastmem_base, translate_span_ts, user, tlb_ep, {0}, {0}};
+
+    auto worker_body = [](uint32_t /*begin*/, uint32_t /*end*/, uint32_t wid, void* u) {
+        auto* c = static_cast<PreSyncCtx*>(u);
+        const uint32_t widx = wid & 3u;
+        auto& out_patches = c->self->psync_patches_[widx];
+        const bool has_dp_loc = c->self->HasDirtyPageTracking();
+        const uint8_t* pool = c->self->ssbo_pool_.MappedBase();
+        const uint64_t ep = c->tlb_ep;
+        uint32_t local_dirty = 0;
+#ifdef __AVX2__
+        const __m256i vzero = _mm256_setzero_si256();
+#endif
+        for (;;) {
+            const uint32_t ci = c->next_chunk.fetch_add(1u, std::memory_order_relaxed);
+            if (ci >= c->n_chunks) break;
+            const auto& ch = c->chunks[ci];
+            const uint32_t gidx = ch.gidx;
+            auto& e = c->self->ssbo_entries_[gidx];
+            const bool use_dp = (ch.use_dp != 0u);
+            if (ch.is_large != 0u) {
+                const uint8_t* entry_pool = pool + e.host_off[0];
+                const uint32_t total_words = ch.w_end;
+                bool entry_dirty = false;
+                if (use_dp) {
+                    uint32_t w = 0;
+                    while (w < total_words) {
+                        const uint64_t gva = e.guest_va + static_cast<uint64_t>(w) * 4ull;
+                        uint64_t contig = 0;
+                        uint64_t cpu = 0;
+                        if (w == 0u && ep != 0ull && e.cached_tlb_epoch == ep) {
+                            cpu = e.cached_cpu_va;
+                            contig = e.cached_contig;
+                        } else {
+                            cpu = c->tspan_ts(gva, &contig, widx, c->user);
+                            if (w == 0u && ep != 0ull) {
+                                e.cached_cpu_va = cpu;
+                                e.cached_contig = contig;
+                                e.cached_tlb_epoch = ep;
+                            }
+                        }
+                        if (cpu < 0x100000ull || cpu >= 0x4000000000ull || contig < 4u) {
+                            const uint32_t skip_w = (0x1000u - static_cast<uint32_t>(gva & 0xFFFu)) / 4u;
+                            w += (skip_w > 0u) ? skip_w : 1u;
+                            continue;
+                        }
+                        const uint32_t avail_w = static_cast<uint32_t>(contig >> 2);
+                        const uint32_t run_w = (total_words - w < avail_w) ? (total_words - w) : avail_w;
+                        if (!c->self->IsCpuDirtyPageRange(cpu, static_cast<uint64_t>(run_w) * 4ull)) {
+                            w += run_w;
+                            continue;
+                        }
+                        uint32_t k = 0;
+                        while (k < run_w) {
+                            const uint64_t caddr = cpu + static_cast<uint64_t>(k) * 4ull;
+                            const uint32_t pg_rem_b = 0x1000u - static_cast<uint32_t>(caddr & 0xFFFu);
+                            uint32_t pg_w = pg_rem_b >> 2;
+                            if (pg_w == 0u) pg_w = 1u;
+                            if (pg_w > run_w - k) pg_w = run_w - k;
+                            const bool cpu_touched =
+                                c->self->IsCpuDirtyPage(caddr) ||
+                                (pg_rem_b < 4u && c->self->IsCpuDirtyPage(caddr + 3ull));
+                            if (!cpu_touched) {
+                                const uint32_t dp_rem_w =
+                                    (cpu::kDirtyPageSize - static_cast<uint32_t>(caddr & (cpu::kDirtyPageSize - 1u))) >> 2;
+                                const uint32_t skip_w = (dp_rem_w > pg_w) ? dp_rem_w : pg_w;
+                                k += (skip_w < run_w - k) ? skip_w : (run_w - k);
+                                continue;
+                            }
+                            const uint32_t wi_base = w + k;
+                            const uint32_t page_idx = wi_base >> kSsboHashBlockShift;
+                            const uint32_t lw0 = wi_base & (kLargeSsboPageWords - 1u);
+                            const uint32_t lrem = kLargeSsboPageWords - lw0;
+                            const uint32_t chunk_w = (pg_w < lrem) ? pg_w : lrem;
+                            LargeSsboPageShadow* pg = e.large_shadow->EnsurePage(page_idx, total_words, entry_pool);
+                            if (!pg) {
+                                k += chunk_w;
+                                continue;
+                            }
+                            const bool cpu_touched_cur =
+                                c->self->IsCpuDirtyPageCurFrame(caddr) ||
+                                (pg_rem_b < 4u && c->self->IsCpuDirtyPageCurFrame(caddr + 3ull));
+                            const uint8_t* pptr = c->fastmem + caddr;
+                            if (!cpu_touched_cur &&
+                                std::memcmp(pptr, pg->shadow_words + lw0, static_cast<size_t>(chunk_w) * 4u) == 0) {
+                                k += chunk_w;
+                                continue;
+                            }
+                            for (uint32_t j = 0; j < chunk_w;) {
+                                if (j + 8u <= chunk_w) {
+#ifdef __AVX2__
+                                    const __m256i vg = _mm256_loadu_si256(
+                                        reinterpret_cast<const __m256i*>(pptr + static_cast<size_t>(j) * 4u));
+                                    const __m256i vs = _mm256_loadu_si256(
+                                        reinterpret_cast<const __m256i*>(pg->shadow_words + lw0 + j));
+                                    if (_mm256_movemask_epi8(_mm256_cmpeq_epi32(vg, vs)) == -1) {
+                                        if (!cpu_touched_cur) {
+                                            j += 8u;
+                                            continue;
+                                        }
+                                        const int zmask = _mm256_movemask_epi8(_mm256_cmpeq_epi32(vg, vzero));
+                                        if (zmask == 0) {
+                                            j += 8u;
+                                            continue;
+                                        }
+                                        const __m256i vgpu = _mm256_loadu_si256(
+                                            reinterpret_cast<const __m256i*>(pg->gpu_words + lw0 + j));
+                                        const int gmask = _mm256_movemask_epi8(_mm256_cmpeq_epi32(vgpu, vzero));
+                                        if ((zmask & ~gmask) == 0) {
+                                            j += 8u;
+                                            continue;
+                                        }
+                                        uint64_t f8 = 0;
+                                        std::memcpy(&f8, pg->shadow_flags + lw0 + j, 8);
+                                        if ((f8 & 0x0101010101010101ull) == 0ull) {
+                                            j += 8u;
+                                            continue;
+                                        }
+                                    }
+#else
+                                    uint64_t f8 = 0;
+                                    if (cpu_touched_cur) std::memcpy(&f8, pg->shadow_flags + lw0 + j, 8);
+                                    if ((!cpu_touched_cur || (f8 & 0x0101010101010101ull) == 0ull) &&
+                                        std::memcmp(pptr + static_cast<size_t>(j) * 4u, pg->shadow_words + lw0 + j, 32u) == 0) {
+                                        j += 8u;
+                                        continue;
+                                    }
+#endif
+                                }
+                                uint32_t gv = 0;
+                                std::memcpy(&gv, pptr + static_cast<size_t>(j) * 4u, 4);
+                                const uint32_t lw = lw0 + j;
+                                const uint32_t wi = wi_base + j;
+                                if (gv != pg->shadow_words[lw]) {
+                                    pg->shadow_words[lw] = gv;
+                                    if (gv != 0u) {
+                                        pg->shadow_flags[lw] = static_cast<uint8_t>(
+                                            (pg->shadow_flags[lw] | kSsboWordCpuWrote) & ~kSsboWordCpuZeroReset);
+                                    } else {
+                                        pg->shadow_flags[lw] = static_cast<uint8_t>(
+                                            (pg->shadow_flags[lw] | kSsboWordCpuZeroReset) & ~kSsboWordCpuWrote);
+                                    }
+                                    if (out_patches.size() < 65536u) {
+                                        out_patches.push_back(
+                                            {e.host_off[0] + static_cast<size_t>(wi) * 4u, gv, gidx, wi});
+                                    }
+                                    entry_dirty = true;
+                                } else if (cpu_touched_cur && gv == 0u &&
+                                           (pg->shadow_flags[lw] & kSsboWordGpuWrote) != 0u &&
+                                           pg->gpu_words[lw] != 0u) {
+                                    pg->shadow_flags[lw] = static_cast<uint8_t>(
+                                        (pg->shadow_flags[lw] | kSsboWordCpuZeroReset) & ~kSsboWordCpuWrote);
+                                    if (out_patches.size() < 65536u) {
+                                        out_patches.push_back(
+                                            {e.host_off[0] + static_cast<size_t>(wi) * 4u, 0u, gidx, wi});
+                                    }
+                                    entry_dirty = true;
+                                }
+                                ++j;
+                            }
+                            k += chunk_w;
+                        }
+                        w += run_w;
+                    }
+                } else {
+                    for (const auto& pg_ptr : e.large_shadow->pages) {
+                        LargeSsboPageShadow* pg = pg_ptr.get();
+                        if (!pg || pg->word_count == 0u) continue;
+                        const uint32_t page_base_w = pg->page_idx << kSsboHashBlockShift;
+                        uint32_t lw = 0;
+                        while (lw < pg->word_count) {
+                            const uint64_t gva = e.guest_va + static_cast<uint64_t>(page_base_w + lw) * 4ull;
+                            uint64_t contig = 0;
+                            const uint64_t cpu = c->tspan_ts(gva, &contig, widx, c->user);
+                            if (cpu < 0x100000ull || cpu >= 0x4000000000ull || contig < 4u) {
+                                const uint32_t skip_w = (0x1000u - static_cast<uint32_t>(gva & 0xFFFu)) / 4u;
+                                lw += (skip_w > 0u) ? skip_w : 1u;
+                                continue;
+                            }
+                            const uint32_t avail_w = static_cast<uint32_t>(contig >> 2);
+                            const uint32_t run_w = (pg->word_count - lw < avail_w) ? (pg->word_count - lw) : avail_w;
+                            const uint8_t* pptr = c->fastmem + cpu;
+                            if (std::memcmp(pptr, pg->shadow_words + lw, static_cast<size_t>(run_w) * 4u) != 0) {
+                                for (uint32_t j = 0; j < run_w; ++j) {
+                                    uint32_t gv = 0;
+                                    std::memcpy(&gv, pptr + static_cast<size_t>(j) * 4u, 4);
+                                    const uint32_t cur_lw = lw + j;
+                                    const uint32_t wi = page_base_w + cur_lw;
+                                    if (gv != pg->shadow_words[cur_lw]) {
+                                        pg->shadow_words[cur_lw] = gv;
+                                        if (gv != 0u) {
+                                            pg->shadow_flags[cur_lw] = static_cast<uint8_t>(
+                                                (pg->shadow_flags[cur_lw] | kSsboWordCpuWrote) & ~kSsboWordCpuZeroReset);
+                                        } else {
+                                            pg->shadow_flags[cur_lw] = static_cast<uint8_t>(
+                                                (pg->shadow_flags[cur_lw] | kSsboWordCpuZeroReset) & ~kSsboWordCpuWrote);
+                                        }
+                                        if (out_patches.size() < 65536u) {
+                                            out_patches.push_back(
+                                                {e.host_off[0] + static_cast<size_t>(wi) * 4u, gv, gidx, wi});
+                                        }
+                                        entry_dirty = true;
+                                    }
+                                }
+                            }
+                            lw += run_w;
+                        }
+                    }
+                }
+                if (entry_dirty) ++local_dirty;
+                continue;
+            }
+
+            uint32_t* shad_w = e.shadow_words.data();
+            const uint32_t* gpu_w = e.gpu_words.data();
+            uint8_t* flags_w = e.shadow_flags.data();
+            bool chunk_dirty = false;
+            uint32_t w = ch.w_begin;
+            const uint32_t w_end = ch.w_end;
+            while (w < w_end) {
+                const uint64_t byte_off = static_cast<uint64_t>(w) * 4ull;
+                const uint64_t gva = e.guest_va + byte_off;
+                uint64_t contig = 0;
+                uint64_t cpu = 0;
+                if (w == ch.w_begin && ep != 0ull && e.cached_tlb_epoch == ep &&
+                    e.cached_cpu_va >= 0x100000ull && e.cached_cpu_va < 0x4000000000ull &&
+                    byte_off + 4ull <= e.cached_contig) {
+                    cpu = e.cached_cpu_va + byte_off;
+                    contig = e.cached_contig - byte_off;
+                } else {
+                    cpu = c->tspan_ts(gva, &contig, widx, c->user);
+                }
+                if (cpu < 0x100000ull || cpu >= 0x4000000000ull || contig < 4u) {
+                    const uint32_t skip_w = (0x1000u - static_cast<uint32_t>(gva & 0xFFFu)) / 4u;
+                    w += (skip_w > 0u) ? skip_w : 1u;
+                    continue;
+                }
+                const uint32_t avail_w = static_cast<uint32_t>(contig >> 2);
+                const uint32_t run_w = (w_end - w < avail_w) ? (w_end - w) : avail_w;
+                if (use_dp && !c->self->IsCpuDirtyPageRange(cpu, static_cast<uint64_t>(run_w) * 4ull)) {
+                    w += run_w;
+                    continue;
+                }
+                uint32_t k = 0;
+                while (k < run_w) {
+                    const uint64_t caddr = cpu + static_cast<uint64_t>(k) * 4ull;
+                    const uint32_t pg_rem_b = 0x1000u - static_cast<uint32_t>(caddr & 0xFFFu);
+                    uint32_t pg_w = pg_rem_b >> 2;
+                    if (pg_w == 0u) pg_w = 1u;
+                    if (pg_w > run_w - k) pg_w = run_w - k;
+                    const bool cpu_touched = has_dp_loc &&
+                        (c->self->IsCpuDirtyPage(caddr) ||
+                         (pg_rem_b < 4u && c->self->IsCpuDirtyPage(caddr + 3ull)));
+                    if (use_dp && !cpu_touched) {
+                        const uint32_t dp_rem_w =
+                            (cpu::kDirtyPageSize - static_cast<uint32_t>(caddr & (cpu::kDirtyPageSize - 1u))) >> 2;
+                        const uint32_t skip_w = (dp_rem_w > pg_w) ? dp_rem_w : pg_w;
+                        k += (skip_w < run_w - k) ? skip_w : (run_w - k);
+                        continue;
+                    }
+                    const bool cpu_touched_cur = cpu_touched &&
+                        (c->self->IsCpuDirtyPageCurFrame(caddr) ||
+                         (pg_rem_b < 4u && c->self->IsCpuDirtyPageCurFrame(caddr + 3ull)));
+                    const uint8_t* pptr = c->fastmem + caddr;
+                    if (!cpu_touched_cur && std::memcmp(pptr, shad_w + w + k, static_cast<size_t>(pg_w) * 4u) == 0) {
+                        k += pg_w;
+                        continue;
+                    }
+                    for (uint32_t j = 0; j < pg_w;) {
+                        if (j + 8u <= pg_w) {
+#ifdef __AVX2__
+                            const __m256i vg = _mm256_loadu_si256(
+                                reinterpret_cast<const __m256i*>(pptr + static_cast<size_t>(j) * 4u));
+                            const __m256i vs = _mm256_loadu_si256(
+                                reinterpret_cast<const __m256i*>(shad_w + w + k + j));
+                            if (_mm256_movemask_epi8(_mm256_cmpeq_epi32(vg, vs)) == -1) {
+                                if (!cpu_touched_cur) {
+                                    j += 8u;
+                                    continue;
+                                }
+                                const int zmask = _mm256_movemask_epi8(_mm256_cmpeq_epi32(vg, vzero));
+                                if (zmask == 0) {
+                                    j += 8u;
+                                    continue;
+                                }
+                                const __m256i vgpu = _mm256_loadu_si256(
+                                    reinterpret_cast<const __m256i*>(gpu_w + w + k + j));
+                                const int gmask = _mm256_movemask_epi8(_mm256_cmpeq_epi32(vgpu, vzero));
+                                if ((zmask & ~gmask) == 0) {
+                                    j += 8u;
+                                    continue;
+                                }
+                                uint64_t f8 = 0;
+                                std::memcpy(&f8, flags_w + w + k + j, 8);
+                                if ((f8 & 0x0101010101010101ull) == 0ull) {
+                                    j += 8u;
+                                    continue;
+                                }
+                            }
+#else
+                            uint64_t f8 = 0;
+                            if (cpu_touched_cur) std::memcpy(&f8, flags_w + w + k + j, 8);
+                            if ((!cpu_touched_cur || (f8 & 0x0101010101010101ull) == 0ull) &&
+                                std::memcmp(pptr + static_cast<size_t>(j) * 4u, shad_w + w + k + j, 32u) == 0) {
+                                j += 8u;
+                                continue;
+                            }
+#endif
+                        }
+                        uint32_t gv = 0;
+                        std::memcpy(&gv, pptr + static_cast<size_t>(j) * 4u, 4);
+                        const uint32_t wi = w + k + j;
+                        if (gv != shad_w[wi]) {
+                            shad_w[wi] = gv;
+                            if (gv != 0u) {
+                                flags_w[wi] = static_cast<uint8_t>((flags_w[wi] | kSsboWordCpuWrote) & ~kSsboWordCpuZeroReset);
+                            } else {
+                                flags_w[wi] = static_cast<uint8_t>((flags_w[wi] | kSsboWordCpuZeroReset) & ~kSsboWordCpuWrote);
+                            }
+                            if (out_patches.size() < 65536u) {
+                                out_patches.push_back(
+                                    {e.host_off[0] + static_cast<size_t>(wi) * 4u, gv, gidx, wi});
+                            }
+                            chunk_dirty = true;
+                        } else if (cpu_touched_cur && gv == 0u && (flags_w[wi] & kSsboWordGpuWrote) != 0u &&
+                                   gpu_w[wi] != 0u) {
+                            flags_w[wi] = static_cast<uint8_t>((flags_w[wi] | kSsboWordCpuZeroReset) & ~kSsboWordCpuWrote);
+                            if (out_patches.size() < 65536u) {
+                                out_patches.push_back(
+                                    {e.host_off[0] + static_cast<size_t>(wi) * 4u, 0u, gidx, wi});
+                            }
+                            chunk_dirty = true;
+                        }
+                        ++j;
+                    }
+                    k += pg_w;
+                }
+                w += run_w;
+            }
+            if (chunk_dirty) ++local_dirty;
+        }
+        if (local_dirty) c->dirty_cnt.fetch_add(local_dirty, std::memory_order_relaxed);
+    };
+
+    if (pctx.n_chunks >= 2u) {
+        RunParallelFor(pctx.n_chunks, worker_body, &pctx);
+    } else {
+        worker_body(0u, 1u, 0u, &pctx);
+    }
+
+    prof_presync_dirty_ = pctx.dirty_cnt.load(std::memory_order_relaxed);
+    for (uint32_t wi = 0; wi < kMaxWorkers; ++wi) {
+        for (const auto& p : psync_patches_[wi]) {
+            if (pending_cpu_ssbo_patches_.size() < 262144u) {
+                pending_cpu_ssbo_patches_.push_back(p);
+            }
+        }
+    }
+}
+
+void ParallelRecorder::RebuildSsboHash() {
+    ssbo_hash_.assign(kSsboCacheBuckets, -1);
+    for (uint32_t i = 0; i < static_cast<uint32_t>(ssbo_entries_.size()); ++i) {
+        const uint64_t gva = ssbo_entries_[i].guest_va;
+        if (gva == 0) continue;
+        uint64_t hh = (gva >> 4) * 0x9e3779b97f4a7c15ull;
+        hh ^= hh >> 33;
+        size_t sl = static_cast<size_t>(hh) & (kSsboCacheBuckets - 1u);
+        while (ssbo_hash_[sl] >= 0) sl = (sl + 1u) & (kSsboCacheBuckets - 1u);
+        ssbo_hash_[sl] = static_cast<int32_t>(i);
+    }
+}
+
+bool ParallelRecorder::GrowGpuWrittenSsbo(uint32_t eidx, uint32_t new_sz, uint32_t cur_frame,
+                                          const uint8_t* fastmem_base,
+                                          uint64_t (*translate_va)(uint64_t, void*), void* user,
+                                          TranslateSpanFn translate_span) {
+    if (eidx >= ssbo_entries_.size() || !fastmem_base || !translate_va) return false;
+    auto& e0 = ssbo_entries_[eidx];
+    if (!e0.gpu_written || e0.host_va[0] == 0 || new_sz <= e0.size) return false;
+    constexpr uint32_t kMaxGwSz = 64u * 1024u * 1024u;
+    if (new_sz > kMaxGwSz) new_sz = kMaxGwSz;
+    if (new_sz <= e0.size) return false;
+
+    const uint64_t base_gva = e0.guest_va;
+    StorageSpan span{base_gva, new_sz};
+    if (span.Expand(gpu_written_ssbo_indices_, ssbo_entries_)) new_sz = span.bytes;
+    // Also expand past any tail-overlapping GW entries when growing beyond kMaxShadow (up to kMaxGwSz)
+    // so split-brain overlapping GPU-written slices never coexist.
+    for (;;) {
+        uint32_t prev_sz = new_sz;
+        for (const uint32_t oidx : gpu_written_ssbo_indices_) {
+            if (oidx == eidx || oidx >= ssbo_entries_.size()) continue;
+            const auto& o = ssbo_entries_[oidx];
+            if (!o.gpu_written || o.host_va[0] == 0 || o.size == 0u) continue;
+            if (o.guest_va <= base_gva || o.guest_va >= base_gva + new_sz) continue;
+            const uint64_t req = (o.guest_va - base_gva) + o.size;
+            if (req > new_sz && req <= kMaxGwSz) {
+                new_sz = static_cast<uint32_t>(req);
+            }
+        }
+        if (new_sz == prev_sz) break;
+    }
+
+    // Wait for previous in-flight GPU work and drain its readbacks before copying live GDDR6 bytes
+    // and mutating entry metadata or retiring absorbed sub-entries.
+    CompleteSlotFence(cur_slot_ ^ 1u);
+    DrainCompletedSsboReadbacksForSlot(cur_slot_ ^ 1u, fastmem_base, translate_va, user,
+                                       nullptr, false, 0.0, 0ull, /*drain_ssbos=*/true);
+
+    void* ncpu0 = nullptr;
+    uint64_t nhva0 = 0;
+    size_t noff0 = 0;
+    uint32_t npsz = 0;
+    if (!AllocSsboSlice(new_sz, cur_frame, &ncpu0, &nhva0, &noff0, &npsz, /*top_down=*/false)) {
+        return false;
+    }
+
+    auto& e = ssbo_entries_[eidx];
+    const uint64_t old_hva = e.host_va[0];
+    const size_t old_off = e.host_off[0];
+    const uint64_t old_hva1 = e.host_va[1];
+    const size_t old_off1 = e.host_off[1];
+    const uint32_t old_sz = e.size;
+    const uint32_t old_psz = e.pool_sz;
+    uint8_t* dst_base = static_cast<uint8_t*>(ncpu0);
+    uint8_t* pool_base = ssbo_pool_.MappedBase();
+
+    // Preserve existing live GPU-written bytes in [0, old_sz).
+    std::memcpy(dst_base, pool_base + old_off, old_sz);
+
+    // Populate newly extended tail [old_sz, new_sz) from guest RAM.
+    auto pfor_ssbo = [](uint32_t count, void (*fn)(uint32_t, uint32_t, uint32_t, void*), void* fuser, void* pctx) {
+        static_cast<ParallelRecorder*>(pctx)->RunParallelFor(count, fn, fuser);
+    };
+    const uint32_t tail_need = new_sz - old_sz;
+    uint32_t tail_done = 0;
+    while (tail_done < tail_need) {
+        const uint64_t gva = base_gva + old_sz + tail_done;
+        uint64_t contig = 0;
+        uint64_t cpu = 0;
+        if (translate_span != nullptr) {
+            cpu = translate_span(gva, &contig, user);
+        } else {
+            cpu = translate_va(gva, user);
+            contig = 0x1000u - static_cast<uint32_t>(gva & 0xFFFu);
+        }
+        if (cpu < 0x100000ull || cpu >= 0x4000000000ull || contig == 0) {
+            const uint32_t page_rem = 0x1000u - static_cast<uint32_t>(gva & 0xFFFu);
+            const uint32_t skip = (tail_need - tail_done < page_rem) ? (tail_need - tail_done) : page_rem;
+            std::memset(dst_base + old_sz + tail_done, 0, skip);
+            tail_done += skip;
+            continue;
+        }
+        const uint32_t take = (tail_need - tail_done < contig) ? (tail_need - tail_done) : static_cast<uint32_t>(contig);
+        uint8_t* dp = dst_base + old_sz + tail_done;
+        if (take >= 4096u) {
+            const uint8_t* rp = platform::ReadGuestRangeNoUnpack(
+                fastmem_base + cpu, take, dp, take,
+                (take >= 262144u) ? pfor_ssbo : nullptr, (take >= 262144u) ? this : nullptr);
+            if (rp != dp) std::memcpy(dp, rp, take);
+        } else {
+            std::memcpy(dp, fastmem_base + cpu, take);
+        }
+        tail_done += take;
+    }
+    if (tail_done < tail_need) {
+        std::memset(dst_base + old_sz + tail_done, 0, tail_need - tail_done);
+    }
+    ssbo_copy_bytes_ += tail_done;
+
+    ssbo_relocs_.push_back({old_hva, old_sz, nhva0, new_sz});
+    for (auto& p : pending_cpu_ssbo_patches_) {
+        if (p.host_off >= old_off && p.host_off < old_off + old_sz) {
+            const size_t rel = p.host_off - old_off;
+            p.host_off = noff0 + rel;
+            p.entry_idx = eidx;
+            p.word_idx = static_cast<uint32_t>(rel >> 2);
+        }
+    }
+
+    // Transition/extend e's own shadow state BEFORE absorbing sub-entries so absorbed
+    // shadow_words/gpu_words/shadow_flags merge cleanly into e's final representation.
+    const bool was_large = e.UsesLargeShadow();
+    const bool now_large = (new_sz > 524288u);
+    e.host_va[0] = nhva0;
+    e.host_off[0] = noff0;
+    e.host_va[1] = 0;
+    e.host_off[1] = 0;
+    e.size = new_sz;
+    e.pool_sz = npsz;
+    e.active_slot = 0u;
+    e.block_hashes.clear();
+
+    if (now_large) {
+        if (!e.large_shadow) e.large_shadow = std::make_unique<LargeSsboShadowTable>();
+        if (!was_large && !e.shadow_words.empty()) {
+            const uint32_t old_nw = static_cast<uint32_t>(e.shadow_words.size());
+            e.EnsureLargeShadowRange(0ull, old_nw * 4u, dst_base);
+            for (uint32_t wi = 0u; wi < old_nw; ++wi) {
+                auto* pg = e.large_shadow->FindPage(wi >> kSsboHashBlockShift);
+                if (!pg) continue;
+                const uint32_t lw = wi & (kLargeSsboPageWords - 1u);
+                if (lw < pg->word_count) {
+                    pg->shadow_words[lw] = e.shadow_words[wi];
+                    pg->gpu_words[lw] = (wi < e.gpu_words.size()) ? e.gpu_words[wi] : e.shadow_words[wi];
+                    pg->shadow_flags[lw] = (wi < e.shadow_flags.size()) ? e.shadow_flags[wi] : 0u;
+                    pg->block_hash.valid = false;
+                }
+            }
+        } else if (was_large && e.large_shadow && !e.large_shadow->pages.empty()) {
+            // If old tail page was shorter than 1024 words, extend it with freshly copied tail bytes.
+            const uint32_t old_tail_pg = (old_sz > 0u) ? ((old_sz - 1u) >> kLargeSsboPageShift) : 0u;
+            if (auto* tpg = e.large_shadow->FindPage(old_tail_pg)) {
+                const uint32_t new_total_w = new_sz / 4u;
+                const uint32_t base_w = tpg->page_idx << kSsboHashBlockShift;
+                const uint32_t rem = (new_total_w > base_w) ? (new_total_w - base_w) : 0u;
+                const uint32_t target_wc = (rem < kLargeSsboPageWords) ? rem : kLargeSsboPageWords;
+                if (target_wc > tpg->word_count) {
+                    const uint32_t add_w = target_wc - tpg->word_count;
+                    std::memcpy(tpg->shadow_words + tpg->word_count,
+                                dst_base + static_cast<size_t>(base_w + tpg->word_count) * 4u,
+                                static_cast<size_t>(add_w) * 4u);
+                    std::memcpy(tpg->gpu_words + tpg->word_count, tpg->shadow_words + tpg->word_count,
+                                static_cast<size_t>(add_w) * 4u);
+                    std::memset(tpg->shadow_flags + tpg->word_count, 0, add_w);
+                    tpg->word_count = target_wc;
+                    tpg->block_hash.valid = false;
+                }
+            }
+        }
+        std::vector<uint32_t>().swap(e.shadow_words);
+        std::vector<uint32_t>().swap(e.gpu_words);
+        std::vector<uint8_t>().swap(e.shadow_flags);
+        e.EnsureLargeShadowPage(0u, dst_base);
+    } else {
+        const uint32_t new_nw = new_sz / 4u;
+        const uint32_t old_nw = static_cast<uint32_t>(e.shadow_words.size());
+        if (new_nw != old_nw) {
+            e.shadow_words.resize(new_nw);
+            e.gpu_words.resize(new_nw);
+            e.shadow_flags.resize(new_nw, 0u);
+            if (new_nw > old_nw) {
+                std::memcpy(e.shadow_words.data() + old_nw, dst_base + static_cast<size_t>(old_nw) * 4u,
+                            static_cast<size_t>(new_nw - old_nw) * 4u);
+                std::memcpy(e.gpu_words.data() + old_nw, e.shadow_words.data() + old_nw,
+                            static_cast<size_t>(new_nw - old_nw) * 4u);
+                e.last_presync_frame = 0u;
+            }
+        }
+    }
+
+    // Absorb any other GPU-written entries strictly inside (base_gva, base_gva + new_sz) so split-brain
+    // overlapping ranges unify into a single coherent GPU buffer.
+    uint32_t absorbed = 0;
+    for (const uint32_t oidx : gpu_written_ssbo_indices_) {
+        if (oidx == eidx || oidx >= ssbo_entries_.size()) continue;
+        auto& o = ssbo_entries_[oidx];
+        if (!o.gpu_written || o.host_va[0] == 0) continue;
+        if (o.guest_va <= base_gva || o.guest_va >= base_gva + new_sz) continue;
+        if ((o.guest_va - base_gva) + o.size > new_sz && o.size > 65536u) continue;
+        const uint64_t rel_off = o.guest_va - base_gva;
+        const uint32_t copy_len = (rel_off + o.size <= new_sz) ? o.size : static_cast<uint32_t>(new_sz - rel_off);
+        if (o.guest_va >= base_gva + old_sz || o.last_gpu_write_frame >= e.last_gpu_write_frame) {
+            std::memcpy(dst_base + rel_off, pool_base + o.host_off[0], copy_len);
+            AbsorbSsboShadowInto(e, rel_off, o, dst_base);
+        }
+        ssbo_relocs_.push_back({o.host_va[0], o.size, nhva0 + rel_off, static_cast<uint32_t>(new_sz - rel_off)});
+        for (auto& p : pending_cpu_ssbo_patches_) {
+            if (p.host_off >= o.host_off[0] && p.host_off < o.host_off[0] + o.size) {
+                const size_t rel = static_cast<size_t>(rel_off) + (p.host_off - o.host_off[0]);
+                p.host_off = noff0 + rel;
+                p.entry_idx = eidx;
+                p.word_idx = static_cast<uint32_t>(rel >> 2);
+            }
+        }
+        if (o.pool_sz > 0u) {
+            retired_ssbo_slices_.push_back({o.host_off[0], o.pool_sz, cur_frame});
+            if (o.host_va[1] != 0) retired_ssbo_slices_.push_back({o.host_off[1], o.pool_sz, cur_frame});
+        }
+        if (!o.xfb_only) e.xfb_only = false;
+        if (o.last_gpu_write_frame > e.last_gpu_write_frame) {
+            e.last_gpu_write_frame = o.last_gpu_write_frame;
+        }
+        o = {};
+        free_ssbo_entry_slots_.push_back(oidx);
+        ++absorbed;
+    }
+
+    if (old_psz > 0u) {
+        retired_ssbo_slices_.push_back({old_off, old_psz, cur_frame});
+        if (old_hva1 != 0) retired_ssbo_slices_.push_back({old_off1, old_psz, cur_frame});
+    }
+
+    if (absorbed > 0u) {
+        size_t w = 0;
+        for (size_t i = 0; i < gpu_written_ssbo_indices_.size(); ++i) {
+            const uint32_t gi = gpu_written_ssbo_indices_[i];
+            if (gi < ssbo_entries_.size() && ssbo_entries_[gi].guest_va != 0 && ssbo_entries_[gi].gpu_written) {
+                gpu_written_ssbo_indices_[w++] = gi;
+            }
+        }
+        gpu_written_ssbo_indices_.resize(w);
+        RebuildSsboHash();
+    }
+    EvictContainedRoSsbos(base_gva, new_sz, nhva0, cur_frame, eidx);
+
+    MarkGpuWrittenDirty();
+    if (++ssbo_pool_epoch_ == 0u) ssbo_pool_epoch_ = 1u;
+    if (++desc_cache_epoch_ == 0u) desc_cache_epoch_ = 1u;
+    static uint32_t s_grow_gw_logs = 0;
+    if (s_grow_gw_logs < 16u) {
+        ++s_grow_gw_logs;
+        platform::Log("ssbo_pool: grew gw gva=0x%llx %u->%u bytes (absorbed=%u)",
+                      static_cast<unsigned long long>(base_gva), old_sz, new_sz, absorbed);
+    }
+    return true;
+}
+
+uint64_t ParallelRecorder::ResolvePersistentSsbo(const uint8_t* fastmem_base, uint64_t ssbo_gva,
+                                                 uint32_t want_sz, bool is_written,
+                                                 uint64_t (*translate_va)(uint64_t, void*), void* user,
+                                                 uint32_t* out_sz, TranslateSpanFn translate_span,
+                                                 bool defer_gw_sync, bool exact_size, bool is_xfb) {
+    if (ssbo_gva < 0x100000ull || !fastmem_base || !translate_va) return 0ull;
+    const uint32_t min_sz = exact_size ? 4u : 256u;
+    if (want_sz < min_sz) want_sz = min_sz;
+    const uint32_t max_ssbo_sz = is_written ? (64u * 1024u * 1024u) : (256u * 1024u * 1024u);
+    if (want_sz > max_ssbo_sz) want_sz = max_ssbo_sz;
+    const uint32_t cur_frame = static_cast<uint32_t>(wsi_frames_presented_ + 1ull);
+
+    auto pfor_ssbo = [](uint32_t count, void (*fn)(uint32_t, uint32_t, uint32_t, void*), void* fuser, void* pctx) {
+        static_cast<ParallelRecorder*>(pctx)->RunParallelFor(count, fn, fuser);
+    };
+    auto copy_span_no_unpack = [&](uint8_t* dst_p, uint64_t cpu_off, uint32_t n) {
+        if (n >= 4096u) {
+            const uint8_t* rp = platform::ReadGuestRangeNoUnpack(
+                fastmem_base + cpu_off, n, dst_p, n,
+                (n >= 262144u) ? pfor_ssbo : nullptr, (n >= 262144u) ? this : nullptr);
+            if (rp != dst_p) std::memcpy(dst_p, rp, n);
+        } else {
+            std::memcpy(dst_p, fastmem_base + cpu_off, n);
+        }
+    };
+    auto copy_guest_pages = [&](uint8_t* dst, uint64_t gva, uint32_t sz) -> uint32_t {
+        uint32_t done = 0;
+        if (translate_span != nullptr) {
+            while (done < sz) {
+                uint64_t contig = 0;
+                const uint64_t cpu = translate_span(gva + done, &contig, user);
+                if (cpu < 0x100000ull || cpu >= 0x4000000000ull || contig == 0) break;
+                const uint32_t take = (sz - done < contig) ? (sz - done) : static_cast<uint32_t>(contig);
+                copy_span_no_unpack(dst + done, cpu, take);
+                done += take;
+            }
+            return done;
+        }
+        while (done < sz) {
+            const uint64_t pg_gva = gva + done;
+            const uint32_t pg_rem = 0x1000u - static_cast<uint32_t>(pg_gva & 0xFFFu);
+            const uint32_t chunk0 = (sz - done < pg_rem) ? (sz - done) : pg_rem;
+            const uint64_t run_cpu = translate_va(pg_gva, user);
+            if (run_cpu < 0x100000ull || run_cpu >= 0x4000000000ull) break;
+            uint32_t run_len = chunk0;
+            while (done + run_len < sz) {
+                const uint64_t next_gva = gva + done + run_len;
+                const uint32_t rem = sz - done - run_len;
+                const uint32_t nchunk = (rem < 0x1000u) ? rem : 0x1000u;
+                const uint64_t next_cpu = translate_va(next_gva, user);
+                if (next_cpu != run_cpu + run_len) break;
+                run_len += nchunk;
+            }
+            copy_span_no_unpack(dst + done, run_cpu, run_len);
+            done += run_len;
+        }
+        return done;
+    };
+
+    const uint32_t fslot = cur_slot_ & 1u;
+    auto refresh_ro_entry = [&](PersistentSsboEntry& e, size_t /*idx*/) {
+        const uint32_t cur_s = (e.host_va[e.active_slot] != 0) ? e.active_slot : 0u;
+        if (e.host_va[1] == 0 && e.size < 2u * 1024u * 1024u && e.pool_sz > 0u) {
+            uint64_t off1 = 0;
+            if (ssbo_alloc_.Alloc(e.pool_sz, 256u, &off1)) {
+                if (ssbo_pool_.EnsureRangeCommitted(static_cast<size_t>(off1), e.pool_sz)) {
+                    e.host_va[1] = ssbo_pool_.GpuBase() + off1;
+                    e.host_off[1] = static_cast<size_t>(off1);
+                    std::memcpy(ssbo_pool_.MappedBase() + off1, ssbo_pool_.MappedBase() + e.host_off[0], e.size);
+                    e.last_upload_frame[1] = e.last_upload_frame[0];
+                } else {
+                    ssbo_alloc_.Free(off1, e.pool_sz);
+                }
+            }
+        }
+        const bool dbl = (e.host_va[cur_s ^ 1u] != 0);
+        const uint32_t next_s = dbl ? (cur_s ^ 1u) : cur_s;
+        const uint32_t dp_win = use_dirty_ring_ ? 2u : 1u;
+        const bool use_dp = HasDirtyPageTracking() &&
+                            (e.last_checked_frame != 0u) &&
+                            (e.last_checked_frame + dp_win >= cur_frame) &&
+                            (e.last_upload_frame[cur_s] != 0u);
+        uint8_t* pool_base = ssbo_pool_.MappedBase();
+        const uint8_t* cur_ptr = pool_base + e.host_off[cur_s];
+        uint8_t* next_ptr = pool_base + e.host_off[next_s];
+        uint32_t copied_b = 0;
+        uint32_t done = 0;
+        const uint64_t tlb_ep = cur_tlb_epoch_;
+        while (done < e.size) {
+            uint64_t contig = 0;
+            uint64_t cpu = 0;
+            if (done == 0u && tlb_ep != 0ull && e.cached_tlb_epoch == tlb_ep) {
+                cpu = e.cached_cpu_va;
+                contig = e.cached_contig;
+            } else if (translate_span != nullptr) {
+                cpu = translate_span(e.guest_va + done, &contig, user);
+                if (done == 0u && tlb_ep != 0ull) {
+                    e.cached_cpu_va = cpu;
+                    e.cached_contig = contig;
+                    e.cached_tlb_epoch = tlb_ep;
+                }
+            } else {
+                cpu = translate_va(e.guest_va + done, user);
+                contig = 0x1000u - static_cast<uint32_t>((e.guest_va + done) & 0xFFFu);
+            }
+            if (cpu < 0x100000ull || cpu >= 0x4000000000ull || contig == 0) {
+                const uint32_t step = (e.size - done < 4096u) ? (e.size - done) : 4096u;
+                done += step;
+                continue;
+            }
+            const uint32_t take = (e.size - done < contig) ? (e.size - done) : static_cast<uint32_t>(contig);
+            if (use_dp && !IsDirtyPageRange(cpu, take)) {
+                done += take;
+                continue;
+            }
+            if (!use_dp && take >= 262144u) {
+                constexpr uint32_t kParChunk = 65536u;
+                const uint32_t nchunks = (take + kParChunk - 1u) / kParChunk;
+                struct RoRefCtx {
+                    ParallelRecorder* self;
+                    const uint8_t* fastmem;
+                    const uint8_t* cur_ptr;
+                    uint8_t* next_ptr;
+                    size_t host_off_cur;
+                    uint64_t cpu;
+                    uint32_t done;
+                    uint32_t take;
+                    bool dbl;
+                    bool force_copy;
+                    std::atomic<uint32_t> copied{0};
+                } rctx{this, fastmem_base, cur_ptr, next_ptr, e.host_off[cur_s], cpu, done, take, dbl,
+                       (e.last_upload_frame[cur_s] == 0u), {0}};
+                RunParallelFor(
+                    nchunks,
+                    [](uint32_t c0, uint32_t c1, uint32_t wid, void* u) {
+                        auto* rc = static_cast<RoRefCtx*>(u);
+                        const uint32_t widx = wid & (kMaxWorkers - 1u);
+                        uint32_t local_cp = 0;
+                        for (uint32_t ci = c0; ci < c1; ++ci) {
+                            const uint32_t off0 = ci * kParChunk;
+                            const uint32_t off1 = (off0 + kParChunk < rc->take) ? (off0 + kParChunk) : rc->take;
+                            uint32_t off = off0;
+                            while (off < off1) {
+                                const uint64_t caddr = rc->cpu + off;
+                                const uint32_t pg_rem = 0x1000u - static_cast<uint32_t>(caddr & 0xFFFu);
+                                const uint32_t pg = (off1 - off < pg_rem) ? (off1 - off) : pg_rem;
+                                if (rc->force_copy ||
+                                    std::memcmp(rc->cur_ptr + rc->done + off, rc->fastmem + caddr, pg) != 0) {
+                                    if (rc->dbl) {
+                                        std::memcpy(rc->next_ptr + rc->done + off, rc->fastmem + caddr, pg);
+                                    }
+                                    rc->self->StageSsboDelta(widx, rc->host_off_cur + rc->done + off,
+                                                             rc->fastmem + caddr, pg);
+                                    local_cp += pg;
+                                }
+                                off += pg;
+                            }
+                        }
+                        if (local_cp) rc->copied.fetch_add(local_cp, std::memory_order_relaxed);
+                    },
+                    &rctx);
+                copied_b += rctx.copied.load(std::memory_order_relaxed);
+                done += take;
+                continue;
+            }
+            uint32_t off = 0;
+            while (off < take) {
+                const uint64_t caddr = cpu + off;
+                const uint32_t pg_rem = 0x1000u - static_cast<uint32_t>(caddr & 0xFFFu);
+                const uint32_t pg = (take - off < pg_rem) ? (take - off) : pg_rem;
+                if (use_dp && !IsDirtyPage(caddr)) {
+                    const uint32_t dp_rem = cpu::kDirtyPageSize - static_cast<uint32_t>(caddr & (cpu::kDirtyPageSize - 1u));
+                    const uint32_t skip = (dp_rem > pg) ? dp_rem : pg;
+                    off += (skip < take - off) ? skip : (take - off);
+                    continue;
+                }
+                if (e.last_upload_frame[cur_s] == 0u ||
+                    std::memcmp(cur_ptr + done + off, fastmem_base + caddr, pg) != 0) {
+                    if (dbl) {
+                        std::memcpy(next_ptr + done + off, fastmem_base + caddr, pg);
+                        StageSsboDelta(0u, e.host_off[cur_s] + done + off, fastmem_base + caddr, pg);
+                    } else {
+                        StageSsboDelta(0u, e.host_off[cur_s] + done + off, fastmem_base + caddr, pg);
+                    }
+                    copied_b += pg;
+                }
+                off += pg;
+            }
+            done += take;
+        }
+        if (copied_b > 0u) {
+            ssbo_copy_bytes_ += copied_b;
+            e.active_slot = static_cast<uint8_t>(next_s);
+            e.last_upload_frame[next_s] = cur_frame;
+            if (dbl) e.last_upload_frame[cur_s] = cur_frame;
+            e.clean_streak = 0;
+        } else {
+            ssbo_skip_bytes_ += e.size;
+            if (e.clean_streak < 1000u) ++e.clean_streak;
+        }
+        e.last_checked_frame = cur_frame;
+    };
+
+    if (ssbo_hash_.empty()) ssbo_hash_.assign(kSsboCacheBuckets, -1);
+    uint64_t h = (ssbo_gva >> 4) * 0x9e3779b97f4a7c15ull;
+    h ^= h >> 33;
+    size_t slot = static_cast<size_t>(h) & (kSsboCacheBuckets - 1u);
+    for (size_t pr = 0; pr < 64u; ++pr) {
+        const int32_t idx = ssbo_hash_[slot];
+        if (idx < 0) break;
+        auto& e = ssbo_entries_[static_cast<size_t>(idx)];
+        if (e.guest_va == ssbo_gva) {
+            e.last_used_frame = cur_frame;
+            if (e.gpu_written && !e.in_gw_range && e.size < 4096u) {
+                gpu_written_dirty_ = true;
+            }
+            if (is_written && !e.gpu_written) {
+                const uint32_t uidx = static_cast<uint32_t>(idx);
+                const uint32_t orig_ro_sz = e.size;
+                const uint32_t need_sz = (want_sz > orig_ro_sz) ? want_sz : orig_ro_sz;
+                // First check if an earlier GPU-written owner already covers ssbo_gva; if so,
+                // unify into that owner instead of creating a duplicate overlapping GW entry.
+                if (!gpu_written_ssbo_indices_.empty()) {
+                    RefreshAllGwRanges();
+                    if (!all_gw_ranges_.empty() && ssbo_gva >= all_gw_min_g_ && ssbo_gva < all_gw_max_e_) {
+                        size_t lo = 0, hi = all_gw_ranges_.size();
+                        while (lo < hi) {
+                            const size_t mid = (lo + hi) >> 1;
+                            if (all_gw_ranges_[mid].prefix_max_end <= ssbo_gva) lo = mid + 1u;
+                            else hi = mid;
+                        }
+                        for (size_t ri = lo; ri < all_gw_ranges_.size(); ++ri) {
+                            const auto& r = all_gw_ranges_[ri];
+                            if (r.gva >= ssbo_gva) break;
+                            if (ssbo_gva >= r.end) continue;
+                            const uint32_t oidx = r.entry_idx;
+                            if (oidx == uidx || oidx >= ssbo_entries_.size()) continue;
+                            auto& owner = ssbo_entries_[oidx];
+                            if (!owner.gpu_written || owner.host_va[0] == 0) continue;
+                            const uint64_t off = ssbo_gva - owner.guest_va;
+                            const uint64_t req_end = off + need_sz;
+                            if (req_end > owner.size && req_end <= max_ssbo_sz) {
+                                GrowGpuWrittenSsbo(oidx, static_cast<uint32_t>(req_end), cur_frame,
+                                                   fastmem_base, translate_va, user, translate_span);
+                            }
+                            auto& owner2 = ssbo_entries_[oidx];
+                            if (owner2.gpu_written && owner2.host_va[0] != 0 &&
+                                ssbo_gva >= owner2.guest_va &&
+                                (ssbo_gva - owner2.guest_va) + want_sz <= owner2.size) {
+                                const uint64_t off2 = ssbo_gva - owner2.guest_va;
+                                const uint32_t avail2 = static_cast<uint32_t>(owner2.size - off2);
+                                // Retire the old RO entry if GrowGpuWrittenSsbo did not already evict it.
+                                if (uidx < ssbo_entries_.size() && ssbo_entries_[uidx].guest_va == ssbo_gva &&
+                                    !ssbo_entries_[uidx].gpu_written) {
+                                    auto& ro = ssbo_entries_[uidx];
+                                    ssbo_relocs_.push_back({ro.host_va[0], ro.size, owner2.host_va[0] + off2, avail2});
+                                    if (ro.host_va[1] != 0) {
+                                        ssbo_relocs_.push_back({ro.host_va[1], ro.size, owner2.host_va[0] + off2, avail2});
+                                    }
+                                    if (ro.pool_sz > 0u) {
+                                        retired_ssbo_slices_.push_back({ro.host_off[0], ro.pool_sz, cur_frame});
+                                        if (ro.host_va[1] != 0) retired_ssbo_slices_.push_back({ro.host_off[1], ro.pool_sz, cur_frame});
+                                    }
+                                    ro = {};
+                                    free_ssbo_entry_slots_.push_back(uidx);
+                                    size_t rw = 0;
+                                    for (size_t i = 0; i < ro_ssbo_indices_.size(); ++i) {
+                                        const uint32_t ri2 = ro_ssbo_indices_[i];
+                                        if (ri2 < ssbo_entries_.size() && ssbo_entries_[ri2].guest_va != 0 &&
+                                            !ssbo_entries_[ri2].gpu_written && ssbo_entries_[ri2].in_active_ro) {
+                                            ro_ssbo_indices_[rw++] = ri2;
+                                        }
+                                    }
+                                    ro_ssbo_indices_.resize(rw);
+                                    size_t lw = 0;
+                                    for (size_t i = 0; i < large_ro_ssbo_indices_.size(); ++i) {
+                                        const uint32_t ri2 = large_ro_ssbo_indices_[i];
+                                        if (ri2 < ssbo_entries_.size() && ssbo_entries_[ri2].guest_va != 0 &&
+                                            !ssbo_entries_[ri2].gpu_written && ssbo_entries_[ri2].size >= 4u * 1024u * 1024u) {
+                                            large_ro_ssbo_indices_[lw++] = ri2;
+                                        }
+                                    }
+                                    large_ro_ssbo_indices_.resize(lw);
+                                    RebuildSsboHash();
+                                    if (++ssbo_pool_epoch_ == 0u) ssbo_pool_epoch_ = 1u;
+                                    if (++desc_cache_epoch_ == 0u) desc_cache_epoch_ = 1u;
+                                }
+                                owner2.last_used_frame = owner2.last_gpu_write_frame = cur_frame;
+                                if (owner2.UsesLargeShadow()) {
+                                    const uint8_t* pbase = ssbo_pool_.MappedBase() + owner2.host_off[0];
+                                    if (want_sz <= 524288u) {
+                                        owner2.EnsureLargeShadowRange(off2, (want_sz < avail2) ? want_sz : avail2, pbase);
+                                    } else {
+                                        owner2.EnsureLargeShadowPage(static_cast<uint32_t>(off2 >> kLargeSsboPageShift), pbase);
+                                    }
+                                }
+                                if (!defer_gw_sync) {
+                                    SyncGpuWrittenEntry(oidx, fastmem_base, translate_va, user, translate_span);
+                                }
+                                if (out_sz) *out_sz = avail2;
+                                return owner2.host_va[0] + off2;
+                            }
+                            break;
+                        }
+                    }
+                }
+                // Preserve latest CPU-uploaded data when promoting a read-only SSBO from slot 1 to slot 0,
+                // and retire slot 1 so we don't leak its ssbo_pool_ slice.
+                if (e.host_va[1] != 0 && e.host_va[0] != 0) {
+                    CompleteSlotFence(cur_slot_ ^ 1u);
+                    if (e.active_slot != 0u && e.size > 0) {
+                        std::memcpy(ssbo_pool_.MappedBase() + e.host_off[0],
+                                    ssbo_pool_.MappedBase() + e.host_off[1], e.size);
+                    }
+                    if (e.pool_sz > 0u) {
+                        retired_ssbo_slices_.push_back({e.host_off[1], e.pool_sz, cur_frame});
+                    }
+                    e.host_va[1] = 0;
+                    e.host_off[1] = 0;
+                    e.active_slot = 0u;
+                }
+                e.gpu_written = true;
+                e.xfb_only = is_xfb;
+                e.in_active_ro = false;
+                e.block_hashes.clear();
+                gpu_written_ssbo_indices_.push_back(uidx);
+                if (e.UsesLargeShadow()) {
+                    std::vector<uint32_t>().swap(e.shadow_words);
+                    std::vector<uint32_t>().swap(e.gpu_words);
+                    std::vector<uint8_t>().swap(e.shadow_flags);
+                    e.EnsureLargeShadowPage(0u, ssbo_pool_.MappedBase() + e.host_off[0]);
+                } else if (e.shadow_words.empty() && e.size >= 4u) {
+                    const uint32_t nw = e.size / 4u;
+                    e.shadow_words.resize(nw);
+                    std::memcpy(e.shadow_words.data(), ssbo_pool_.MappedBase() + e.host_off[0], nw * 4u);
+                    e.gpu_words = e.shadow_words;
+                    e.shadow_flags.assign(nw, 0u);
+                }
+                // Find any existing GW entries overlapped by this promoted entry and absorb them so
+                // split-brain overlapping GW entries never coexist.
+                uint32_t promo_target_sz = (want_sz > e.size) ? want_sz : e.size;
+                bool has_inner_gw = false;
+                for (;;) {
+                    uint32_t prev_sz = promo_target_sz;
+                    for (const uint32_t oidx : gpu_written_ssbo_indices_) {
+                        if (oidx == uidx || oidx >= ssbo_entries_.size()) continue;
+                        const auto& o = ssbo_entries_[oidx];
+                        if (!o.gpu_written || o.host_va[0] == 0 || o.size == 0u) continue;
+                        if (o.guest_va <= ssbo_gva || o.guest_va >= ssbo_gva + promo_target_sz) continue;
+                        has_inner_gw = true;
+                        const uint64_t req = (o.guest_va - ssbo_gva) + o.size;
+                        if (req > promo_target_sz && req <= max_ssbo_sz) {
+                            promo_target_sz = static_cast<uint32_t>(req);
+                        }
+                    }
+                    if (promo_target_sz == prev_sz) break;
+                }
+                if (promo_target_sz > e.size) {
+                    GrowGpuWrittenSsbo(uidx, promo_target_sz, cur_frame,
+                                       fastmem_base, translate_va, user, translate_span);
+                } else if (has_inner_gw) {
+                    CompleteSlotFence(cur_slot_ ^ 1u);
+                    DrainCompletedSsboReadbacksForSlot(cur_slot_ ^ 1u, fastmem_base, translate_va, user,
+                                                       nullptr, false, 0.0, 0ull, /*drain_ssbos=*/true);
+                    uint8_t* pool_base = ssbo_pool_.MappedBase();
+                    auto& pe = ssbo_entries_[uidx];
+                    uint8_t* dst_base = pool_base + pe.host_off[0];
+                    uint32_t absorbed_p = 0u;
+                    for (const uint32_t oidx : gpu_written_ssbo_indices_) {
+                        if (oidx == uidx || oidx >= ssbo_entries_.size()) continue;
+                        auto& o = ssbo_entries_[oidx];
+                        if (!o.gpu_written || o.host_va[0] == 0) continue;
+                        if (o.guest_va <= ssbo_gva || o.guest_va >= ssbo_gva + pe.size) continue;
+                        const uint64_t rel_off = o.guest_va - ssbo_gva;
+                        const uint32_t copy_len = (rel_off + o.size <= pe.size)
+                            ? o.size : static_cast<uint32_t>(pe.size - rel_off);
+                        std::memcpy(dst_base + rel_off, pool_base + o.host_off[0], copy_len);
+                        AbsorbSsboShadowInto(pe, rel_off, o, dst_base);
+                        ssbo_relocs_.push_back({o.host_va[0], o.size, pe.host_va[0] + rel_off,
+                                                static_cast<uint32_t>(pe.size - rel_off)});
+                        for (auto& p : pending_cpu_ssbo_patches_) {
+                            if (p.host_off >= o.host_off[0] && p.host_off < o.host_off[0] + o.size) {
+                                const size_t rel = static_cast<size_t>(rel_off) + (p.host_off - o.host_off[0]);
+                                p.host_off = pe.host_off[0] + rel;
+                                p.entry_idx = uidx;
+                                p.word_idx = static_cast<uint32_t>(rel >> 2);
+                            }
+                        }
+                        if (o.pool_sz > 0u) {
+                            retired_ssbo_slices_.push_back({o.host_off[0], o.pool_sz, cur_frame});
+                            if (o.host_va[1] != 0) retired_ssbo_slices_.push_back({o.host_off[1], o.pool_sz, cur_frame});
+                        }
+                        if (o.last_gpu_write_frame > pe.last_gpu_write_frame) {
+                            pe.last_gpu_write_frame = o.last_gpu_write_frame;
+                        }
+                        o = {};
+                        free_ssbo_entry_slots_.push_back(oidx);
+                        ++absorbed_p;
+                    }
+                    if (absorbed_p > 0u) {
+                        size_t w = 0;
+                        for (size_t i = 0; i < gpu_written_ssbo_indices_.size(); ++i) {
+                            const uint32_t gi = gpu_written_ssbo_indices_[i];
+                            if (gi < ssbo_entries_.size() && ssbo_entries_[gi].guest_va != 0 &&
+                                ssbo_entries_[gi].gpu_written) {
+                                gpu_written_ssbo_indices_[w++] = gi;
+                            }
+                        }
+                        gpu_written_ssbo_indices_.resize(w);
+                        RebuildSsboHash();
+                        if (++ssbo_pool_epoch_ == 0u) ssbo_pool_epoch_ = 1u;
+                        if (++desc_cache_epoch_ == 0u) desc_cache_epoch_ = 1u;
+                    }
+                    MarkGpuWrittenDirty();
+                    EvictContainedRoSsbos(ssbo_gva, pe.size, pe.host_va[0], cur_frame, uidx);
+                } else {
+                    if (!all_gw_ranges_dirty_) {
+                        InsertGwRangeIncremental(uidx);
+                        gpu_written_dirty_ = true;
+                    } else {
+                        MarkGpuWrittenDirty();
+                    }
+                    EvictContainedRoSsbos(ssbo_gva, e.size, e.host_va[0], cur_frame, uidx);
+                }
+            }
+            if (!e.gpu_written && !e.in_active_ro) {
+                e.in_active_ro = true;
+                ro_ssbo_indices_.push_back(static_cast<uint32_t>(idx));
+            }
+            if (e.gpu_written && want_sz > e.size &&
+                (is_written || want_sz <= 32u * 1024u * 1024u)) {
+                GrowGpuWrittenSsbo(static_cast<uint32_t>(idx), want_sz, cur_frame,
+                                   fastmem_base, translate_va, user, translate_span);
+            }
+            if (is_written && e.gpu_written) {
+                if (!is_xfb && e.xfb_only) {
+                    e.xfb_only = false;
+                    MarkGpuWrittenDirty();
+                }
+                e.last_gpu_write_frame = cur_frame;
+                if (!defer_gw_sync) {
+                    SyncGpuWrittenEntry(static_cast<uint32_t>(idx), fastmem_base, translate_va, user, translate_span);
+                }
+            }
+            const bool grow_dbl = (want_sz < 2u * 1024u * 1024u);
+            if (!e.gpu_written && want_sz > e.size) {
+                const bool grow_top = (want_sz >= 32u * 1024u * 1024u);
+                void* ncpu0 = nullptr; uint64_t nhva0 = 0; size_t noff0 = 0; uint32_t npsz = 0;
+                void* ncpu1 = nullptr; uint64_t nhva1 = 0; size_t noff1 = 0; uint32_t npsz1 = 0;
+                const bool ok0 = AllocSsboSlice(want_sz, cur_frame, &ncpu0, &nhva0, &noff0, &npsz, grow_top);
+                const bool ok1 = ok0 && (!grow_dbl || AllocSsboSlice(want_sz, cur_frame, &ncpu1, &nhva1, &noff1, &npsz1, false));
+                if (ok0 && ok1) {
+                    if (e.pool_sz > 0u) {
+                        if (e.host_va[0] != 0) retired_ssbo_slices_.push_back({e.host_off[0], e.pool_sz, cur_frame});
+                        if (e.host_va[1] != 0) retired_ssbo_slices_.push_back({e.host_off[1], e.pool_sz, cur_frame});
+                    }
+                    const uint32_t gslot = grow_dbl ? fslot : 0u;
+                    void* dst_cpu = (gslot == 0u) ? ncpu0 : ncpu1;
+                    const uint32_t copied = copy_guest_pages(static_cast<uint8_t*>(dst_cpu), ssbo_gva, want_sz);
+                    if (copied < want_sz) {
+                        std::memset(static_cast<uint8_t*>(dst_cpu) + copied, 0, want_sz - copied);
+                    }
+                    if (grow_dbl) {
+                        std::memcpy(gslot == 0u ? ncpu1 : ncpu0, dst_cpu, want_sz);
+                    }
+                    ssbo_copy_bytes_ += copied;
+                    e.host_va[0] = nhva0; e.host_off[0] = noff0;
+                    if (grow_dbl) {
+                        e.host_va[1] = nhva1; e.host_off[1] = noff1;
+                    } else {
+                        e.host_va[1] = 0; e.host_off[1] = 0;
+                    }
+                    const uint32_t prev_sz = e.size;
+                    e.size = want_sz;
+                    e.pool_sz = npsz;
+                    if (prev_sz < 4u * 1024u * 1024u && want_sz >= 4u * 1024u * 1024u) {
+                        large_ro_ssbo_indices_.push_back(static_cast<uint32_t>(idx));
+                    }
+                    e.active_slot = static_cast<uint8_t>(gslot);
+                    e.last_upload_frame[gslot] = cur_frame;
+                    e.last_upload_frame[gslot ^ 1u] = grow_dbl ? cur_frame : 0u;
+                    e.clean_streak = 0;
+                    e.last_checked_frame = cur_frame;
+                } else if (ok0 && !ok1) {
+                    ssbo_alloc_.Free(noff0, npsz);
+                }
+            } else if (!e.gpu_written && e.last_checked_frame != cur_frame) {
+                refresh_ro_entry(e, static_cast<size_t>(idx));
+            }
+            const uint32_t ret_s = e.gpu_written ? 0u : ((e.host_va[e.active_slot] != 0) ? e.active_slot : 0u);
+            if (out_sz) *out_sz = e.size;
+            return e.host_va[ret_s];
+        }
+        slot = (slot + 1u) & (kSsboCacheBuckets - 1u);
+    }
+
+    // Sub-range aliasing for GPU-written SSBOs: when multiple bindings address nearby offsets inside
+    // the same GPU-written buffer (e.g. indirect-args table at +0x00, +0xC0, +0x100, +0x140 with
+    // unsized default 64 KiB), alias into the covering GPU-written slot so writers & readers stay coherent.
+    // Keep adjacent non-overlapping ranges independent.
+    if (!gpu_written_ssbo_indices_.empty()) {
+        RefreshAllGwRanges();
+        if (!all_gw_ranges_.empty() && ssbo_gva >= all_gw_min_g_ && ssbo_gva < all_gw_max_e_) {
+            size_t lo = 0, hi = all_gw_ranges_.size();
+            while (lo < hi) {
+                const size_t mid = (lo + hi) >> 1;
+                if (all_gw_ranges_[mid].prefix_max_end <= ssbo_gva) lo = mid + 1u;
+                else hi = mid;
+            }
+            for (size_t ri = lo; ri < all_gw_ranges_.size(); ++ri) {
+                const auto& r = all_gw_ranges_[ri];
+                if (r.gva > ssbo_gva) break;
+                if (ssbo_gva >= r.end) continue;
+                const uint32_t gidx = r.entry_idx;
+                auto& e = ssbo_entries_[gidx];
+                if (!e.gpu_written || e.host_va[0] == 0) continue;
+                if (ssbo_gva >= e.guest_va && ssbo_gva < e.guest_va + e.size) {
+                    const uint64_t off = ssbo_gva - e.guest_va;
+                    const uint32_t avail = static_cast<uint32_t>(e.size - off);
+                    if (avail >= want_sz || (want_sz == 65536u && off < 4096u && avail >= 256u)) {
+                        e.last_used_frame = cur_frame;
+                        if (!e.in_gw_range && e.size < 4096u) {
+                            gpu_written_dirty_ = true;
+                        }
+                        if (e.UsesLargeShadow()) {
+                            const uint8_t* pbase = ssbo_pool_.MappedBase() + e.host_off[0];
+                            if (want_sz <= 524288u) {
+                                e.EnsureLargeShadowRange(off, (want_sz < avail) ? want_sz : avail, pbase);
+                            } else {
+                                e.EnsureLargeShadowPage(static_cast<uint32_t>(off >> kLargeSsboPageShift), pbase);
+                            }
+                        }
+                        if (is_written) {
+                            if (!is_xfb && e.xfb_only) {
+                                e.xfb_only = false;
+                                MarkGpuWrittenDirty();
+                            }
+                            e.last_gpu_write_frame = cur_frame;
+                            if (!defer_gw_sync) {
+                                SyncGpuWrittenEntry(gidx, fastmem_base, translate_va, user, translate_span);
+                            }
+                        }
+                        if (out_sz) *out_sz = avail;
+                        return e.host_va[0] + off;
+                    }
+                    // A straddling writer would split the previous owner, forcing
+                    // repeated relocation and readback on subsequent wider views.
+                    // Grow with geometric headroom (capped by kMaxShadow, next GW neighbor,
+                    // and mapped contiguous guest span) so incremental appends relocate O(log N) times,
+                    // while still allowing growth up to max_ssbo_sz to avoid split-brain duplicates.
+                    const uint64_t grow_limit = static_cast<uint64_t>(max_ssbo_sz);
+                    if (is_written && off + want_sz <= grow_limit) {
+                        const uint32_t min_need = static_cast<uint32_t>(off) + want_sz;
+                        uint32_t target_sz = min_need;
+                        if (!exact_size && min_need < StorageSpan::kMaxShadow) {
+                            uint32_t geo = (e.size < 2048u) ? 4096u : (e.size * 2u);
+                            if (geo > StorageSpan::kMaxShadow) geo = StorageSpan::kMaxShadow;
+                            if (geo > target_sz) {
+                                uint32_t cap = geo;
+                                if (ri + 1u < all_gw_ranges_.size() && all_gw_ranges_[ri + 1u].gva > e.guest_va) {
+                                    const uint64_t gap = all_gw_ranges_[ri + 1u].gva - e.guest_va;
+                                    if (gap < cap) cap = static_cast<uint32_t>(gap);
+                                }
+                                if (cap > target_sz && translate_span != nullptr) {
+                                    uint64_t cg = 0;
+                                    const uint64_t cva = translate_span(e.guest_va, &cg, user);
+                                    if (cva >= 0x100000ull && cva < 0x4000000000ull && cg < cap) {
+                                        cap = static_cast<uint32_t>(cg);
+                                    }
+                                }
+                                if (cap > target_sz) target_sz = cap;
+                            }
+                        }
+                        uint32_t grow_sz = target_sz;
+                        StorageSpan joined{e.guest_va, target_sz};
+                        if (joined.Expand(gpu_written_ssbo_indices_, ssbo_entries_)) {
+                            grow_sz = joined.bytes;
+                        }
+                        if (GrowGpuWrittenSsbo(gidx, grow_sz, cur_frame, fastmem_base,
+                                               translate_va, user, translate_span)) {
+                            auto& owner = ssbo_entries_[gidx];
+                            if (!is_xfb && owner.xfb_only) {
+                                owner.xfb_only = false;
+                                MarkGpuWrittenDirty();
+                            }
+                            owner.last_used_frame = owner.last_gpu_write_frame = cur_frame;
+                            if (!defer_gw_sync) {
+                                SyncGpuWrittenEntry(gidx, fastmem_base, translate_va, user, translate_span);
+                            }
+                            if (out_sz) *out_sz = static_cast<uint32_t>(owner.size - off);
+                            return owner.host_va[0] + off;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Sub-range aliasing for read-only pools (e.g. multiple table pointers inside one 200+ MiB guest pool):
+    // reuse the covering large RO entry at +offset instead of duplicating hundreds of MiB in ssbo_pool_.
+    if (!is_written) {
+        for (const uint32_t ridx : large_ro_ssbo_indices_) {
+            auto& e = ssbo_entries_[ridx];
+            if (e.gpu_written || e.size < 4u * 1024u * 1024u) continue;
+            if (ssbo_gva >= e.guest_va && ssbo_gva < e.guest_va + e.size) {
+                const uint64_t off = ssbo_gva - e.guest_va;
+                const uint32_t avail = static_cast<uint32_t>(e.size - off);
+                if (avail >= want_sz ||
+                    (want_sz >= 256u * 1024u * 1024u && avail >= 64u * 1024u * 1024u)) {
+                    e.last_used_frame = cur_frame;
+                    if (!e.in_active_ro) {
+                        e.in_active_ro = true;
+                        ro_ssbo_indices_.push_back(ridx);
+                    }
+                    if (e.last_checked_frame != cur_frame) {
+                        refresh_ro_entry(e, ridx);
+                    }
+                    const uint32_t ret_s = (e.host_va[e.active_slot] != 0) ? e.active_slot : 0u;
+                    if (out_sz) *out_sz = avail;
+                    return e.host_va[ret_s] + off;
+                }
+            }
+        }
+    }
+
+    // Keep adjacent <= 64 KiB unsized GPU-written SSBOs (including tightly packed 0x40/0xC0 indirect-draw
+    // entries) strictly disjoint so gpu_written_ranges_ and shadow_words readbacks never cross-write.
+    // Explicitly sized GPU writes (e.g. Maxwell3D Transform Feedback target buffers) must never be truncated
+    // below their hardware-specified byte size; they unify overlapping sub-entries via contained_gw below.
+    if (is_written && !exact_size && !gpu_written_ssbo_indices_.empty()) {
+        RefreshAllGwRanges();
+        if (!all_gw_ranges_.empty() && ssbo_gva + want_sz > all_gw_min_g_ && ssbo_gva < all_gw_max_e_) {
+            size_t lo = 0, hi = all_gw_ranges_.size();
+            while (lo < hi) {
+                const size_t mid = (lo + hi) >> 1;
+                if (all_gw_ranges_[mid].prefix_max_end <= ssbo_gva) lo = mid + 1u;
+                else hi = mid;
+            }
+            for (size_t ri = lo; ri < all_gw_ranges_.size(); ++ri) {
+                const auto& r = all_gw_ranges_[ri];
+                if (r.gva >= ssbo_gva + want_sz) break;
+                if (r.end <= ssbo_gva) continue;
+                auto& e = ssbo_entries_[r.entry_idx];
+                if (!e.gpu_written || e.host_va[0] == 0) continue;
+                if (e.size <= 65536u && e.guest_va < ssbo_gva && ssbo_gva < e.guest_va + e.size) {
+                    const uint32_t new_sz = static_cast<uint32_t>(ssbo_gva - e.guest_va) & ~3u;
+                    if (new_sz >= 16u) {
+                        e.size = new_sz;
+                        if (e.shadow_words.size() > new_sz / 4u) {
+                            e.shadow_words.resize(new_sz / 4u);
+                            if (e.gpu_words.size() > new_sz / 4u) {
+                                e.gpu_words.resize(new_sz / 4u);
+                            }
+                            if (e.shadow_flags.size() > new_sz / 4u) {
+                                e.shadow_flags.resize(new_sz / 4u);
+                            }
+                        }
+                        MarkGpuWrittenDirty();
+                    }
+                } else if (want_sz <= 65536u && e.guest_va > ssbo_gva && e.guest_va < ssbo_gva + want_sz) {
+                    const uint32_t clamped = static_cast<uint32_t>(e.guest_va - ssbo_gva) & ~3u;
+                    if (clamped >= 16u) {
+                        want_sz = clamped;
+                    }
+                }
+            }
+        }
+    }
+
+    // When allocating a large (> 64 KiB) or explicitly sized GPU-written buffer that encloses existing
+    // smaller GPU-written entries, absorb them into the new unified slice (expanding exact_size spans to
+    // cover any overlapping entry tail so zero live GPU-written bytes are truncated).
+    std::vector<uint32_t> contained_gw;
+    if (is_written && (want_sz > 65536u || exact_size) && !gpu_written_ssbo_indices_.empty()) {
+        RefreshAllGwRanges();
+        if (exact_size) {
+            StorageSpan span{ssbo_gva, want_sz};
+            if (span.Expand(gpu_written_ssbo_indices_, ssbo_entries_) && span.bytes > want_sz) {
+                want_sz = (span.bytes <= max_ssbo_sz) ? span.bytes : max_ssbo_sz;
+            }
+        }
+        if (!all_gw_ranges_.empty() && ssbo_gva + want_sz > all_gw_min_g_ && ssbo_gva < all_gw_max_e_) {
+            // Expand want_sz across any tail-overlapping GW entries up to max_ssbo_sz (or clamp
+            // non-exact probed spans at the neighbor boundary if unifying would exceed max_ssbo_sz)
+            // so two GPU-written entries never overlap in guest VA space.
+            for (;;) {
+                const uint32_t prev_want = want_sz;
+                size_t lo = 0, hi = all_gw_ranges_.size();
+                while (lo < hi) {
+                    const size_t mid = (lo + hi) >> 1;
+                    if (all_gw_ranges_[mid].gva <= ssbo_gva) lo = mid + 1u;
+                    else hi = mid;
+                }
+                for (size_t ri = lo; ri < all_gw_ranges_.size(); ++ri) {
+                    const auto& r = all_gw_ranges_[ri];
+                    if (r.gva >= ssbo_gva + want_sz) break;
+                    const auto& o = ssbo_entries_[r.entry_idx];
+                    if (!o.gpu_written || o.host_va[0] == 0) continue;
+                    const uint64_t req = (o.guest_va - ssbo_gva) + o.size;
+                    if (req > want_sz) {
+                        if (req <= max_ssbo_sz) {
+                            want_sz = static_cast<uint32_t>(req);
+                        } else if (!exact_size && o.guest_va > ssbo_gva) {
+                            const uint32_t clamped = static_cast<uint32_t>(o.guest_va - ssbo_gva) & ~3u;
+                            if (clamped >= 256u) want_sz = clamped;
+                            break;
+                        }
+                    }
+                }
+                if (want_sz == prev_want) break;
+            }
+            size_t lo = 0, hi = all_gw_ranges_.size();
+            while (lo < hi) {
+                const size_t mid = (lo + hi) >> 1;
+                if (all_gw_ranges_[mid].gva <= ssbo_gva) lo = mid + 1u;
+                else hi = mid;
+            }
+            for (size_t ri = lo; ri < all_gw_ranges_.size(); ++ri) {
+                const auto& r = all_gw_ranges_[ri];
+                if (r.gva >= ssbo_gva + want_sz) break;
+                const uint32_t gidx = r.entry_idx;
+                const auto& o = ssbo_entries_[gidx];
+                if (!o.gpu_written || o.host_va[0] == 0) continue;
+                if (o.guest_va > ssbo_gva && o.guest_va < ssbo_gva + want_sz &&
+                    (exact_size || o.size <= 65536u || (o.guest_va - ssbo_gva) + o.size <= want_sz)) {
+                    contained_gw.push_back(gidx);
+                }
+            }
+        }
+        if (!contained_gw.empty()) {
+            CompleteSlotFence(cur_slot_ ^ 1u);
+            DrainCompletedSsboReadbacksForSlot(cur_slot_ ^ 1u, fastmem_base, translate_va, user,
+                                               nullptr, false, 0.0, 0ull, /*drain_ssbos=*/true);
+        }
+    }
+
+    // Not found: allocate persistent slice from coalescing free-list + LRU SsboArena.
+    if (!is_written) {
+        const uint64_t check_cpu = translate_va(ssbo_gva, user);
+        if (check_cpu < 0x100000ull || check_cpu >= 0x4000000000ull) {
+            return 0ull;
+        }
+    }
+    const uint32_t alloc_sz = (want_sz < 256u) ? 256u : want_sz;
+    const bool dbl_buf = (!is_written && want_sz < 2u * 1024u * 1024u);
+    const bool top_down = (!is_written && alloc_sz >= 32u * 1024u * 1024u);
+    const size_t live_entries = ssbo_entries_.size() - free_ssbo_entry_slots_.size();
+    // Byte pressure is handled at frame start and on allocation failure.
+    if (live_entries * 2u >= kSsboCacheBuckets - 128u) {
+        EvictColdRoSsbos(cur_frame, 16u * 1024u * 1024u);
+    }
+    void* cpu_ptr0 = nullptr; uint64_t hva0 = 0; size_t off0 = 0; uint32_t psz = 0;
+    if (!AllocSsboSlice(alloc_sz, cur_frame, &cpu_ptr0, &hva0, &off0, &psz, top_down)) {
+        const size_t need_bytes = dbl_buf ? (static_cast<size_t>(alloc_sz) * 2u + 512u)
+                                          : (static_cast<size_t>(alloc_sz) + 256u);
+        platform::Log("ssbo_pool: RESET used=%.1f MiB need=%.1f MiB cap=%.1f MiB entries=%zu (gva=0x%llx sz=%u)",
+                      static_cast<double>(ssbo_alloc_.UsedBytes()) / (1024.0 * 1024.0),
+                      static_cast<double>(need_bytes) / (1024.0 * 1024.0),
+                      static_cast<double>(ssbo_pool_.Capacity()) / (1024.0 * 1024.0),
+                      ssbo_entries_.size() - free_ssbo_entry_slots_.size(),
+                      static_cast<unsigned long long>(ssbo_gva), want_sz);
+        ResetSsboPoolSafe(fastmem_base, translate_va, user);
+        contained_gw.clear();
+        if (!AllocSsboSlice(alloc_sz, cur_frame, &cpu_ptr0, &hva0, &off0, &psz, top_down)) {
+            return 0ull;
+        }
+    }
+    void* cpu_ptr1 = cpu_ptr0; uint64_t hva1 = hva0; size_t off1 = off0; uint32_t psz1 = 0;
+    if (dbl_buf) {
+        if (!AllocSsboSlice(alloc_sz, cur_frame, &cpu_ptr1, &hva1, &off1, &psz1)) {
+            cpu_ptr1 = cpu_ptr0;
+            hva1 = hva0;
+            off1 = off0;
+        }
+    }
+    if (want_sz >= 2u * 1024u * 1024u) {
+        static uint32_t s_big_ssbo_logs = 0;
+        if (s_big_ssbo_logs < 16u) {
+            ++s_big_ssbo_logs;
+            platform::Log("ssbo_pool: alloc big gva=0x%llx sz=%.2f MiB wr=%d dbl=%d used=%.1f/%.1f MiB",
+                          static_cast<unsigned long long>(ssbo_gva),
+                          static_cast<double>(want_sz) / (1024.0 * 1024.0),
+                          is_written ? 1 : 0, (hva1 != hva0) ? 1 : 0,
+                          static_cast<double>(ssbo_alloc_.UsedBytes()) / (1024.0 * 1024.0),
+                          static_cast<double>(ssbo_pool_.Capacity()) / (1024.0 * 1024.0));
+        }
+    }
+    const uint32_t init_s = (hva1 != hva0) ? fslot : 0u;
+    void* active_cpu = (init_s == 0u) ? cpu_ptr0 : cpu_ptr1;
+    const uint32_t copied = copy_guest_pages(static_cast<uint8_t*>(active_cpu), ssbo_gva, want_sz);
+    if (copied < alloc_sz) {
+        std::memset(static_cast<uint8_t*>(active_cpu) + copied, 0, alloc_sz - copied);
+    }
+    if (cpu_ptr1 != cpu_ptr0) {
+        std::memcpy(init_s == 0u ? cpu_ptr1 : cpu_ptr0, active_cpu, alloc_sz);
+    }
+    ssbo_copy_bytes_ += copied;
+    if (copied == 0 && !is_written) {
+        ssbo_alloc_.Free(off0, psz);
+        if (hva1 != hva0) ssbo_alloc_.Free(off1, psz1);
+        return 0ull;
+    }
+    if (!contained_gw.empty()) {
+        uint8_t* pool_base = ssbo_pool_.MappedBase();
+        for (const uint32_t oidx : contained_gw) {
+            if (oidx >= ssbo_entries_.size()) continue;
+            const auto& o = ssbo_entries_[oidx];
+            if (!o.gpu_written || o.host_va[0] == 0) continue;
+            const uint64_t rel_off = o.guest_va - ssbo_gva;
+            const uint32_t copy_len = (rel_off + o.size <= want_sz) ? o.size : static_cast<uint32_t>(want_sz - rel_off);
+            std::memcpy(static_cast<uint8_t*>(active_cpu) + rel_off, pool_base + o.host_off[0], copy_len);
+            ssbo_relocs_.push_back({o.host_va[0], o.size, hva0 + rel_off, static_cast<uint32_t>(want_sz - rel_off)});
+        }
+    }
+    PersistentSsboEntry ne{};
+    ne.guest_va = ssbo_gva;
+    ne.host_va[0] = hva0; ne.host_off[0] = off0;
+    if (hva1 != hva0) {
+        ne.host_va[1] = hva1; ne.host_off[1] = off1;
+    }
+    ne.size = want_sz;
+    ne.pool_sz = psz;
+    ne.last_upload_frame[init_s] = cur_frame;
+    if (hva1 != hva0) ne.last_upload_frame[init_s ^ 1u] = cur_frame;
+    ne.last_checked_frame = cur_frame;
+    ne.last_used_frame = cur_frame;
+    ne.active_slot = static_cast<uint8_t>(init_s);
+    ne.gpu_written = is_written;
+    ne.xfb_only = (is_written && is_xfb);
+    ne.in_active_ro = !is_written;
+    if (is_written) {
+        ne.last_gpu_write_frame = cur_frame;
+        ne.last_presync_frame = cur_frame;
+    }
+    if (is_written && want_sz >= 4u) {
+        if (ne.UsesLargeShadow()) {
+            ne.EnsureLargeShadowPage(0u, static_cast<const uint8_t*>(active_cpu));
+        } else if (copied >= 4u) {
+            const uint32_t nw = ((copied < want_sz) ? copied : want_sz) / 4u;
+            ne.shadow_words.resize(nw);
+            std::memcpy(ne.shadow_words.data(), active_cpu, nw * 4u);
+            ne.gpu_words = ne.shadow_words;
+            ne.shadow_flags.assign(nw, 0u);
+        }
+        if (!contained_gw.empty()) {
+            for (const uint32_t oidx : contained_gw) {
+                if (oidx >= ssbo_entries_.size()) continue;
+                const auto& o = ssbo_entries_[oidx];
+                if (!o.gpu_written || o.host_va[0] == 0) continue;
+                if (!o.xfb_only) ne.xfb_only = false;
+                const uint64_t rel_off = o.guest_va - ssbo_gva;
+                AbsorbSsboShadowInto(ne, rel_off, o, static_cast<const uint8_t*>(active_cpu));
+            }
+        }
+    }
+    const uint32_t new_idx = AllocSsboEntrySlot(std::move(ne));
+    if (!is_written) {
+        ro_ssbo_indices_.push_back(new_idx);
+        if (want_sz >= 4u * 1024u * 1024u) {
+            large_ro_ssbo_indices_.push_back(new_idx);
+        }
+    } else {
+        gpu_written_ssbo_indices_.push_back(new_idx);
+        if (contained_gw.empty() && !all_gw_ranges_dirty_) {
+            InsertGwRangeIncremental(new_idx);
+            gpu_written_dirty_ = true;
+        } else {
+            MarkGpuWrittenDirty();
+        }
+    }
+    if (!contained_gw.empty()) {
+        for (const uint32_t oidx : contained_gw) {
+            if (oidx >= ssbo_entries_.size() || oidx == new_idx) continue;
+            auto& o = ssbo_entries_[oidx];
+            if (!o.gpu_written || o.host_va[0] == 0) continue;
+            const uint64_t rel_off = o.guest_va - ssbo_gva;
+            for (auto& p : pending_cpu_ssbo_patches_) {
+                if (p.host_off >= o.host_off[0] && p.host_off < o.host_off[0] + o.size) {
+                    const size_t rel = static_cast<size_t>(rel_off) + (p.host_off - o.host_off[0]);
+                    p.host_off = off0 + rel;
+                    p.entry_idx = new_idx;
+                    p.word_idx = static_cast<uint32_t>(rel >> 2);
+                }
+            }
+            if (o.pool_sz > 0u) {
+                retired_ssbo_slices_.push_back({o.host_off[0], o.pool_sz, cur_frame});
+                if (o.host_va[1] != 0) retired_ssbo_slices_.push_back({o.host_off[1], o.pool_sz, cur_frame});
+            }
+            o = {};
+            free_ssbo_entry_slots_.push_back(oidx);
+        }
+        size_t w = 0;
+        for (size_t i = 0; i < gpu_written_ssbo_indices_.size(); ++i) {
+            const uint32_t gi = gpu_written_ssbo_indices_[i];
+            if (gi < ssbo_entries_.size() && ssbo_entries_[gi].guest_va != 0 && ssbo_entries_[gi].gpu_written) {
+                gpu_written_ssbo_indices_[w++] = gi;
+            }
+        }
+        gpu_written_ssbo_indices_.resize(w);
+        RebuildSsboHash();
+        if (++ssbo_pool_epoch_ == 0u) ssbo_pool_epoch_ = 1u;
+        if (++desc_cache_epoch_ == 0u) desc_cache_epoch_ = 1u;
+        static uint32_t s_abs_gw_logs = 0;
+        if (s_abs_gw_logs < 16u) {
+            ++s_abs_gw_logs;
+            platform::Log("ssbo_pool: new gw gva=0x%llx sz=%u absorbed %zu sub-entries",
+                          static_cast<unsigned long long>(ssbo_gva), want_sz, contained_gw.size());
+        }
+    } else {
+        slot = static_cast<size_t>(h) & (kSsboCacheBuckets - 1u);
+        while (ssbo_hash_[slot] >= 0) slot = (slot + 1u) & (kSsboCacheBuckets - 1u);
+        ssbo_hash_[slot] = static_cast<int32_t>(new_idx);
+    }
+    if (is_written) {
+        EvictContainedRoSsbos(ssbo_gva, want_sz, hva0, cur_frame, new_idx);
+    }
+    if (out_sz) *out_sz = want_sz;
+    return ssbo_entries_[new_idx].host_va[init_s];
+}
+
+void ParallelRecorder::InsertGwRangeIncremental(uint32_t gidx) {
+    if (all_gw_ranges_dirty_ || gidx >= ssbo_entries_.size()) return;
+    const auto& se = ssbo_entries_[gidx];
+    if (!se.gpu_written || se.host_va[0] == 0 || se.size == 0) return;
+    const GpuSsboRange nr{se.guest_va, se.guest_va + se.size, se.host_va[0], gidx, 0ull, se.xfb_only};
+    auto it = std::lower_bound(all_gw_ranges_.begin(), all_gw_ranges_.end(), nr.gva,
+                               [](const GpuSsboRange& r, uint64_t g) { return r.gva < g; });
+    const size_t pos = static_cast<size_t>(it - all_gw_ranges_.begin());
+    all_gw_ranges_.insert(it, nr);
+    all_gw_min_g_ = all_gw_ranges_.front().gva;
+    uint64_t run_max = (pos > 0u) ? all_gw_ranges_[pos - 1u].prefix_max_end : 0ull;
+    for (size_t i = pos; i < all_gw_ranges_.size(); ++i) {
+        if (all_gw_ranges_[i].end > run_max) run_max = all_gw_ranges_[i].end;
+        if (all_gw_ranges_[i].prefix_max_end == run_max && i > pos) break;
+        all_gw_ranges_[i].prefix_max_end = run_max;
+    }
+    if (nr.end > all_gw_max_e_) all_gw_max_e_ = nr.end;
+}
+
+void ParallelRecorder::RefreshAllGwRanges() {
+    if (!all_gw_ranges_dirty_) return;
+    all_gw_ranges_.clear();
+    all_gw_ranges_.reserve(gpu_written_ssbo_indices_.size());
+    for (const uint32_t gidx : gpu_written_ssbo_indices_) {
+        if (gidx >= ssbo_entries_.size()) continue;
+        const auto& se = ssbo_entries_[gidx];
+        if (se.gpu_written && se.host_va[0] != 0 && se.size > 0) {
+            all_gw_ranges_.push_back({se.guest_va, se.guest_va + se.size, se.host_va[0], gidx, 0ull, se.xfb_only});
+        }
+    }
+    std::sort(all_gw_ranges_.begin(), all_gw_ranges_.end(),
+              [](const GpuSsboRange& a, const GpuSsboRange& b) { return a.gva < b.gva; });
+    all_gw_min_g_ = all_gw_ranges_.empty() ? 0ull : all_gw_ranges_.front().gva;
+    all_gw_max_e_ = 0ull;
+    for (auto& r : all_gw_ranges_) {
+        if (r.end > all_gw_max_e_) all_gw_max_e_ = r.end;
+        r.prefix_max_end = all_gw_max_e_;
+    }
+    all_gw_ranges_dirty_ = false;
+}
+
+void ParallelRecorder::RefreshGpuWrittenRanges() {
+    const uint32_t cf = static_cast<uint32_t>(wsi_frames_presented_ + 1ull);
+    const bool reactivated = gw_small_reactivated_.exchange(false, std::memory_order_relaxed);
+    if (!gpu_written_dirty_ && !reactivated &&
+        (gpu_written_frame_ == cf || cf <= gpu_written_valid_until_)) {
+        gpu_written_frame_ = cf;
+        return;
+    }
+    RefreshAllGwRanges();
+    gpu_written_ranges_.clear();
+    gpu_written_ranges_.reserve(all_gw_ranges_.size());
+    uint32_t min_valid_until = UINT32_MAX;
+    for (const auto& r : all_gw_ranges_) {
+        auto& se = ssbo_entries_[r.entry_idx];
+        const bool keep = (se.size >= 4096u) || (se.last_used_frame + 16u >= cf);
+        se.in_gw_range = keep;
+        if (keep) {
+            gpu_written_ranges_.push_back(r);
+            if (se.size < 4096u) {
+                const uint32_t exp_frame = (se.last_used_frame <= UINT32_MAX - 16u)
+                                               ? (se.last_used_frame + 16u)
+                                               : UINT32_MAX;
+                if (exp_frame < min_valid_until) min_valid_until = exp_frame;
+            }
+        }
+    }
+    gpu_written_min_g_ = gpu_written_ranges_.empty() ? 0ull : gpu_written_ranges_.front().gva;
+    gpu_written_max_e_ = 0ull;
+    std::memset(gpu_written_bloom_, 0, sizeof(gpu_written_bloom_));
+    gpu_written_bloom_all_ = false;
+    uint32_t bloom_pages = 0;
+    for (auto& r : gpu_written_ranges_) {
+        if (r.end > gpu_written_max_e_) gpu_written_max_e_ = r.end;
+        r.prefix_max_end = gpu_written_max_e_;
+        if (!gpu_written_bloom_all_) {
+            for (uint64_t pg = r.gva & ~0xFFFFull; pg < r.end; pg += 0x10000ull) {
+                GwBloomInsert(gpu_written_bloom_, pg);
+                if (++bloom_pages > 16384u) {
+                    gpu_written_bloom_all_ = true;
+                    break;
+                }
+            }
+        }
+    }
+    gpu_written_frame_ = cf;
+    gpu_written_valid_until_ = min_valid_until;
+    gpu_written_dirty_ = false;
+}
+
+void ParallelRecorder::DrainCompletedSsboReadbacksForSlot(uint32_t slot,
+                                                          const uint8_t* fastmem_base,
+                                                          uint64_t (*translate_va)(uint64_t gpu_va, void* user),
+                                                          void* user,
+                                                          TranslateSpanWorkerFn translate_span_ts,
+                                                          bool prof_log,
+                                                          double fence_ms,
+                                                          uint64_t guest_now_ns,
+                                                          bool drain_ssbos,
+                                                          bool concurrent_guest) {
+    if (!initialized_ || !fastmem_base || !translate_va || slot >= kFramesInFlight) return;
+    std::lock_guard<std::mutex> drain_lk(ssbo_drain_mtx_);
+    // A storage enlargement can drain the previous slot during compute
+    // resolution. Invalidate provisional geometry reads before mutating RAM.
+    readback_revision_.fetch_add(1, std::memory_order_release);
+    const uint64_t trb0 = prof_log ? platform::NowNs() : 0ull;
+    uint8_t* fastmem_mut = const_cast<uint8_t*>(fastmem_base);
+    // A completed writeback changes the guest's next index/vertex view.
+    // The sealed dirty table remains visible as the next frame's predecessor.
+    auto* written = use_dirty_ring_ ? dirty_ring_[cur_dirty_ring_idx_] : guest_dirty_pages_;
+    if (copy_readback_.MappedBase() != nullptr) {
+        for (const auto& cr : pending_copy_readback_[slot]) {
+            const uint8_t* src = copy_readback_.MappedBase() + cr.buf_off;
+            for (uint32_t y = 0; y < cr.rows; ++y, src += cr.row_bytes) {
+                const uint64_t row_gva = cr.guest_va + static_cast<uint64_t>(y) * cr.pitch;
+                uint32_t done = 0u;
+                while (done < cr.row_bytes) {
+                    uint64_t contig = 0ull;
+                    uint64_t c = 0ull;
+                    if (translate_span_ts != nullptr) {
+                        c = translate_span_ts(row_gva + done, &contig, 0u, user);
+                    } else {
+                        c = translate_va(row_gva + done, user);
+                        contig = 0x1000ull - ((row_gva + done) & 0xFFFull);
+                    }
+                    const uint32_t rem = cr.row_bytes - done;
+                    const uint32_t chunk = (contig > 0ull && contig < rem) ? static_cast<uint32_t>(contig) : rem;
+                    if (c >= 0x100000ull && c < 0x4000000000ull) {
+                        std::memcpy(fastmem_mut + c, src + done, chunk);
+                        cpu::MarkGuestDirtyPages(written, c, chunk);
+                    }
+                    done += (chunk > 0u) ? chunk : rem;
+                }
+            }
+        }
+    }
+    pending_copy_readback_[slot].clear();
+    if (!pending_occ_queries_[slot].empty()) {
+        const uint64_t ts_ns = (guest_now_ns != 0ull) ? guest_now_ns : platform::NowNs();
+        const uint8_t* occ_base = occ_readback_buf_.MappedBase();
+        const uint64_t* occ_pairs = (occ_base != nullptr)
+            ? reinterpret_cast<const uint64_t*>(occ_base + static_cast<size_t>(slot) * kOccReadbackSlotBytes)
+            : nullptr;
+        uint32_t occ_nz = 0u, occ_z = 0u, occ_qslots = 0u, occ_fb = 0u;
+        for (const auto& q : pending_occ_queries_[slot]) {
+            uint64_t total = 0ull;
+            if (q.overflow) {
+                total = q.span_count;
+                ++occ_fb;
+            } else if (q.slot_count > 0u && occ_pairs != nullptr) {
+                occ_qslots += q.slot_count;
+                bool any_unavail = false;
+                for (uint32_t k = 0u; k < q.slot_count; ++k) {
+                    const uint32_t qs = q.first_slot + k;
+                    if (qs >= kMaxOccQueries || occ_qslot_valid_[slot][qs] == 0u ||
+                        occ_pairs[qs * 2u + 1u] == 0ull) {
+                        any_unavail = true;
+                        total += 1ull;
+                    } else {
+                        total += occ_pairs[qs * 2u];
+                    }
+                }
+                if (any_unavail) {
+                    ++occ_fb;
+                }
+            }
+            if (total > 0ull) ++occ_nz;
+            else ++occ_z;
+            const uint64_t c = translate_va(q.guest_va, user);
+            if (c >= 0x100000ull && c < 0x4000000000ull) {
+                cpu::MarkGuestDirtyPages(written, c, q.long_report ? 16u : 4u);
+                if (q.long_report) {
+                    const uint64_t rep[2] = {total, ts_ns};
+                    std::memcpy(fastmem_mut + c, rep, sizeof(rep));
+                } else {
+                    const uint32_t v32 = static_cast<uint32_t>(total);
+                    std::memcpy(fastmem_mut + c, &v32, sizeof(v32));
+                }
+            }
+        }
+        if (prof_log) {
+            platform::Log("PROF_LIVE_OCC f=%llu: queries=%zu qslots=%u nonzero=%u zero=%u fallback=%u",
+                          static_cast<unsigned long long>(wsi_frames_presented_),
+                          pending_occ_queries_[slot].size(), occ_qslots, occ_nz, occ_z, occ_fb);
+        }
+        pending_occ_queries_[slot].clear();
+    }
+    if (!drain_ssbos) {
+        return;
+    }
+    const auto& rb_list = pending_ssbo_readback_[slot];
+    if (rb_list.empty()) {
+        ssbo_hash_meta_[slot].clear();
+        ssbo_hash_job_count_[slot] = 0u;
+        last_rb_hash_skipped_blocks_ = 0u;
+        last_rb_hash_checked_blocks_ = 0u;
+        if (prof_log) {
+            platform::Log("PROF_LIVE_SLOT: fence=%.2f ms rb=0.00 ms (n=0 kb=0 dirty_e=0 dirty_w=0) gw_ranges=%zu bloom_all=%d",
+                          fence_ms, gpu_written_ranges_.size(), gpu_written_bloom_all_ ? 1 : 0);
+        }
+        return;
+    }
+    const uint8_t* pool_base = ssbo_pool_.MappedBase();
+    const size_t n_rb = rb_list.size();
+    const bool use_gpu_hash = (ssbo_hash_job_count_[slot] > 0u &&
+                               ssbo_hash_meta_[slot].size() == n_rb &&
+                               ssbo_hash_buf_.MappedBase() != nullptr);
+    const uint32_t* hash_digests = use_gpu_hash
+        ? reinterpret_cast<const uint32_t*>(ssbo_hash_buf_.MappedBase() +
+                                            static_cast<size_t>(slot) * kSsboHashSlotBytes + kSsboHashOutBase)
+        : nullptr;
+    uint64_t total_words = 0;
+    uint64_t dirty_chunk_words = 0;
+    uint64_t checked_blocks = 0;
+    uint64_t skipped_blocks = 0;
+    rb_chunks_.clear();
+    constexpr uint32_t kRbChunkWords = 8192u; // 32 KiB chunks aligned to 64B shadow_flags lines
+    for (uint32_t rpos = 0; rpos < static_cast<uint32_t>(n_rb); ++rpos) {
+        const uint32_t idx = rb_list[rpos];
+        if (idx >= ssbo_entries_.size()) continue;
+        auto& e = ssbo_entries_[idx];
+        if (!e.gpu_written || e.host_va[0] == 0) continue;
+        if (e.UsesLargeShadow()) {
+            if (!e.large_shadow || e.large_shadow->pages.empty()) continue;
+            const auto& pages = e.large_shadow->pages;
+            const uint32_t npages = static_cast<uint32_t>(pages.size());
+            bool hash_ok = false;
+            uint32_t first_job = 0u;
+            if (use_gpu_hash) {
+                const auto& hm = ssbo_hash_meta_[slot][rpos];
+                if (hm.entry_idx == idx && hm.host_off == e.host_off[0] &&
+                    hm.word_count == UINT32_MAX && hm.block_count == npages &&
+                    hm.first_job + hm.block_count <= ssbo_hash_job_count_[slot]) {
+                    hash_ok = true;
+                    first_job = hm.first_job;
+                }
+            }
+            for (uint32_t pi = 0u; pi < npages; ++pi) {
+                const auto* pg = pages[pi].get();
+                if (!pg || pg->word_count == 0u) continue;
+                total_words += pg->word_count;
+                uint32_t job_i = UINT32_MAX;
+                if (hash_ok) {
+                    job_i = first_job + pi;
+                    const uint32_t* gh = hash_digests + static_cast<size_t>(job_i) * 4u;
+                    ++checked_blocks;
+                    const auto& bh = pg->block_hash;
+                    if (bh.valid && bh.h[0] == gh[0] && bh.h[1] == gh[1] &&
+                        bh.h[2] == gh[2] && bh.h[3] == gh[3]) {
+                        ++skipped_blocks;
+                        continue;
+                    }
+                }
+                rb_chunks_.push_back({idx, rpos, pg->page_idx << kSsboHashBlockShift, pg->word_count, job_i});
+                dirty_chunk_words += pg->word_count;
+            }
+            continue;
+        }
+        if (e.shadow_words.empty()) continue;
+        const uint32_t nwords = static_cast<uint32_t>(e.shadow_words.size());
+        if (e.gpu_words.size() != nwords) {
+            e.gpu_words = e.shadow_words;
+            e.block_hashes.clear();
+        }
+        if (e.shadow_flags.size() < nwords) e.shadow_flags.resize(nwords, 0u);
+        total_words += nwords;
+        if (use_gpu_hash) {
+            const auto& hm = ssbo_hash_meta_[slot][rpos];
+            if (hm.entry_idx == idx && hm.host_off == e.host_off[0] &&
+                hm.word_count == nwords && hm.block_count > 0u &&
+                hm.first_job + hm.block_count <= ssbo_hash_job_count_[slot]) {
+                if (e.block_hashes.size() != hm.block_count) {
+                    e.block_hashes.assign(hm.block_count, SsboBlockDigest{});
+                }
+                for (uint32_t b = 0u; b < hm.block_count; ++b) {
+                    const uint32_t job_i = hm.first_job + b;
+                    const uint32_t* gh = hash_digests + static_cast<size_t>(job_i) * 4u;
+                    ++checked_blocks;
+                    const auto& bh = e.block_hashes[b];
+                    if (bh.valid && bh.h[0] == gh[0] && bh.h[1] == gh[1] &&
+                        bh.h[2] == gh[2] && bh.h[3] == gh[3]) {
+                        ++skipped_blocks;
+                        continue;
+                    }
+                    const uint32_t off = b << kSsboHashBlockShift;
+                    const uint32_t cnt = (nwords - off < kSsboHashBlockWords) ? (nwords - off) : kSsboHashBlockWords;
+                    rb_chunks_.push_back({idx, rpos, off, cnt, job_i});
+                    dirty_chunk_words += cnt;
+                }
+                continue;
+            }
+        }
+        if (!e.block_hashes.empty()) e.block_hashes.clear();
+        for (uint32_t off = 0; off < nwords; off += kRbChunkWords) {
+            const uint32_t cnt = (nwords - off < kRbChunkWords) ? (nwords - off) : kRbChunkWords;
+            rb_chunks_.push_back({idx, rpos, off, cnt, UINT32_MAX});
+            dirty_chunk_words += cnt;
+        }
+    }
+    last_rb_hash_checked_blocks_ = checked_blocks;
+    last_rb_hash_skipped_blocks_ = skipped_blocks;
+    std::vector<uint8_t> prof_dirty_flags;
+    if (prof_log) prof_dirty_flags.assign(n_rb, 0u);
+    std::atomic<uint32_t> prof_dirty_w{0};
+
+    const uint32_t cur_frame = static_cast<uint32_t>(wsi_frames_presented_ + 1ull);
+    const uint64_t tlb_ep_rb = cur_tlb_epoch_;
+    auto process_chunk = [&](const RbChunk& ch, uint32_t wid, bool use_ts) {
+        auto& e = ssbo_entries_[ch.entry_idx];
+        const uint32_t* host_w = reinterpret_cast<const uint32_t*>(pool_base + e.host_off[0]) + ch.word_off;
+        uint32_t* gpu_w = nullptr;
+        uint32_t* shad_w = nullptr;
+        uint8_t* flags_w = nullptr;
+        LargeSsboPageShadow* lpg = nullptr;
+        if (e.UsesLargeShadow()) {
+            lpg = e.large_shadow ? e.large_shadow->FindPage(ch.word_off >> kSsboHashBlockShift) : nullptr;
+            if (!lpg || ch.word_cnt > lpg->word_count) return;
+            gpu_w = lpg->gpu_words;
+            shad_w = lpg->shadow_words;
+            flags_w = lpg->shadow_flags;
+        } else {
+            gpu_w = e.gpu_words.data() + ch.word_off;
+            shad_w = e.shadow_words.data() + ch.word_off;
+            flags_w = e.shadow_flags.data() + ch.word_off;
+        }
+        const uint64_t chunk_base_gva = e.guest_va + static_cast<uint64_t>(ch.word_off) * 4ull;
+        const bool active_this_frame = (e.last_used_frame >= cur_frame);
+        uint64_t span_gva = 0;
+        uint64_t span_end = 0;
+        uint64_t span_cpu = 0;
+        if (tlb_ep_rb != 0ull && e.cached_tlb_epoch == tlb_ep_rb &&
+            e.cached_cpu_va >= 0x100000ull && e.cached_cpu_va < 0x4000000000ull &&
+            e.cached_contig >= 4ull) {
+            span_gva = e.guest_va;
+            span_end = e.guest_va + e.cached_contig;
+            span_cpu = e.cached_cpu_va;
+        }
+        uint32_t dirty_w_local = 0;
+        uint64_t marked_page = UINT64_MAX;
+        auto ensure_span = [&](uint64_t gva, uint32_t len) {
+            if (gva >= span_gva && gva + len <= span_end) return;
+            if (use_ts) {
+                uint64_t contig = 0;
+                const uint64_t c = translate_span_ts(gva, &contig, wid, user);
+                if (c >= 0x100000ull && c < 0x4000000000ull && contig >= 4ull) {
+                    span_gva = gva;
+                    span_end = gva + contig;
+                    span_cpu = c;
+                } else {
+                    span_gva = gva;
+                    span_end = (gva & ~0xFFFull) + 0x1000ull;
+                    span_cpu = 0ull;
+                }
+            } else {
+                const uint64_t pg_gva = gva & ~0xFFFull;
+                const uint64_t c = translate_va(pg_gva, user);
+                span_gva = pg_gva;
+                span_end = pg_gva + 0x1000ull;
+                span_cpu = (c >= 0x100000ull && c < 0x4000000000ull) ? (c & ~0xFFFull) : 0ull;
+            }
+        };
+        auto process_word = [&](uint32_t lw) {
+            const uint32_t val = host_w[lw];
+            const bool force_dma = (flags_w[lw] & kSsboWordForceDmaReadback) != 0u;
+            flags_w[lw] |= kSsboWordGpuWrote;
+            gpu_w[lw] = val;
+            const bool cpu_wrote = (flags_w[lw] & kSsboWordCpuWrote) != 0u;
+            const bool cpu_zero = (flags_w[lw] & kSsboWordCpuZeroReset) != 0u;
+            flags_w[lw] &= static_cast<uint8_t>(
+                ~(kSsboWordCpuWrote | kSsboWordCpuZeroReset | kSsboWordForceDmaReadback));
+            if (force_dma || (!cpu_wrote && (!cpu_zero || active_this_frame))) {
+                const uint64_t gva = chunk_base_gva + static_cast<uint64_t>(lw) * 4ull;
+                ensure_span(gva, 4u);
+                if (span_cpu != 0ull) {
+                    const uint64_t address = span_cpu + (gva - span_gva);
+                    if (force_dma) {
+                        ++dirty_w_local;
+                        shad_w[lw] = val;
+                        std::memcpy(fastmem_mut + address, &val, 4);
+                        const uint64_t page = address >> cpu::kDirtyPageShift;
+                        if (page != marked_page) {
+                            cpu::MarkGuestGpuReadbackPages(written, address, 4);
+                            marked_page = page;
+                        }
+                    } else if (concurrent_guest && (address & 3ull) == 0ull) {
+                        // Atomic CAS avoids any TOCTOU clobber if Guest CPU Frame N+1 modifies
+                        // this guest word concurrently while Frame N-1's passive SSBO drains post-wake.
+                        uint32_t expected = shad_w[lw];
+                        if (__atomic_compare_exchange_n(reinterpret_cast<uint32_t*>(fastmem_mut + address),
+                                                        &expected, val, false,
+                                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+                            ++dirty_w_local;
+                            shad_w[lw] = val;
+                            const uint64_t page = address >> cpu::kDirtyPageShift;
+                            if (page != marked_page) {
+                                cpu::MarkGuestGpuReadbackPages(written, address, 4);
+                                marked_page = page;
+                            }
+                        }
+                    } else {
+                        uint32_t cur_guest = 0;
+                        std::memcpy(&cur_guest, fastmem_mut + address, 4);
+                        if (cur_guest == shad_w[lw]) {
+                            ++dirty_w_local;
+                            shad_w[lw] = val;
+                            std::memcpy(fastmem_mut + address, &val, 4);
+                            const uint64_t page = address >> cpu::kDirtyPageShift;
+                            if (page != marked_page) {
+                                cpu::MarkGuestGpuReadbackPages(written, address, 4);
+                                marked_page = page;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        // Diff post-GPU ssbo_pool_ against exact pre-GPU state (gpu_words): only words actually modified
+        // by this completed frame's GPU work are candidates for readback, and Guest CPU non-zero writes
+        // or freed/reused VA regions are never clobbered.
+        uint32_t wi = 0;
+#ifdef __AVX2__
+        auto process_vec8 = [&](uint32_t base, __m256i hv, unsigned diff_mask) {
+            if (diff_mask == 0xFFu) {
+                uint64_t f8 = 0;
+                std::memcpy(&f8, flags_w + base, 8);
+                const bool all_force = ((f8 & 0x0808080808080808ull) == 0x0808080808080808ull);
+                const bool any_force = ((f8 & 0x0808080808080808ull) != 0ull);
+                if (all_force || (!concurrent_guest && !any_force && (f8 & 0x0606060606060606ull) == 0ull)) {
+                    const uint64_t gva0 = chunk_base_gva + static_cast<uint64_t>(base) * 4ull;
+                    ensure_span(gva0, 32u);
+                    if (span_cpu != 0ull && gva0 >= span_gva && gva0 + 32ull <= span_end) {
+                        const uint64_t addr0 = span_cpu + (gva0 - span_gva);
+                        bool ok_write = all_force;
+                        if (!ok_write) {
+                            const __m256i gv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(fastmem_mut + addr0));
+                            const __m256i sv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(shad_w + base));
+                            const unsigned eq = static_cast<unsigned>(
+                                _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(gv, sv))));
+                            ok_write = (eq == 0xFFu);
+                        }
+                        if (ok_write) {
+                            _mm256_storeu_si256(reinterpret_cast<__m256i*>(gpu_w + base), hv);
+                            _mm256_storeu_si256(reinterpret_cast<__m256i*>(shad_w + base), hv);
+                            _mm256_storeu_si256(reinterpret_cast<__m256i*>(fastmem_mut + addr0), hv);
+                            f8 = (f8 & ~0x0E0E0E0E0E0E0E0Eull) | 0x0101010101010101ull;
+                            std::memcpy(flags_w + base, &f8, 8);
+                            dirty_w_local += 8u;
+                            const uint64_t p0 = addr0 >> cpu::kDirtyPageShift;
+                            const uint64_t p1 = (addr0 + 31ull) >> cpu::kDirtyPageShift;
+                            if (p0 != marked_page || p1 != marked_page) {
+                                cpu::MarkGuestGpuReadbackPages(written, addr0, 32u);
+                                marked_page = p1;
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+            for (unsigned m = diff_mask; m; m &= m - 1u) {
+                process_word(base + static_cast<uint32_t>(__builtin_ctz(m)));
+            }
+        };
+        auto flags8_force_mask = [](uint64_t f8) -> unsigned {
+            if ((f8 & 0x0808080808080808ull) == 0ull) return 0u;
+            if ((f8 & 0x0808080808080808ull) == 0x0808080808080808ull) return 0xFFu;
+            unsigned m = 0u;
+            for (unsigned b = 0; b < 8u; ++b) {
+                if (((f8 >> (b * 8u)) & kSsboWordForceDmaReadback) != 0u) m |= (1u << b);
+            }
+            return m;
+        };
+        for (; ch.word_cnt - wi >= 16u; wi += 16u) {
+            if (wi + 64u < ch.word_cnt) {
+                _mm_prefetch(reinterpret_cast<const char*>(host_w + wi + 64u), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(gpu_w + wi + 64u), _MM_HINT_T0);
+            }
+            uint64_t f0 = 0, f1 = 0;
+            std::memcpy(&f0, flags_w + wi, 8);
+            std::memcpy(&f1, flags_w + wi + 8u, 8);
+            const bool any_force = (((f0 | f1) & 0x0808080808080808ull) != 0ull);
+            const __m256i a0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(host_w + wi));
+            const __m256i b0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(gpu_w + wi));
+            const __m256i a1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(host_w + wi + 8u));
+            const __m256i b1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(gpu_w + wi + 8u));
+            const __m256i x01 = _mm256_or_si256(_mm256_xor_si256(a0, b0), _mm256_xor_si256(a1, b1));
+            if (!any_force && _mm256_testz_si256(x01, x01)) continue;
+            const unsigned d0 = (255u ^ static_cast<unsigned>(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(a0, b0))))) |
+                                (any_force ? flags8_force_mask(f0) : 0u);
+            const unsigned d1 = (255u ^ static_cast<unsigned>(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(a1, b1))))) |
+                                (any_force ? flags8_force_mask(f1) : 0u);
+            if (d0 != 0u) process_vec8(wi, a0, d0);
+            if (d1 != 0u) process_vec8(wi + 8u, a1, d1);
+        }
+#endif
+        for (; wi < ch.word_cnt; ++wi) {
+            if (host_w[wi] != gpu_w[wi] || (flags_w[wi] & kSsboWordForceDmaReadback) != 0u) {
+                process_word(wi);
+            }
+        }
+        if (ch.hash_job_idx != UINT32_MAX && hash_digests != nullptr) {
+            const uint32_t* gh = hash_digests + static_cast<size_t>(ch.hash_job_idx) * 4u;
+            if (lpg != nullptr) {
+                lpg->block_hash.h[0] = gh[0];
+                lpg->block_hash.h[1] = gh[1];
+                lpg->block_hash.h[2] = gh[2];
+                lpg->block_hash.h[3] = gh[3];
+                lpg->block_hash.valid = true;
+            } else {
+                const uint32_t blk = ch.word_off >> kSsboHashBlockShift;
+                if (blk < e.block_hashes.size()) {
+                    auto& bh = e.block_hashes[blk];
+                    bh.h[0] = gh[0];
+                    bh.h[1] = gh[1];
+                    bh.h[2] = gh[2];
+                    bh.h[3] = gh[3];
+                    bh.valid = true;
+                }
+            }
+        }
+        if (prof_log && dirty_w_local > 0u) {
+            __atomic_store_n(&prof_dirty_flags[ch.rb_pos], 1u, __ATOMIC_RELAXED);
+            prof_dirty_w.fetch_add(dirty_w_local, std::memory_order_relaxed);
+        }
+    };
+
+    const uint32_t n_chunks = static_cast<uint32_t>(rb_chunks_.size());
+    if (dirty_chunk_words >= 4096ull && n_chunks >= 2u && translate_span_ts != nullptr) {
+        struct RbCtx {
+            const RbChunk* chunks;
+            uint32_t count;
+            uint32_t batch;
+            std::atomic<uint32_t> next{0};
+            decltype(&process_chunk) fn;
+        } rctx{rb_chunks_.data(), n_chunks, (n_chunks >= 64u) ? 16u : 1u, {0}, &process_chunk};
+        RunParallelFor(
+            16u,
+            [](uint32_t /*begin*/, uint32_t /*end*/, uint32_t wid, void* u) {
+                auto* c = static_cast<RbCtx*>(u);
+                const uint32_t w = wid & 3u;
+                const uint32_t bsz = c->batch;
+                for (;;) {
+                    const uint32_t c0 = c->next.fetch_add(bsz, std::memory_order_relaxed);
+                    if (c0 >= c->count) break;
+                    const uint32_t c1 = (c0 + bsz < c->count) ? (c0 + bsz) : c->count;
+                    for (uint32_t ci = c0; ci < c1; ++ci) {
+                        (*c->fn)(c->chunks[ci], w, true);
+                    }
+                }
+            },
+            &rctx);
+    } else {
+        for (const auto& ch : rb_chunks_) {
+            process_chunk(ch, 0u, false);
+        }
+    }
+    if (prof_log) {
+        uint32_t dirty_e = 0u;
+        for (uint8_t f : prof_dirty_flags) dirty_e += f;
+        const double rb_ms = static_cast<double>(platform::NowNs() - trb0) / 1e6;
+        platform::Log("PROF_LIVE_SLOT: fence=%.2f ms rb=%.2f ms (n=%zu kb=%llu dirty_e=%u dirty_w=%u hash_skip=%llu/%llu) gw_ranges=%zu bloom_all=%d",
+                      fence_ms, rb_ms, n_rb,
+                      static_cast<unsigned long long>((total_words * 4ull) >> 10),
+                      dirty_e,
+                      prof_dirty_w.load(std::memory_order_relaxed),
+                      static_cast<unsigned long long>(skipped_blocks),
+                      static_cast<unsigned long long>(checked_blocks),
+                      gpu_written_ranges_.size(), gpu_written_bloom_all_ ? 1 : 0);
+    }
+    pending_ssbo_readback_[slot].clear();
+    ssbo_hash_meta_[slot].clear();
+    ssbo_hash_job_count_[slot] = 0u;
+}
+
+void ParallelRecorder::DrainCompletedSsboReadbacks(const uint8_t* fastmem_base,
+                                                   uint64_t (*translate_va)(uint64_t gpu_va, void* user),
+                                                   void* user,
+                                                   TranslateSpanWorkerFn translate_span_ts,
+                                                   bool prof_log,
+                                                   double fence_ms,
+                                                   uint64_t guest_now_ns) {
+    DrainCompletedSsboReadbacksForSlot(cur_slot_, fastmem_base, translate_va, user,
+                                       translate_span_ts, prof_log, fence_ms, guest_now_ns);
+}
+
+void ParallelRecorder::ReapRetiredSsboSlices(uint32_t cur_frame) {
+    if (retired_ssbo_slices_.empty()) return;
+    size_t w = 0;
+    for (size_t i = 0; i < retired_ssbo_slices_.size(); ++i) {
+        const auto& r = retired_ssbo_slices_[i];
+        if (r.retire_frame + 4u <= cur_frame) {
+            ssbo_alloc_.Free(r.off, r.size);
+        } else {
+            retired_ssbo_slices_[w++] = r;
+        }
+    }
+    retired_ssbo_slices_.resize(w);
+}
+
+uint32_t ParallelRecorder::EvictColdRoSsbos(uint32_t cur_frame, size_t need_bytes, bool top_down,
+                                            uint32_t min_ro_age, bool allow_gw_evict) {
+    ReapRetiredSsboSlices(cur_frame);
+    std::vector<uint32_t> ro_cands;
+    std::vector<uint32_t> gw_cands;
+    ro_cands.reserve(ro_ssbo_indices_.size());
+    if (allow_gw_evict) gw_cands.reserve(gpu_written_ssbo_indices_.size());
+    const size_t pool_used = ssbo_alloc_.UsedBytes();
+    const size_t pool_cap = ssbo_pool_.Capacity();
+    const uint32_t gw_age = (pool_used > (pool_cap * 7u) / 8u) ? 600u
+                          : ((pool_used > (pool_cap * 13u) / 16u) ? 900u : 1800u);
+    for (uint32_t i = 0; i < static_cast<uint32_t>(ssbo_entries_.size()); ++i) {
+        const auto& e = ssbo_entries_[i];
+        if (e.guest_va == 0 || e.host_va[0] == 0 || e.pool_sz == 0) continue;
+        if (!e.gpu_written) {
+            if (e.last_used_frame + min_ro_age < cur_frame) {
+                ro_cands.push_back(i);
+            }
+        } else if (allow_gw_evict && e.last_used_frame + gw_age < cur_frame) {
+            // Reclaim abandoned GPU-written SSBOs from unloaded areas/saves completely unreferenced.
+            gw_cands.push_back(i);
+        }
+    }
+    if (ro_cands.empty() && gw_cands.empty()) return 0u;
+    auto sort_cands = [&](std::vector<uint32_t>& vec) {
+        std::sort(vec.begin(), vec.end(), [&](uint32_t a, uint32_t b) {
+            if (top_down) {
+                const bool la = ssbo_entries_[a].pool_sz >= 32u * 1024u * 1024u;
+                const bool lb = ssbo_entries_[b].pool_sz >= 32u * 1024u * 1024u;
+                if (la != lb) return la;
+            }
+            return ssbo_entries_[a].last_used_frame < ssbo_entries_[b].last_used_frame;
+        });
+    };
+    sort_cands(ro_cands);
+    sort_cands(gw_cands);
+
+    uint32_t evicted_ro = 0u;
+    uint32_t evicted_gw = 0u;
+    uint64_t freed_bytes = 0u;
+    const uint64_t target_need = (need_bytes < 256u) ? 256ull : ((need_bytes + 255ull) & ~255ull);
+    auto probe_fits = [&]() -> bool {
+        if (freed_bytes < target_need) return false;
+        uint64_t probe_off = 0;
+        const bool fits = top_down ? ssbo_alloc_.AllocTop(target_need, 256u, &probe_off)
+                                   : ssbo_alloc_.Alloc(target_need, 256u, &probe_off);
+        if (fits) {
+            ssbo_alloc_.Free(probe_off, target_need);
+            return true;
+        }
+        return false;
+    };
+    auto free_entry = [&](uint32_t idx) {
+        auto& e = ssbo_entries_[idx];
+        const bool was_gw = e.gpu_written;
+        ssbo_alloc_.Free(e.host_off[0], e.pool_sz);
+        freed_bytes += e.pool_sz;
+        if (e.host_va[1] != 0) {
+            ssbo_alloc_.Free(e.host_off[1], e.pool_sz);
+            freed_bytes += e.pool_sz;
+        }
+        e = {};
+        free_ssbo_entry_slots_.push_back(idx);
+        if (was_gw) ++evicted_gw;
+        else ++evicted_ro;
+    };
+
+    // Always reclaim cold RO entries first; only evict abandoned GPU-written entries if RO eviction
+    // alone cannot satisfy the allocation (prevents dropping live auto-exposure/terrain GW SSBOs).
+    const uint64_t ro_batch_target =
+        std::min<uint64_t>(pool_cap / 4u, std::max<uint64_t>(target_need, 32ull * 1024ull * 1024ull));
+    if (!probe_fits() || (freed_bytes < ro_batch_target && ssbo_alloc_.UsedBytes() > (pool_cap * 3u) / 4u)) {
+        for (const uint32_t idx : ro_cands) {
+            if (ssbo_entries_[idx].guest_va == 0) continue;
+            free_entry(idx);
+            if (probe_fits() && (freed_bytes >= ro_batch_target || ssbo_alloc_.UsedBytes() <= (pool_cap * 3u) / 4u)) break;
+        }
+    }
+    if (!probe_fits() && !gw_cands.empty()) {
+        for (const uint32_t idx : gw_cands) {
+            if (ssbo_entries_[idx].guest_va == 0) continue;
+            if (ssbo_entries_[idx].last_used_frame + gw_age >= cur_frame) continue;
+            free_entry(idx);
+            if (probe_fits()) break;
+        }
+    }
+
+    const uint32_t evicted = evicted_ro + evicted_gw;
+    if (evicted > 0u) {
+        if (evicted_ro > 0u) {
+            {
+                size_t w = 0;
+                for (size_t i = 0; i < ro_ssbo_indices_.size(); ++i) {
+                    const uint32_t ri = ro_ssbo_indices_[i];
+                    if (ri < ssbo_entries_.size() && ssbo_entries_[ri].guest_va != 0 &&
+                        !ssbo_entries_[ri].gpu_written && ssbo_entries_[ri].in_active_ro) {
+                        ro_ssbo_indices_[w++] = ri;
+                    }
+                }
+                ro_ssbo_indices_.resize(w);
+            }
+            {
+                size_t w = 0;
+                for (size_t i = 0; i < large_ro_ssbo_indices_.size(); ++i) {
+                    const uint32_t ri = large_ro_ssbo_indices_[i];
+                    if (ri < ssbo_entries_.size() && ssbo_entries_[ri].guest_va != 0 &&
+                        !ssbo_entries_[ri].gpu_written && ssbo_entries_[ri].size >= 4u * 1024u * 1024u) {
+                        large_ro_ssbo_indices_[w++] = ri;
+                    }
+                }
+                large_ro_ssbo_indices_.resize(w);
+            }
+        }
+        if (evicted_gw > 0u) {
+            {
+                size_t w = 0;
+                for (size_t i = 0; i < gpu_written_ssbo_indices_.size(); ++i) {
+                    const uint32_t gi = gpu_written_ssbo_indices_[i];
+                    if (gi < ssbo_entries_.size() && ssbo_entries_[gi].guest_va != 0 &&
+                        ssbo_entries_[gi].gpu_written) {
+                        gpu_written_ssbo_indices_[w++] = gi;
+                    }
+                }
+                gpu_written_ssbo_indices_.resize(w);
+            }
+            for (uint32_t f = 0u; f < kFramesInFlight; ++f) {
+                auto& rb = pending_ssbo_readback_[f];
+                size_t w = 0;
+                for (size_t i = 0; i < rb.size(); ++i) {
+                    const uint32_t gi = rb[i];
+                    if (gi < ssbo_entries_.size() && ssbo_entries_[gi].guest_va != 0 &&
+                        ssbo_entries_[gi].gpu_written) {
+                        rb[w++] = gi;
+                    }
+                }
+                rb.resize(w);
+                ssbo_hash_meta_[f].clear();
+                ssbo_hash_job_count_[f] = 0u;
+            }
+            {
+                size_t w = 0;
+                for (size_t i = 0; i < pending_cpu_ssbo_patches_.size(); ++i) {
+                    const uint32_t ei = pending_cpu_ssbo_patches_[i].entry_idx;
+                    if (ei < ssbo_entries_.size() && ssbo_entries_[ei].guest_va != 0 &&
+                        ssbo_entries_[ei].gpu_written) {
+                        pending_cpu_ssbo_patches_[w++] = pending_cpu_ssbo_patches_[i];
+                    }
+                }
+                pending_cpu_ssbo_patches_.resize(w);
+            }
+            MarkGpuWrittenDirty();
+        }
+        RebuildSsboHash();
+        if (++ssbo_pool_epoch_ == 0u) ssbo_pool_epoch_ = 1u;
+        if (++desc_cache_epoch_ == 0u) desc_cache_epoch_ = 1u;
+        if (evicted_gw > 0u || freed_bytes >= 512ull * 1024ull) {
+            platform::Log("ssbo_pool: LRU evicted %u RO + %u GW cold entries (freed %.1f MiB, used=%.1f/%.1f MiB)",
+                          evicted_ro, evicted_gw, static_cast<double>(freed_bytes) / (1024.0 * 1024.0),
+                          static_cast<double>(ssbo_alloc_.UsedBytes()) / (1024.0 * 1024.0),
+                          static_cast<double>(ssbo_pool_.Capacity()) / (1024.0 * 1024.0));
+        }
+    }
+    return evicted;
+}
+
+bool ParallelRecorder::AllocSsboSlice(uint32_t alloc_sz, uint32_t cur_frame, void** out_cpu,
+                                      uint64_t* out_hva, size_t* out_off, uint32_t* out_pool_sz,
+                                      bool top_down) {
+    if (ssbo_pool_.MappedBase() == nullptr || ssbo_pool_.Capacity() == 0) return false;
+    const uint32_t psz = ((alloc_sz < 256u ? 256u : alloc_sz) + 255u) & ~255u;
+    uint64_t off = 0;
+    auto try_alloc = [&](uint64_t* o) -> bool {
+        return top_down ? ssbo_alloc_.AllocTop(psz, 256u, o) : ssbo_alloc_.Alloc(psz, 256u, o);
+    };
+    if (!try_alloc(&off)) {
+        ReapRetiredSsboSlices(cur_frame);
+        if (!try_alloc(&off)) {
+            EvictColdRoSsbos(cur_frame, psz, top_down);
+            if (!try_alloc(&off)) {
+                return false;
+            }
+        }
+    }
+    if (!ssbo_pool_.EnsureRangeCommitted(static_cast<size_t>(off), psz)) {
+        ssbo_alloc_.Free(off, psz);
+        return false;
+    }
+    if (out_cpu) *out_cpu = ssbo_pool_.MappedBase() + off;
+    if (out_hva) *out_hva = ssbo_pool_.GpuBase() + off;
+    if (out_off) *out_off = static_cast<size_t>(off);
+    if (out_pool_sz) *out_pool_sz = psz;
+    return true;
+}
+
+uint32_t ParallelRecorder::AllocSsboEntrySlot(PersistentSsboEntry&& ne) {
+    if (!free_ssbo_entry_slots_.empty()) {
+        const uint32_t idx = free_ssbo_entry_slots_.back();
+        free_ssbo_entry_slots_.pop_back();
+        ssbo_entries_[idx] = std::move(ne);
+        return idx;
+    }
+    const uint32_t idx = static_cast<uint32_t>(ssbo_entries_.size());
+    ssbo_entries_.push_back(std::move(ne));
+    return idx;
+}
+
+void ParallelRecorder::ResetSsboPoolSafe(const uint8_t* fastmem_base,
+                                         uint64_t (*translate_va)(uint64_t, void*), void* user) {
+    if (!ctx_ || !ctx_->device) return;
+    FlushPendingPresents();
+    ctx_->LockQueue();
+    ctx_->WaitDevice();
+    ctx_->UnlockQueue();
+    // Drain completed GPU->CPU readbacks from BOTH in-flight slots in chronological order BEFORE
+    // wiping ssbo_pool_, and clear pending_ssbo_readback_ so pre-reset indices never alias.
+    const uint32_t prev_slot = (cur_slot_ ^ 1u) & 1u;
+    const uint32_t active_slot = cur_slot_ & 1u;
+    DrainCompletedSsboReadbacksForSlot(prev_slot, fastmem_base, translate_va, user,
+                                       nullptr, false, 0.0, 0ull, /*drain_ssbos=*/true);
+    DrainCompletedSsboReadbacksForSlot(active_slot, fastmem_base, translate_va, user,
+                                       nullptr, false, 0.0, 0ull, /*drain_ssbos=*/true);
+    for (uint32_t f = 0u; f < kFramesInFlight; ++f) {
+        pending_ssbo_readback_[f].clear();
+        ssbo_hash_meta_[f].clear();
+        ssbo_hash_job_count_[f] = 0u;
+    }
+    ClearStagedSsboDeltas();
+    ssbo_pool_.Reset();
+    ssbo_alloc_.Reset();
+    retired_ssbo_slices_.clear();
+    free_ssbo_entry_slots_.clear();
+    ssbo_relocs_.clear();
+    ssbo_entries_.clear();
+    ro_ssbo_indices_.clear();
+    large_ro_ssbo_indices_.clear();
+    gpu_written_ssbo_indices_.clear();
+    gpu_written_ranges_.clear();
+    pending_cpu_ssbo_patches_.clear();
+    ssbo_hash_.assign(kSsboCacheBuckets, -1);
+    MarkGpuWrittenDirty();
+    if (++ssbo_pool_epoch_ == 0u) ssbo_pool_epoch_ = 1u;
+    if (++desc_cache_epoch_ == 0u) desc_cache_epoch_ = 1u;
+}
+
+void ParallelRecorder::PurgeSsboPoolForSceneTransition(const uint8_t* fastmem_base,
+                                                       uint64_t (*translate_va)(uint64_t, void*), void* user) {
+    if (!ctx_ || !ctx_->device) return;
+    FlushPendingPresents();
+    ctx_->LockQueue();
+    ctx_->WaitDevice();
+    ctx_->UnlockQueue();
+    const uint32_t prev_slot = (cur_slot_ ^ 1u) & 1u;
+    const uint32_t active_slot = cur_slot_ & 1u;
+    DrainCompletedSsboReadbacksForSlot(prev_slot, fastmem_base, translate_va, user,
+                                       nullptr, false, 0.0, 0ull, /*drain_ssbos=*/true);
+    DrainCompletedSsboReadbacksForSlot(active_slot, fastmem_base, translate_va, user,
+                                       nullptr, false, 0.0, 0ull, /*drain_ssbos=*/true);
+    for (uint32_t f = 0u; f < kFramesInFlight; ++f) {
+        pending_ssbo_readback_[f].clear();
+        ssbo_hash_meta_[f].clear();
+        ssbo_hash_job_count_[f] = 0u;
+    }
+    ClearStagedSsboDeltas();
+    pending_cpu_ssbo_patches_.clear();
+    ssbo_relocs_.clear();
+    for (const auto& r : retired_ssbo_slices_) {
+        ssbo_alloc_.Free(r.off, r.size);
+    }
+    retired_ssbo_slices_.clear();
+
+    uint32_t freed_ro = 0u;
+    uint32_t freed_gw = 0u;
+    uint32_t kept_gw = 0u;
+    uint64_t freed_bytes = 0ull;
+    uint64_t kept_bytes = 0ull;
+    free_ssbo_entry_slots_.clear();
+    ro_ssbo_indices_.clear();
+    large_ro_ssbo_indices_.clear();
+    gpu_written_ssbo_indices_.clear();
+
+    for (uint32_t idx = 0u; idx < static_cast<uint32_t>(ssbo_entries_.size()); ++idx) {
+        auto& e = ssbo_entries_[idx];
+        if (e.guest_va == 0 || e.host_va[0] == 0) {
+            e = {};
+            free_ssbo_entry_slots_.push_back(idx);
+            continue;
+        }
+        bool keep = false;
+        if (e.gpu_written && translate_va != nullptr) {
+            // Preserve GPU-written SSBOs whose guest VA is still mapped across the scene transition
+            // (e.g., persistent GPU-generated terrain/mesh/LUT buffers whose GPU-only pages have no
+            // CPU shadow copy); free unmapped old-map GW SSBOs and 100% of RO SSBOs.
+            const uint64_t cva = translate_va(e.guest_va, user);
+            if (cva >= 0x100000ull && cva < 0x4000000000ull) {
+                keep = true;
+            }
+        }
+        if (keep) {
+            gpu_written_ssbo_indices_.push_back(idx);
+            ++kept_gw;
+            kept_bytes += e.pool_sz;
+            if (e.host_va[1] != 0) kept_bytes += e.pool_sz;
+        } else {
+            const bool was_gw = e.gpu_written;
+            if (e.pool_sz > 0u) {
+                ssbo_alloc_.Free(e.host_off[0], e.pool_sz);
+                freed_bytes += e.pool_sz;
+                if (e.host_va[1] != 0) {
+                    ssbo_alloc_.Free(e.host_off[1], e.pool_sz);
+                    freed_bytes += e.pool_sz;
+                }
+            }
+            e = {};
+            free_ssbo_entry_slots_.push_back(idx);
+            if (was_gw) ++freed_gw;
+            else ++freed_ro;
+        }
+    }
+    if (kept_gw == 0u) {
+        ssbo_pool_.Reset();
+        ssbo_alloc_.Reset();
+        free_ssbo_entry_slots_.clear();
+        ssbo_entries_.clear();
+        gpu_written_ranges_.clear();
+        ssbo_hash_.assign(kSsboCacheBuckets, -1);
+    } else {
+        RebuildSsboHash();
+        auto can_reclaim_ssbo = [](size_t off, size_t sz, void* u) -> bool {
+            return static_cast<const FreeListAllocator*>(u)->IsRangeCompletelyFree(off, sz);
+        };
+        (void)ssbo_pool_.TrimIdleChunks(UINT64_MAX, 0ull, 0u, can_reclaim_ssbo, &ssbo_alloc_);
+    }
+    MarkGpuWrittenDirty();
+    if (++ssbo_pool_epoch_ == 0u) ssbo_pool_epoch_ = 1u;
+    if (++desc_cache_epoch_ == 0u) desc_cache_epoch_ = 1u;
+    platform::Log("ssbo_pool: scene-transition purge freed %u RO + %u unmapped GW (%.1f MiB), kept %u mapped GW (%.1f MiB, committed=%zu MiB)",
+                  freed_ro, freed_gw, static_cast<double>(freed_bytes) / (1024.0 * 1024.0),
+                  kept_gw, static_cast<double>(kept_bytes) / (1024.0 * 1024.0),
+                  ssbo_pool_.CommittedBytes() >> 20);
+}
+
+void ParallelRecorder::CommitStagedSsboDeltas() {
+    uint8_t* pool_base = ssbo_pool_.MappedBase();
+    const size_t cap = ssbo_pool_.Capacity();
+    for (uint32_t w = 0; w < kMaxWorkers; ++w) {
+        auto& sc = worker_ssbo_scratch_[w];
+        if (sc.entry_count > 0u && sc.bytes != nullptr && pool_base != nullptr) {
+            for (uint32_t i = 0; i < sc.entry_count; ++i) {
+                const auto& d = sc.entries[i];
+                if (d.host_off + d.size <= cap) {
+                    std::memcpy(pool_base + d.host_off, sc.bytes + d.data_off, d.size);
+                }
+            }
+        }
+        sc.entry_count = 0u;
+        sc.byte_count = 0u;
+    }
+}
+
+} // namespace mariachii::gpu

@@ -1,0 +1,577 @@
+#pragma once
+
+#include "memory/packed_slab.h"
+#include "platform/memory_account.h"
+#include "platform/ps5/log.h"
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <pthread.h>
+#include <time.h>
+#include <vector>
+
+namespace mariachii::memory {
+
+constexpr size_t kGuestPageSize = 4096;
+constexpr size_t kKernelPageSize = 16384;
+constexpr size_t kUnitSize = 65536; // 64 KiB PS5 direct-memory unit
+constexpr size_t kUnitShift = 16;
+
+constexpr size_t kGuestDramSize = 24ull * 1024 * 1024 * 1024; // 24 GiB virtual backing (zero DM until touched)
+constexpr size_t kTotalUnits = kGuestDramSize / kUnitSize;    // 393,216 units
+constexpr size_t kTotalPages = kGuestDramSize / kGuestPageSize; // 6,291,456 pages
+constexpr size_t kFastmemSize = 256ull * 1024 * 1024 * 1024;  // 256 GiB (38-bit VA)
+
+enum class UnitState : uint64_t {
+    Unbacked = 0,
+    Warm = 1,
+    Parked = 2,
+    Packed = 3,
+};
+
+struct FaultStats {
+    uint64_t backing_faults = 0;
+    uint64_t rewarm_faults = 0;
+    uint64_t unpack_faults = 0;
+    uint64_t packed_units = 0;
+    uint64_t packed_zero_units = 0;
+    uint64_t packed_swap_units = 0;
+    uint64_t packed_clean_ro_units = 0;
+    uint64_t packed_bytes = 0;
+    uint64_t compacted_blocks = 0;
+    uint32_t dm_free_subunits = 0;
+    uint64_t stock_hits = 0;
+    uint64_t stock_misses = 0;
+    uint64_t total_fault_ns = 0;
+    uint64_t max_fault_ns = 0;
+    // Cumulative, overlapping durations. Lazy reads are a subset of synchronous swap reads.
+    uint64_t signal_ns = 0, pin_ns = 0, lazy_ns = 0, swap_ns = 0, lazy_swap_ns = 0, writes_ns = 0;
+    uint64_t lock_ns = 0, map_ns = 0, alloc_ns = 0, decomp_ns = 0;
+    uint64_t swap_reads = 0, swap_writes = 0, lazy_reads = 0;
+};
+
+// Lock-free atomic dirty-page bitmap (1 bit per 4 KiB guest page).
+class DirtyBitmap {
+public:
+    static constexpr size_t kWordCount = kTotalPages / 64;
+
+    void ClearAll();
+    void MarkRange(uint64_t guest_offset, size_t size);
+    bool ConsumeRange(uint64_t guest_offset, size_t size);
+    bool IsPageDirty(size_t page_index) const;
+
+private:
+    std::atomic<uint64_t> words_[kWordCount]{};
+};
+
+// PS5-native 64 KiB touch-backed guest memory with:
+// - Per-unit 64-bit atomic lock & state (zero global trim mutex)
+// - Background zero-unit stock helper thread (512 pre-zeroed 64 KiB units)
+// - Parked cooling (sceKernelReserveVirtualRange fixed) + ~2 us re-warming
+// - 256 GiB 16 KiB-aligned fastmem virtual window
+// - Lock-free atomic dirty-page bitmap
+class GuestMemory {
+public:
+    GuestMemory() = default;
+    ~GuestMemory();
+
+    GuestMemory(const GuestMemory&) = delete;
+    GuestMemory& operator=(const GuestMemory&) = delete;
+
+    bool Init();
+    void Shutdown();
+
+    uint8_t* BackingBase() const { return backing_base_; }
+    uint8_t* FastmemBase() const { return fastmem_base_; }
+
+    struct WarmTimings {
+        uint64_t lock_ns = 0, alloc_ns = 0, map_ns = 0, swap_ns = 0, unpack_ns = 0;
+        uint32_t swap_units = 0, fallback_units = 0, overwritten = 0;
+    };
+    // Ensures unit is backed and warm (can also be triggered transparently via SIGSEGV).
+    // When fastmem_gva != 0, maps fastmem_base_ + fastmem_gva atomically under the same unit lock.
+    bool EnsureWarm(size_t unit_index, uint64_t fastmem_gva = 0, WarmTimings* timings = nullptr);
+
+    // Parks a contiguous batch of warm units [first_unit, first_unit + count).
+    // Returns number of units successfully parked.
+    size_t CoolRange(size_t first_unit, size_t count);
+
+    // Maps a single guest backing unit into the fastmem window at guest_va (64 KiB aligned).
+    bool MapFastmemUnit(uint64_t guest_va, size_t unit_index);
+
+    // Atomically pins unit_index (refcounted) before warming and mapping both src_gva and dst_gva
+    // under the unit lock so the packer/compactor can never park, pack, or relocate it mid-alias.
+    bool PinAndAliasUnit(size_t unit_index, uint64_t src_gva, uint64_t dst_gva);
+
+    // Refcounted pin keeping a unit resident at its current physical Direct Memory address while
+    // hardware-aliased. Kept separate from park_sec_ so EnsureWarm / packer cooldowns never clear it.
+    bool IsUnitPinned(size_t unit_index) const {
+        return pin_count_ != nullptr && unit_index < kTotalUnits &&
+               pin_count_[unit_index].load(std::memory_order_acquire) != 0u;
+    }
+    void PinUnit(size_t unit_index) {
+        if (pin_count_ != nullptr && unit_index < kTotalUnits) {
+            const uint64_t w = LockUnit(unit_index);
+            const uint16_t cur = pin_count_[unit_index].load(std::memory_order_relaxed);
+            if (cur < UINT16_MAX) {
+                pin_count_[unit_index].store(static_cast<uint16_t>(cur + 1u), std::memory_order_release);
+            }
+            UnlockUnit(unit_index, w);
+        }
+    }
+    void UnpinUnit(size_t unit_index) {
+        if (pin_count_ != nullptr && unit_index < kTotalUnits) {
+            const uint64_t w = LockUnit(unit_index);
+            const uint16_t cur = pin_count_[unit_index].load(std::memory_order_relaxed);
+            if (cur > 0u && cur < UINT16_MAX) {
+                pin_count_[unit_index].store(static_cast<uint16_t>(cur - 1u), std::memory_order_release);
+            }
+            UnlockUnit(unit_index, w);
+        }
+    }
+
+    // Reserves over a released fastmem VA range [guest_va, guest_va + size) so reused units never alias old VAs.
+    bool ReserveFastmemRange(uint64_t guest_va, size_t size);
+
+    // Ensures every lazy-heap unit covering [guest_va, guest_va + size) is warm before a host syscall (pread/pwrite).
+    bool EnsureFastmemRangeResident(uint64_t guest_va, size_t size);
+
+    // Per-range refcounted pin handle for host I/O syscalls (pread/pwrite into guest fastmem).
+    struct HostIoPin {
+        struct Span {
+            size_t first_unit = 0;
+            size_t count = 0;
+        };
+        static constexpr size_t kInlineSpans = 16;
+        WarmTimings timings{};
+        size_t first_unit = 0;
+        size_t count = 0;
+        size_t span_count = 0;
+        Span spans[kInlineSpans]{};
+        std::vector<Span> overflow_spans;
+    };
+    // Pins and warms only the lazy-heap units overlapping [guest_va, guest_va + size) so the
+    // packer/compactor never unmaps the active I/O buffer while staying unblocked on all other
+    // units (avoiding deadlock when warming enters AllocateDirectUnitFallback under OOM).
+    // Leaves *out_pin empty on failure; always pair with EndHostIoRange(*out_pin).
+    bool BeginHostIoRange(uint64_t guest_va, size_t size, HostIoPin* out_pin);
+    void EndHostIoRange(const HostIoPin& pin);
+
+    // Advisory only. WriteStagedHostIo rechecks residency under the per-unit lock.
+    bool HasPackedOverwrite(uint64_t guest_va, size_t size) const;
+    // Source must be private, non-guest storage containing exactly the bytes successfully read.
+    // Returns the committed prefix. Partial units preserve every byte outside the write.
+    size_t WriteStagedHostIo(uint64_t guest_va, const uint8_t* src, size_t actual_size,
+                             WarmTimings* timings = nullptr);
+
+    // Pin/unpin packer parking while host I/O syscalls touch guest fastmem buffers.
+    // Dekker-style seq_cst handshake with a PTHREAD_PRIO_INHERIT slow-path mutex so a prio-600
+    // guest I/O thread boosts the prio-720 packer instead of spinning on sched_yield().
+    void BeginHostIo() {
+        host_io_active_.fetch_add(1u, std::memory_order_seq_cst);
+        if (packer_parking_.load(std::memory_order_seq_cst) != 0u) {
+            platform::ScopedStallNote note(platform::StallWaitKind::HostIoWait);
+            pthread_mutex_lock(&park_io_mtx_);
+            pthread_mutex_unlock(&park_io_mtx_);
+        }
+    }
+    void EndHostIo() { host_io_active_.fetch_sub(1u, std::memory_order_acq_rel); }
+
+    UnitState GetUnitState(size_t unit_index) const;
+    // Debug server helpers over the lazy heap; only resident (Warm) units are read, nothing is faulted in.
+    size_t DebugPeek(uint64_t guest_va, uint8_t* out, size_t len) const;
+    size_t DebugPoke(uint64_t guest_va, const uint8_t* src, size_t len);
+    size_t DebugScanF32(float lo, float hi, float ratio1, float ratio2, uint64_t* out_vas, size_t max_hits) const;
+    int64_t GetUnitPhysical(size_t unit_index) const;
+
+    DirtyBitmap& DirtyPages() { return dirty_bitmap_; }
+    FaultStats GetFaultStats() const;
+    void ResetFaultStats();
+
+    // Signal handler entry point (called from SIGSEGV handler).
+    bool HandleFault(void* fault_addr);
+
+    // Zero-fault read of a guest fastmem range without unpacking Packed/Parked units to Direct Memory.
+    // Returns fastmem_ptr directly (zero-copy) if all units are already Warm, else copies/decompresses
+    // into dst_buf (in parallel across pfor workers when >= 16 units) and returns dst_buf.
+    const uint8_t* ReadFastmemNoUnpack(const uint8_t* fastmem_ptr, size_t len,
+                                       uint8_t* dst_buf, size_t dst_cap,
+                                       platform::GuestParallelForFn pfor, void* pctx);
+
+    // Marks whole interior unpinned 64 KiB lazy-heap units overlapping an uploaded texture's
+    // guest fastmem range so PackWorkerLoop prioritizes cooling and packing them first.
+    void CoolUploadedTextureFastmem(const uint8_t* fastmem_ptr, size_t len);
+
+    // Records a clean read-only file backing (src_fd, file_off) and 128-bit content digest for a
+    // 64 KiB-aligned guest VA inside a lazy range. When PackWorkerLoop parks the unit and verifies
+    // the 128-bit digest matches, it discards the Direct Memory page with 0 SSD writes and 0 Flex
+    // RAM, transparently reloading via async-signal-safe pread() on demand fault or no-unpack read.
+    void NoteCleanRoUnit(uint64_t guest_va, int src_fd, uint64_t file_off, const uint8_t* data_64k);
+
+    // Registers the primary lazy touch-on-demand fastmem range (slot 0, e.g. Horizon guest heap).
+    void SetLazyFastmemRange(uint64_t guest_va, uint64_t size, size_t first_backing_unit);
+    // Registers an additional disjoint lazy touch-on-demand fastmem range (e.g. multi-GiB svcMapPhysicalMemory).
+    bool AddLazyFastmemRange(uint64_t guest_va, uint64_t size, size_t first_backing_unit);
+    // Updates or removes an additional lazy fastmem range (exact, tail shrink, or split) and releases unmapped units.
+    bool RemoveLazyFastmemSubrange(uint64_t guest_va, uint64_t size,
+                                   size_t* out_released_first = nullptr, size_t* out_released_count = nullptr);
+    // Releases backing/DM/packed state for a range of unmapped lazy units so they can be reused zeroed.
+    void ReleaseLazyUnits(size_t first_unit, size_t count);
+
+    // 0 = Auto (Smart Boot/Race), 1 = Aggressive (Base PS5), 2 = Off
+    void SetPackerMode(uint32_t mode) { packer_mode_.store(mode, std::memory_order_release); }
+    uint32_t PackedMiB() const {
+        return static_cast<uint32_t>((packed_units_.load(std::memory_order_relaxed) * kUnitSize) >> 20);
+    }
+    uint64_t PackedDmBytes() const {
+        return packed_dm_bytes_.load(std::memory_order_relaxed);
+    }
+
+    // Loading-screen / map-change full reclaim: expires old-map unpack cooldowns and runs
+    // unthrottled in-RAM Zstd packing + 2 MiB DmBlock compaction until the new 3D scene begins.
+    void BeginSceneTransitionReclaim();
+    void EndSceneTransitionReclaim();
+
+    // External Direct Memory waiter (e.g. JIT code-cache lazy commit) requesting immediate
+    // release of stocked/trapped 64 KiB DM sub-units and emergency compaction back to PS5 OS DM.
+    void BeginExternalDmWait() { external_dm_waiters_.fetch_add(1u, std::memory_order_acq_rel); }
+    void EndExternalDmWait() { external_dm_waiters_.fetch_sub(1u, std::memory_order_release); }
+
+private:
+#ifdef MARIACHII_HOST_BUILD
+    friend struct GuestResidencyTest;
+#endif
+    static constexpr uint64_t kStateMask = 0x3ull;
+    static constexpr uint64_t kBusyBit = 0x4ull;
+    // Only the single packer can set this bit. Every intervening unlock cancels the snapshot.
+    static constexpr uint64_t kSnapshotBit = 0x8ull;
+    static constexpr uint64_t kMissingFastmemBit = 0x10ull;
+    static constexpr uint64_t kMissingBackingBit = 0x20ull;
+    static constexpr uint64_t kPhysShift = 16;
+
+    static constexpr size_t kStockCapacity = 512;
+    static constexpr size_t kStockChunkUnits = 64; // 4 MiB per direct alloc
+
+    uint64_t LockUnit(size_t unit_index);
+    bool TryLockUnit(size_t unit_index, uint64_t& word);
+    void UnlockUnit(size_t unit_index, uint64_t new_word);
+    bool WarmUnit(size_t unit_index, uint64_t fastmem_gva, WarmTimings* timings, const uint8_t* full_unit);
+    bool ReserveUnitViews(size_t first, size_t count, uint64_t* words, uint8_t* fastmem);
+    void NoteHostIo(size_t u, uint32_t now_sec);
+    void ProtectFromSwap(size_t u, uint32_t until_sec);
+
+    bool PopStockUnit(int64_t* out_phys);
+    void StockWorkerLoop();
+    static void* StockWorkerEntry(void* arg);
+    void PackWorkerLoop();
+    static void* PackWorkerEntry(void* arg);
+
+    bool AllocateDirectUnitFallback(int64_t* out_phys);
+    size_t AllocPhys64KBatch(int64_t* out_phys, size_t max_count, bool allow_64k_fallback, int32_t* out_last_rc = nullptr);
+    bool AllocDenseSubunit(int64_t* out_phys, size_t exclude_idx, uint32_t src_free_bits);
+    size_t CompactNearlyEmptyDmBlocks(uint32_t max_blocks, bool urgent, bool critical = false);
+    size_t ReleaseTrappedDmSubunits(size_t max_subunits, size_t keep_pool_subunits);
+    void FreePhys64K(int64_t phys);
+    void LockDmBlocks() {
+        uint32_t spins = 0u;
+        while (dm_block_lock_.exchange(1u, std::memory_order_acquire) != 0u) {
+            if (++spins < 256u) {
+                __builtin_ia32_pause();
+            } else {
+                // Async-signal-safe sleep prevents SCHED_FIFO spinlock deadlock when a
+                // higher-priority guest/GPU fault handler waits on PackWorker/StockWorker.
+                const struct timespec ts { 0, 50000 };
+                nanosleep(&ts, nullptr);
+                spins = 0u;
+            }
+        }
+    }
+    void UnlockDmBlocks() { dm_block_lock_.store(0u, std::memory_order_release); }
+
+    static constexpr size_t kDmBlockSize = 2ull * 1024 * 1024; // 2 MiB = 32 x 64 KiB units
+    static constexpr size_t kDmBlockShift = 21;
+    static constexpr size_t kDmBlockUnits = kDmBlockSize / kUnitSize; // 32
+    static constexpr size_t kMaxDmBlocks = 8192; // covers up to 16 GiB of Direct Memory in 2 MiB blocks
+    static constexpr size_t kDmViewBytes = kMaxDmBlocks * kDmBlockSize;
+    struct DmBlock {
+        uint32_t free_mask = 0;     // bit i = 1 => 64 KiB sub-unit i is owned & free
+        std::atomic<uint32_t> missing_views{0}; // failed partial remaps must use private staging
+        uint32_t released_mask = 0; // bit i = 1 => 64 KiB sub-unit i was returned to PS5 Direct Memory
+        uint8_t active = 0;
+        std::atomic<uint8_t> view_mapped{0};
+        uint8_t pad[2]{};
+    };
+    static constexpr uint32_t kDmOwnerNone = UINT32_MAX;
+    DmBlock* dm_blocks_ = nullptr;
+    std::atomic<uint32_t>* dm_owner_unit_ = nullptr; // kMaxDmBlocks * 32 reverse hint: phys sub-unit -> guest unit
+    uint64_t dm_has_free_bits_[kMaxDmBlocks / 64]{};
+    uint64_t dm_has_released_bits_[kMaxDmBlocks / 64]{};
+    std::atomic<uint32_t> dm_block_lock_{0};
+    std::atomic_flag dm_refill_busy_ = ATOMIC_FLAG_INIT;
+    std::atomic<uint32_t> standalone_units_{0};
+    std::atomic<uint64_t> flex_slab_bytes_{0};
+    std::atomic<uint64_t> packed_dm_bytes_{0};
+    std::atomic<uint32_t> dm_blocks_live_{0};
+    std::atomic<uint32_t> dm_lower_blocks_live_{0};
+    std::atomic<uint32_t> dm_free_subunits_{0};
+    std::atomic<uint32_t> dm_released_subunits_{0};
+    std::atomic<uint64_t> compacted_blocks_{0};
+    std::atomic_flag compact_busy_ = ATOMIC_FLAG_INIT;
+
+    uint8_t* backing_base_ = nullptr;
+    uint8_t* fastmem_base_ = nullptr;
+    uint8_t* dm_phys_view_base_ = nullptr; // 16 GiB 2M-superpage CPU RW view of dm_blocks_ (zero per-64K VM syscalls)
+    uint8_t* staging_base_ = nullptr;
+    uint8_t* pack_staging_ = nullptr;
+    uint8_t* compact_staging_ = nullptr;
+    uint8_t* read_staging_ = nullptr;
+    pthread_mutex_t read_staging_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+
+    uint8_t* PhysViewPtr(int64_t phys) const {
+        if (dm_phys_view_base_ == nullptr || dm_blocks_ == nullptr || phys < 0) return nullptr;
+        const size_t idx = static_cast<size_t>(phys) >> kDmBlockShift;
+        if (idx >= kMaxDmBlocks) return nullptr;
+        if (dm_blocks_[idx].view_mapped.load(std::memory_order_acquire) == 0u) return nullptr;
+        const size_t sub = (static_cast<size_t>(phys) >> kUnitShift) & (kDmBlockUnits - 1u);
+        if (dm_blocks_[idx].missing_views.load(std::memory_order_relaxed) & (1u << sub)) return nullptr;
+        return dm_phys_view_base_ + static_cast<size_t>(phys);
+    }
+
+    // One entry per guest backing unit.
+    std::atomic<uint64_t>* unit_table_ = nullptr;
+    // Per-unit park timestamp in seconds (0 = not parked, >now = unpack cooldown)
+    std::atomic<uint32_t>* park_sec_ = nullptr;
+    struct AccessHistory {
+        std::atomic<uint32_t> no_swap_until{0};
+        std::atomic<uint32_t> source_sec{0};
+        uint32_t last_io_sec = 0; // unit lock
+        uint32_t last_swap_sec = 0; // unit lock
+    };
+    // Protected by the unit lock. Preserve recently reused I/O buffers across a scene switch.
+    AccessHistory* history_ = nullptr;
+    // Per-unit saturating hardware-alias pin refcount (non-zero => never park, pack, or compact)
+    std::atomic<uint16_t>* pin_count_ = nullptr;
+
+    // 1-bit per-unit incompressible memo (skips redundant Zstd attempts on Parked ASTC/BCn/.zs data),
+    // 1-bit uploaded-texture cold hint, and 1-bit clean-RO discardable file-backing hint (48 KiB each).
+    static constexpr size_t kUnitBitWords = (kTotalUnits + 63u) / 64u;
+    std::atomic<uint64_t> incompressible_bits_[kUnitBitWords]{};
+    std::atomic<uint64_t> tex_cold_bits_[kUnitBitWords]{};
+    std::atomic<uint64_t> clean_ro_bits_[kUnitBitWords]{};
+
+    struct CleanRoMeta {
+        uint64_t tag_off = 0; // high 8 bits = (fd_slot + 1), 0 = none; low 56 bits = byte offset
+        uint64_t hash_lo = 0;
+        uint64_t hash_hi = 0;
+    };
+    struct CleanRoFdSlot {
+        int src_fd = -1;
+        int dup_fd = -1;
+    };
+    static constexpr size_t kMaxCleanRoFds = 64u;
+    CleanRoMeta* clean_ro_ = nullptr;
+    CleanRoFdSlot clean_ro_fds_[kMaxCleanRoFds]{};
+    std::atomic<uint32_t> clean_ro_fd_count_{0};
+    pthread_mutex_t clean_ro_fd_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    int RegisterCleanRoFd(int src_fd);
+    bool ReadCleanRo(uint16_t fd_slot, uint64_t file_off, uint8_t* dst, size_t size, bool lazy);
+
+    bool IsUnitIncompressible(size_t u) const {
+        if (u >= kTotalUnits) return false;
+        return ((incompressible_bits_[u >> 6].load(std::memory_order_relaxed) >> (u & 63u)) & 1ull) != 0ull;
+    }
+    void SetUnitIncompressible(size_t u, bool v) {
+        if (u >= kTotalUnits) return;
+        const uint64_t mask = 1ull << (u & 63u);
+        if (v) incompressible_bits_[u >> 6].fetch_or(mask, std::memory_order_relaxed);
+        else incompressible_bits_[u >> 6].fetch_and(~mask, std::memory_order_relaxed);
+    }
+    bool IsUnitTexCold(size_t u) const {
+        if (u >= kTotalUnits) return false;
+        return ((tex_cold_bits_[u >> 6].load(std::memory_order_relaxed) >> (u & 63u)) & 1ull) != 0ull;
+    }
+    void SetUnitTexCold(size_t u, bool v) {
+        if (u >= kTotalUnits) return;
+        const uint64_t mask = 1ull << (u & 63u);
+        if (v) tex_cold_bits_[u >> 6].fetch_or(mask, std::memory_order_relaxed);
+        else tex_cold_bits_[u >> 6].fetch_and(~mask, std::memory_order_relaxed);
+    }
+    bool IsUnitCleanRo(size_t u) const {
+        if (u >= kTotalUnits) return false;
+        return ((clean_ro_bits_[u >> 6].load(std::memory_order_relaxed) >> (u & 63u)) & 1ull) != 0ull;
+    }
+    void SetUnitCleanRo(size_t u, bool v) {
+        if (u >= kTotalUnits) return;
+        const uint64_t mask = 1ull << (u & 63u);
+        if (v) clean_ro_bits_[u >> 6].fetch_or(mask, std::memory_order_relaxed);
+        else clean_ro_bits_[u >> 6].fetch_and(~mask, std::memory_order_relaxed);
+    }
+    void SyncMemoryAccount() const;
+
+    // Pre-allocated slab table for zstd-1 + SSD-swap packed cold units (never resized; safe in SIGSEGV).
+    // Prefer Flexible Memory. Overflow uses standalone Direct Memory slabs.
+    static constexpr size_t kMaxPackedSlots = 131072; // up to 8 GiB of cold guest RAM
+    static constexpr uint32_t kSwapSizeMarker = 0xFFFFFFFFu;
+    static constexpr uint32_t kSwapCompFlag = 0x80000000u;
+    // Bit 30 only: disjoint from kSwapCompFlag (bit 31), kSwapSizeMarker, and 0..PackedSlab::kMaxPayload.
+    static constexpr uint32_t kCleanRoMarker = 0x40000000u;
+    static constexpr size_t kSwapCompUnitSentinel = SIZE_MAX;
+    static constexpr bool IsSwapCompSize(uint32_t sz) {
+        return sz != kSwapSizeMarker && (sz & kSwapCompFlag) != 0u;
+    }
+    static constexpr bool IsAnySwapSize(uint32_t sz) {
+        return sz == kSwapSizeMarker || ((sz & kSwapCompFlag) != 0u);
+    }
+    static constexpr uint32_t MakeSwapCompSize(uint32_t off_bytes, uint32_t comp_len) {
+        return kSwapCompFlag | (((off_bytes >> 4) & 0x0FFFu) << 16) | (comp_len & 0xFFFFu);
+    }
+    static constexpr uint32_t SwapCompOffset(uint32_t sz) {
+        return ((sz >> 16) & 0x0FFFu) << 4;
+    }
+    static constexpr uint32_t SwapCompLen(uint32_t sz) {
+        return sz & 0xFFFFu;
+    }
+    static constexpr size_t kMaxSwapBlocks = 65472; // up to ~4 GiB compact reused SSD swap blocks (< 0xFFFF kFlexSlabMalloc)
+    static constexpr size_t kPreallocSwapBlocks = 57600; // 3600 MiB preallocated in-place swap window (exact multiple of 64)
+    static constexpr size_t kFlexPackSlabBytes = PackedSlab::kBytes;
+    static constexpr size_t kMaxFlexPackSlabs = 1536; // up to 3072 MiB Flex + DM Zstd slabs (~7+ GiB cold guest RAM in RAM)
+    static constexpr uint16_t kFlexSlabMalloc = 0xFFFFu;
+    struct FlexSlab {
+        PackedSlab pool;
+        int64_t dm_phys = -1; // >= 0 when backed by a contiguous 2 MiB Direct Memory overflow slab
+        int64_t dm_sub_phys[kDmBlockUnits]{}; // populated when dm_sub_count > 0 (piecewise 64 KiB sub-unit slab)
+        uint8_t dm_sub_count = 0;
+        uint32_t created_sec = 0;
+    };
+    struct PackedSlot {
+        uint8_t* data = nullptr;
+        uint32_t size = 0; // 0 = all-zero, 1..57344 = zstd-1 in Flex/DM RAM, kSwapSizeMarker = 64 KiB in cold_swap.bin[slot]
+        uint16_t slab_idx = kFlexSlabMalloc;
+        std::atomic<uint8_t> state{0}; // 0=free, 1=live, 2=retired(pending free on packer thread)
+    };
+    uint8_t* FlexPackAlloc(const uint8_t* src, uint32_t bytes, uint16_t* out_slab_idx,
+                           size_t* flex_avail_inout, bool allow_dm_overflow);
+    const uint8_t* PackedSource(const PackedSlot& slot, uint8_t* scratch, size_t cap);
+    void FlexPackFree(uint8_t* ptr, uint16_t slab_idx, uint32_t bytes);
+    struct SwapCache;
+    SwapCache* swap_cache_ = nullptr;
+    static void* PrefetchEntry(void* arg);
+    bool ReadSwap(uint16_t block, size_t offset, uint8_t* dst, size_t size, bool lazy);
+    bool ReadSwapCompressed(uint16_t block, uint32_t offset, uint8_t* dst, uint32_t comp_len, bool lazy);
+    bool ReadSwapRun(uint16_t block, size_t offset, uint8_t* dst, size_t size, bool lazy);
+    void InitSwapFile();
+    void GrowSwapPreallocStep(uint8_t* zero_chunk, size_t chunk_bytes);
+    bool WriteSwap(uint16_t block, size_t u, const uint8_t* src);
+    bool WriteSwapRun(uint16_t start_block, const size_t* units, size_t count, const uint8_t* src);
+    uint16_t TryReuseSwap(size_t u, const uint8_t* src);
+    void NoteStorageLatency(uint64_t end_ns, uint64_t duration_ns);
+    static constexpr uint64_t kSpeculativeWriteLimit = (6144ull << 20) / kUnitSize;
+    bool BackgroundWriteAllowed(uint64_t now_ns, uint64_t free_bytes, bool transition) const;
+    struct ResidencyCounters {
+        std::atomic<uint64_t> faults{}, fault_ns{}, max_fault_ns{}, lock_ns{}, alloc_ns{}, map_ns{}, unpack_ns{};
+        std::atomic<uint64_t> pins{}, pin_ns{}, overwritten{}, lazy_ns{}, lazy_lock_ns{}, lazy_unpack_ns{};
+        std::atomic<uint64_t> reads{}, read_ns{}, max_read_ns{}, lazy_reads{}, lazy_read_ns{}, errors{};
+        std::atomic<uint64_t> coalesced{}, hits{}, prefetched{}, prefetch_hits{}, prefetch_ns{};
+        std::atomic<uint64_t> shortages{}, emergency_packed{}, emergency_spills{}, released{}, partial_remap_failures{};
+        std::atomic<uint64_t> writes{}, write_ns{}, max_write_ns{}, cancelled{}, refaults{}, compact_ns{};
+        std::atomic<uint64_t> reused_blocks{}, image_spills{}, storage_backoffs{}, gathered{};
+        std::atomic<uint64_t> clean_ro_discards{}, clean_ro_reads{}, clean_ro_read_ns{};
+    } residency_;
+    void LogResidency();
+    std::atomic<uint32_t> swap_readers_{0};
+    std::atomic<uint64_t> last_swap_read_ns_{0};
+    std::atomic<uint64_t> write_after_ns_{0};
+    uint16_t AllocSwapBlock();
+    uint16_t AllocSwapRun(size_t count);
+    void FreeSwapBlock(uint16_t blk);
+    void FreeSwapSlot(uint16_t blk, uint32_t size_word);
+    FlexSlab flex_slabs_[kMaxFlexPackSlabs]{};
+    size_t flex_slab_count_ = 0;
+    PackedSlot* packed_slots_ = nullptr;
+    uint32_t packed_cursor_ = 0;
+    uint64_t swap_block_used_[kMaxSwapBlocks / 64]{};
+    uint16_t swap_block_refcnt_[kMaxSwapBlocks]{};
+    int swap_fd_ = -1;
+    bool swap_o_direct_ = false;
+    std::atomic<bool> swap_preallocated_{false};
+    std::atomic<size_t> swap_prealloc_blocks_{0};
+
+    // Lock-free single-producer / multi-consumer stock ring of pre-zeroed 64 KiB phys offsets
+    struct StockSlot {
+        std::atomic<uint64_t> seq{0};
+        int64_t phys = -1;
+    };
+    StockSlot stock_ring_[kStockCapacity]{};
+    std::atomic<uint64_t> stock_head_{0};
+    std::atomic<uint64_t> stock_tail_{0};
+
+    pthread_t stock_thread_{};
+    bool stock_thread_running_ = false;
+    pthread_t pack_thread_{};
+    bool pack_thread_running_ = false;
+    pthread_t prefetch_thread_{};
+    bool prefetch_thread_running_ = false;
+    std::atomic<bool> stop_stock_{false};
+
+    DirtyBitmap dirty_bitmap_{};
+
+    std::atomic<uint64_t> backing_faults_{0};
+    std::atomic<uint64_t> rewarm_faults_{0};
+    std::atomic<uint64_t> unpack_faults_{0};
+    std::atomic<uint64_t> packed_units_{0};
+    std::atomic<uint64_t> total_packed_units_{0};
+    std::atomic<uint64_t> packed_zero_units_{0};
+    std::atomic<uint64_t> packed_swap_units_{0};
+    std::atomic<uint64_t> live_uncomp_swap_units_{0};
+    std::atomic<uint64_t> packed_clean_ro_units_{0};
+    std::atomic<uint64_t> packed_bytes_{0};
+    std::atomic<uint64_t> stock_hits_{0};
+    std::atomic<uint64_t> stock_misses_{0};
+    std::atomic<uint64_t> total_fault_ns_{0};
+    std::atomic<uint64_t> max_fault_ns_{0};
+
+    static constexpr size_t kMaxLazyRanges = 2048;
+    struct LazyRangeSlot {
+        std::atomic<uint64_t> va{0};
+        std::atomic<uint64_t> size{0};
+        std::atomic<size_t> first_unit{0};
+    };
+    struct LazyRangeSnap {
+        uint64_t va = 0;
+        uint64_t size = 0;
+        size_t first_unit = 0;
+        size_t count = 0;
+        size_t slot = 0;
+    };
+    size_t SnapshotLazyRanges(LazyRangeSnap* out) const;
+    size_t DrainPackedDmToSwapStep(void* dctx_ptr, uint8_t* gather_tmp, uint8_t* comp_tmp,
+                                   uint8_t* swap_batch_buf, size_t max_batch,
+                                   const LazyRangeSnap* ranges, size_t range_cnt,
+                                   uint32_t cur_now_sec, uint64_t dm_free_bytes,
+                                   size_t max_slabs, size_t max_units, bool pace_sleep,
+                                   bool allow_flex_rotate = false);
+    bool FindLazyRangeForVa(uint64_t gva, size_t len, LazyRangeSnap* out) const;
+    bool FindLazyRangeForUnit(size_t u, LazyRangeSnap* out) const;
+
+    LazyRangeSlot lazy_ranges_[kMaxLazyRanges]{};
+    std::atomic<size_t> lazy_range_hi_{1};
+    std::atomic<uint64_t> lazy_ranges_gen_{1};
+    std::atomic<uint32_t> retired_packed_slots_{0};
+    std::atomic<uint32_t> packer_mode_{0};
+    std::atomic<uint32_t> scene_transition_reclaim_{0};
+    std::atomic<uint32_t> transition_start_sec_{0};
+    std::atomic<uint32_t> transition_end_sec_{0};
+    std::atomic<uint32_t> transition_reset_cursor_{0};
+    std::atomic<uint32_t> transition_pass_done_{1};
+    std::atomic<uint32_t> host_io_active_{0};
+    std::atomic<uint32_t> packer_parking_{0};
+    std::atomic<uint32_t> emergency_reclaim_waiters_{0};
+    std::atomic<uint32_t> external_dm_waiters_{0};
+    pthread_mutex_t park_io_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    uint64_t launch_ns_ = 0;
+
+    bool initialized_ = false;
+};
+
+} // namespace mariachii::memory

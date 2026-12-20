@@ -1,0 +1,23 @@
+Mariachii GameDB
+================
+
+The offline catalog contains application identifiers and multilingual labels
+from Wikidata property P11072 and labels for works identified by P400
+on platform Q122761124, retrieved on 2026-12-17. This structured data
+is available under the Creative Commons CC0 1.0 Universal dedication.
+
+https://www.wikidata.org/wiki/Property:P11072
+https://www.wikidata.org/wiki/Q122761124
+https://www.wikidata.org/wiki/Wikidata:Licensing
+https://creativecommons.org/publicdomain/zero/1.0/
+
+The offline snapshot omits conflicting identifiers. Identifiers cover both
+generations of applications. A work can supply a missing translation only
+when the full catalog name matches uniquely. Work keys have their own
+namespace. They never identify applications. Coverage varies by language.
+
+The launcher can download application names from Switchbrew and metadata
+and artwork from the LaunchBox Games Database. These optional downloads
+stay in the user's local cache and fall outside this snapshot's CC0
+dedication. See LICENSE-GameDB.txt for the source links.
+Trademarks remain the property of their respective owners.

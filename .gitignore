@@ -1,0 +1,24 @@
+build/
+build-host/
+dist/
+.deps/
+*.o
+*.obj
+*.a
+*.elf
+*.bin
+*.log
+*.out
+scratch/
+__pycache__/
+*.mframe
+
+# Private captures, device caches and test inputs
+*.spv
+*.ppm
+*.rdc
+*.lxtrace
+*.profdata
+*.profraw
+*.nup
+*.nro

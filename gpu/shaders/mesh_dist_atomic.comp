@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+#version 450
+
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer PayloadBuf { uint payload[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer OffsetsBuf { uint offsets[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer ArgsBuf { uint args[]; };
+layout(set = 0, binding = 3, std430) buffer CounterBuf { uint counter[]; };
+layout(push_constant) uniform PC {
+    uint tasks;
+    uint payload_words;
+    uint capacity_words;
+    uint block_words;
+    uint vertices_per_group;
+    uint max_groups;
+} pc;
+
+void main() {
+    uint total = 0u;
+    for (uint task = 0u; task < pc.tasks; ++task) {
+        offsets[task] = total;
+        total += payload[task * pc.payload_words + 1u];
+    }
+
+    // Reserve space once for this draw. Clamp the dispatch to the available output.
+    uint base = atomicAdd(counter[0], total * pc.block_words);
+    uint available = base < pc.capacity_words ? pc.capacity_words - base : 0u;
+    uint groups = min(min(total, available / pc.block_words), pc.max_groups);
+    args[0] = groups;
+    args[1] = 1u;
+    args[2] = 1u;
+    args[3] = total;
+    args[4] = groups * pc.vertices_per_group;
+    args[5] = 1u;
+    args[6] = 0u;
+    args[7] = 0u;
+    args[8] = base;
+    args[9] = pc.tasks;
+}

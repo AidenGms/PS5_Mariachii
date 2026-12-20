@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+#version 450
+
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer InArgs { uint in_words[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer OutArgs { uint out_words[]; };
+layout(push_constant) uniform PC {
+    uint max_groups;
+    uint verts_per_group;
+};
+
+void main() {
+    uint cnt = in_words[0];
+    uint g = min(cnt, max_groups);
+    // Dispatch dimensions and the original count, followed by the draw command.
+    out_words[0] = g;
+    out_words[1] = 1u;
+    out_words[2] = 1u;
+    out_words[3] = cnt;
+    out_words[4] = g * verts_per_group;
+    out_words[5] = 1u;
+    out_words[6] = 0u;
+    out_words[7] = 0u;
+}

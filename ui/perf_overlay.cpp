@@ -1,0 +1,181 @@
+#include "ui/perf_overlay.h"
+#include "ui/creator.h"
+#include "platform/ps5/log.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+
+namespace mariachii::ui {
+
+void PerfOverlay::Configure(UiRenderer* renderer, const MariachiiConfig& cfg, const char* title_name) {
+    renderer_ = renderer;
+    mode_.store(static_cast<uint32_t>(cfg.overlay_mode), std::memory_order_release);
+    pos_ = cfg.overlay_pos;
+    interface_language_ = cfg.interface_language;
+    hotkey_ = cfg.overlay_hotkey;
+    opacity_ = std::clamp(static_cast<float>(cfg.overlay_opacity_pct) / 100.0f, 0.45f, 0.96f);
+    std::snprintf(title_buf_, sizeof(title_buf_), "%s", (title_name && title_name[0]) ? title_name : "Mariachii");
+    std::memset(dt_history_, 0, sizeof(dt_history_));
+    hist_head_ = 0;
+    hist_count_ = 0;
+    ema_dt_ms_ = 16.67f;
+    ema_cpu_ms_ = 0.0f;
+    ema_gpu_ms_ = 0.0f;
+    sample_count_ = 0;
+}
+
+void PerfOverlay::CycleMode() {
+    const uint32_t cur = mode_.load(std::memory_order_acquire);
+    const uint32_t next = (cur + 1u) % static_cast<uint32_t>(OverlayMode::Count);
+    mode_.store(next, std::memory_order_release);
+    last_toast_ns_ = platform::NowNs();
+}
+
+void PerfOverlay::PushFrameSample(const PerfFrameSample& s) {
+    last_ = s;
+    const float dt = std::clamp(s.frame_dt_ms, 1.0f, 100.0f);
+    dt_history_[hist_head_] = dt;
+    hist_head_ = (hist_head_ + 1u) % kHistoryLen;
+    if (hist_count_ < kHistoryLen) ++hist_count_;
+
+    const float a = (sample_count_ < 15u) ? 0.25f : 0.08f;
+    ema_dt_ms_ = ema_dt_ms_ * (1.0f - a) + dt * a;
+    ema_cpu_ms_ = ema_cpu_ms_ * (1.0f - a) + s.cpu_total_ms * a;
+    ema_gpu_ms_ = ema_gpu_ms_ * (1.0f - a) + s.gpu_busy_ms * a;
+    ema_parse_ms_ = ema_parse_ms_ * (1.0f - a) + s.parse_ms * a;
+    ema_vb_ms_ = ema_vb_ms_ * (1.0f - a) + s.vb_ms * a;
+    ema_tex_ms_ = ema_tex_ms_ * (1.0f - a) + s.tex_ms * a;
+    ema_rec_ms_ = ema_rec_ms_ * (1.0f - a) + s.rec_ms * a;
+    ++sample_count_;
+}
+
+void PerfOverlay::Render(VkCommandBuffer cb, VkImageView target_view,
+                         uint32_t w, uint32_t h, uint32_t frame_slot) {
+    const OverlayMode m = Mode();
+    if (!renderer_ || !renderer_->IsReady() || m == OverlayMode::Off) return;
+
+    renderer_->BeginBuild();
+
+    const float fps = std::min(999.9f, 1000.0f / std::max(ema_dt_ms_, 1.0f));
+    const Color fps_col = (fps >= 58.0f) ? Color::Hex(0x1EE08A)
+                        : ((fps >= 45.0f) ? Color::Hex(0xFFC83D) : Color::Hex(0xFF3E64));
+    const Color panel_bg = Color::Hex(0x0D0F17, opacity_);
+    const Color border_c = Color::Hex(0x34394E, std::min(1.0f, opacity_ + 0.12f));
+    const Color text_hi = Color::Hex(0xF5F6FA);
+    const Color text_sub = Color::Hex(0xA6ACC2);
+    const Color coral = Color::Hex(0xFF2E5B);
+    const Color amber = Color::Hex(0xFF8A2B);
+
+    // Panel dimensions per mode (1920x1080 virtual pixels)
+    float pw = 178.0f, ph = 52.0f;
+    if (m == OverlayMode::Compact) { pw = 372.0f; ph = 86.0f; }
+    else if (m == OverlayMode::Full) { pw = 468.0f; ph = 248.0f; }
+
+    constexpr float kMargin = 28.0f;
+    float px = kMargin;
+    float py = kMargin;
+    if (pos_ == OverlayPos::TopRight || pos_ == OverlayPos::BottomRight) {
+        px = static_cast<float>(UiRenderer::kVirtualW) - kMargin - pw;
+    }
+    if (pos_ == OverlayPos::BottomLeft || pos_ == OverlayPos::BottomRight) {
+        py = static_cast<float>(UiRenderer::kVirtualH) - kMargin - ph;
+    }
+
+    // Subtle shadow + glassmorphic container + Mariachii coral-to-amber top accent bar
+    renderer_->DrawShadow(px, py + 4.0f, pw, ph, 14.0f, Color::Hex(0x000000, 0.45f), 14.0f);
+    renderer_->DrawRect(px, py, pw, ph, 14.0f, panel_bg, border_c, 1.5f);
+    renderer_->DrawGradientRect(px + 12.0f, py + 1.0f, pw - 24.0f, 3.0f, 1.5f, coral, amber, 1.0f);
+
+    char buf[128];
+    if (m == OverlayMode::Minimal) {
+        // Status dot + bold FPS readout
+        renderer_->DrawRect(px + 16.0f, py + 20.0f, 12.0f, 12.0f, 6.0f, fps_col);
+        std::snprintf(buf, sizeof(buf), "%.1f", fps);
+        renderer_->DrawText(px + 38.0f, py + 9.0f, buf, 30.0f, fps_col, true);
+        renderer_->DrawText(px + 118.0f, py + 15.0f, "FPS", 18.0f, text_sub, true);
+    } else if (m == OverlayMode::Compact) {
+        renderer_->DrawRect(px + 16.0f, py + 19.0f, 10.0f, 10.0f, 5.0f, fps_col);
+        std::snprintf(buf, sizeof(buf), "%.1f FPS", fps);
+        renderer_->DrawText(px + 34.0f, py + 10.0f, buf, 26.0f, fps_col, true);
+        std::snprintf(buf, sizeof(buf), "%.2f ms", ema_dt_ms_);
+        renderer_->DrawText(px + pw - 18.0f, py + 12.0f, buf, 22.0f, text_hi, true, TextAlign::Right);
+
+        std::snprintf(buf, sizeof(buf), "CPU %.1fms  |  GPU %.1fms  |  %u draws",
+                      ema_cpu_ms_, ema_gpu_ms_, last_.draws);
+        renderer_->DrawText(px + 16.0f, py + 50.0f, buf, 18.0f, text_sub, false);
+    } else {
+        // Full HUD: Header + FPS + 120-frame live frame-time sparkline + CPU/GPU/VRAM breakdown
+        renderer_->DrawRect(px + 16.0f, py + 20.0f, 10.0f, 10.0f, 5.0f, fps_col);
+        std::snprintf(buf, sizeof(buf), "%.1f", fps);
+        renderer_->DrawText(px + 34.0f, py + 9.0f, buf, 30.0f, fps_col, true);
+        renderer_->DrawText(px + 108.0f, py + 16.0f, "FPS", 17.0f, text_sub, true);
+
+        std::snprintf(buf, sizeof(buf), "%.2f ms", ema_dt_ms_);
+        renderer_->DrawText(px + pw - 18.0f, py + 13.0f, buf, 22.0f, text_hi, true, TextAlign::Right);
+
+        // Sparkline box (120 frames, 0..33.3ms vertical scale with 16.67ms emerald target line)
+        const float gx = px + 16.0f;
+        const float gy = py + 52.0f;
+        const float gw = pw - 32.0f;
+        const float gh = 68.0f;
+        renderer_->DrawRect(gx, gy, gw, gh, 8.0f, Color::Hex(0x07080D, 0.78f), Color::Hex(0x252A3C, 0.9f), 1.0f);
+
+        // 16.67 ms target line (halfway down the 33.33 ms scale)
+        const float y60 = gy + gh * 0.5f;
+        renderer_->DrawRect(gx + 4.0f, y60, gw - 8.0f, 1.2f, 0.0f, Color::Hex(0x1EE08A, 0.35f));
+        renderer_->DrawText(gx + gw - 6.0f, y60 - 15.0f, "16.7ms", 12.0f, Color::Hex(0x1EE08A, 0.7f),
+                            false, TextAlign::Right);
+
+        if (hist_count_ >= 2u) {
+            const uint32_t n = hist_count_;
+            const float step_x = (gw - 10.0f) / static_cast<float>(kHistoryLen - 1u);
+            const uint32_t start = (hist_head_ + kHistoryLen - n) % kHistoryLen;
+            for (uint32_t i = 0; i < n; ++i) {
+                const float v = dt_history_[(start + i) % kHistoryLen];
+                const float norm = std::clamp(v / 33.33f, 0.04f, 1.0f);
+                const float bar_h = norm * (gh - 8.0f);
+                const float bx = gx + 5.0f + static_cast<float>(kHistoryLen - n + i) * step_x;
+                const float by = gy + gh - 4.0f - bar_h;
+                const Color bc = (v <= 17.5f) ? Color::Hex(0x1EE08A, 0.88f)
+                               : ((v <= 24.0f) ? Color::Hex(0xFFC83D, 0.90f) : Color::Hex(0xFF2E5B, 0.95f));
+                renderer_->DrawRect(bx, by, std::max(step_x - 0.8f, 2.0f), bar_h, 1.0f, bc);
+            }
+        }
+
+        // Row 1: CPU stage breakdown
+        std::snprintf(buf, sizeof(buf), "CPU  %.1f ms   (P %.1f  VB %.1f  T %.1f  4W %.1f)",
+                      ema_cpu_ms_, ema_parse_ms_, ema_vb_ms_, ema_tex_ms_, ema_rec_ms_);
+        renderer_->DrawText(px + 16.0f, py + 132.0f, buf, 16.5f, text_hi, false);
+
+        const auto& words = Words(interface_language_);
+        auto line = [&](float y, Color color) {
+            const float room = pw - 32;
+            const float scale = std::min(1.f, room / std::max(1.f, renderer_->MeasureText(buf, 16.5f)));
+            renderer_->DrawText(px + 16, py + y, buf, 16.5f * scale, color);
+        };
+        std::snprintf(buf, sizeof(buf), "GPU  %.1f ms   |   %u %s   |   %u %s",
+                      ema_gpu_ms_, last_.draws, words.draws, last_.passes, words.passes);
+        line(158, Color::Hex(0xFFC83D));
+        if (last_.dm_packed_mib > 0u) {
+            std::snprintf(buf, sizeof(buf), "VRAM %u MiB   |   DM %s %u MiB  (Z %u)",
+                          last_.tex_vram_mib, words.free_memory, last_.dm_free_mib, last_.dm_packed_mib);
+        } else {
+            std::snprintf(buf, sizeof(buf), "VRAM %u MiB   |   DM %s %u MiB",
+                          last_.tex_vram_mib, words.free_memory, last_.dm_free_mib);
+        }
+        line(184, text_sub);
+
+        renderer_->DrawRect(px + 16, py + 212, pw - 32, 1, 0, Color::Hex(0x282D3F, .8f));
+        renderer_->DrawText(px + 16, py + 219, "Mariachii", 13.5f, coral, true);
+        DrawXCredit(*renderer_, px + 98, py + 229, 13.5f, text_hi);
+        if (hotkey_ < 2) {
+            std::snprintf(buf, sizeof(buf), "%s   %s", hotkey_ ? words.touchpad : "L3+R3", words.mode);
+            renderer_->DrawText(px + pw - 16, py + 219, buf, 13.5f, text_sub, false, TextAlign::Right, 224);
+        }
+    }
+
+    renderer_->RecordOverlayPass(cb, target_view, w, h, frame_slot);
+}
+
+} // namespace mariachii::ui

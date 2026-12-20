@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="60" viewBox="0 0 960 60" fill="none">
+  <defs>
+    <linearGradient id="rail" gradientUnits="userSpaceOnUse" x1="0" x2="412">
+      <stop stop-color="#19989A" stop-opacity="0"/>
+      <stop offset=".62" stop-color="#19989A"/>
+      <stop offset="1" stop-color="#FDB447"/>
+    </linearGradient>
+    <path id="star" d="M0-9Q1-1 7 0Q1 1 0 9Q-1 1-7 0Q-1-1 0-9" fill="#F6A428"/>
+    <g id="side">
+      <path d="M0 35h414" stroke="url(#rail)" stroke-width="2"/>
+      <path d="m416 35 6-4 6 4-6 4z" fill="#FAC24D"/>
+      <path d="m432 35 7-7 7 7-7 7z" fill="#F03461"/>
+      <circle cx="439" cy="35" r="2.8" fill="#FFC650"/>
+      <use href="#star" x="425" y="18"/>
+      <circle cx="444" cy="12" r="1.8" fill="#18AEAF"/>
+    </g>
+  </defs>
+  <use href="#side"/>
+  <use href="#side" transform="translate(960) scale(-1 1)"/>
+  <path d="M474 15l-6-9h24l-6 9" stroke="#148789" stroke-linejoin="round" stroke-width="3"/>
+  <path d="M459 47h42M465 42l-10 13m40-13 10 13m-42-2h34" stroke="#178D91" stroke-linecap="round" stroke-width="3"/>
+  <rect x="459" y="13" width="42" height="34" rx="9" fill="#D01A47"/>
+  <rect x="459" y="11" width="42" height="33" rx="9" fill="#FF5342"/>
+  <path d="M459 31h42v4h-42z" fill="#FFBE3F"/>
+  <path d="M463 29v-6q0-7 8-7h18q8 0 8 7v6z" fill="#173A5D"/>
+  <path d="M474 16v13m12-13v13" stroke="#FFC44A" stroke-width="2.5"/>
+  <circle cx="480" cy="36" r="5" fill="#FFB435"/>
+  <circle cx="480" cy="36" r="3" fill="#FFF6CF"/>
+</svg>
