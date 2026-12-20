@@ -176,8 +176,11 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
     }
 #endif
 
+    VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT gpl_props{};
+    gpl_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT;
     desc_buf_props = {};
     desc_buf_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT;
+    desc_buf_props.pNext = &gpl_props;
     vk12_props = {};
     vk12_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES;
     vk12_props.pNext = &desc_buf_props;
@@ -224,6 +227,9 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
     bool ext_max_reconv = false;
     bool ext_xfb = false;
     bool ext_swap_maint1 = false;
+    bool ext_eds3 = false;
+    bool ext_gpl = false;
+    bool ext_pipe_lib = false;
     if (pfnEnumDevExts) {
         uint32_t ec = 0;
         pfnEnumDevExts(physical_device, nullptr, &ec, nullptr);
@@ -251,6 +257,12 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
                     ext_xfb = true;
                 } else if (std::strcmp(e.extensionName, VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) == 0) {
                     ext_swap_maint1 = true;
+                } else if (std::strcmp(e.extensionName, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME) == 0) {
+                    ext_eds3 = true;
+                } else if (std::strcmp(e.extensionName, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) == 0) {
+                    ext_gpl = true;
+                } else if (std::strcmp(e.extensionName, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) == 0) {
+                    ext_pipe_lib = true;
                 }
             }
         }
@@ -258,6 +270,10 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
     (void)ext_wg_explicit;
     (void)ext_attr_robust;
 
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT avail_eds3{};
+    avail_eds3.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT;
+    VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT avail_gpl{};
+    avail_gpl.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT;
     VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT avail_swap_maint1{};
     avail_swap_maint1.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT;
     VkPhysicalDeviceTransformFeedbackFeaturesEXT avail_xfb{};
@@ -275,6 +291,8 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
     VkPhysicalDeviceDescriptorBufferFeaturesEXT avail_db{};
     avail_db.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT;
     void* avail_tail = nullptr;
+    if (ext_eds3) { avail_eds3.pNext = avail_tail; avail_tail = &avail_eds3; }
+    if (ext_gpl && ext_pipe_lib) { avail_gpl.pNext = avail_tail; avail_tail = &avail_gpl; }
     if (enable_wsi_swapchain && inst_surf_maint1 && ext_swap_maint1) {
         avail_swap_maint1.pNext = avail_tail;
         avail_tail = &avail_swap_maint1;
@@ -364,6 +382,31 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
     const bool enable_xfb = ext_xfb && (avail_xfb.transformFeedback == VK_TRUE);
     const bool enable_swap_maint1 = enable_wsi_swapchain && inst_surf_maint1 && ext_swap_maint1 &&
                                     (avail_swap_maint1.swapchainMaintenance1 == VK_TRUE);
+    const bool enable_eds3 = ext_eds3 &&
+                             (avail_eds3.extendedDynamicState3ColorBlendEnable == VK_TRUE ||
+                              avail_eds3.extendedDynamicState3ColorBlendEquation == VK_TRUE ||
+                              avail_eds3.extendedDynamicState3ColorWriteMask == VK_TRUE ||
+                              avail_eds3.extendedDynamicState3DepthClampEnable == VK_TRUE ||
+                              avail_eds3.extendedDynamicState3AlphaToCoverageEnable == VK_TRUE ||
+                              avail_eds3.extendedDynamicState3PolygonMode == VK_TRUE ||
+                              avail_eds3.extendedDynamicState3LogicOpEnable == VK_TRUE);
+    const bool enable_gpl = ext_gpl && ext_pipe_lib && (avail_gpl.graphicsPipelineLibrary == VK_TRUE) &&
+                            (gpl_props.graphicsPipelineLibraryFastLinking == VK_TRUE);
+
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3_feat{};
+    eds3_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT;
+    // Keep alphaToOneEnable statically VK_FALSE so RADV GFX10.1 does not route MRTZ via PS epilogs.
+    eds3_feat.extendedDynamicState3ColorBlendEnable = avail_eds3.extendedDynamicState3ColorBlendEnable;
+    eds3_feat.extendedDynamicState3ColorBlendEquation = avail_eds3.extendedDynamicState3ColorBlendEquation;
+    eds3_feat.extendedDynamicState3ColorWriteMask = avail_eds3.extendedDynamicState3ColorWriteMask;
+    eds3_feat.extendedDynamicState3DepthClampEnable = avail_eds3.extendedDynamicState3DepthClampEnable;
+    eds3_feat.extendedDynamicState3AlphaToCoverageEnable = avail_eds3.extendedDynamicState3AlphaToCoverageEnable;
+    eds3_feat.extendedDynamicState3PolygonMode = avail_eds3.extendedDynamicState3PolygonMode;
+    eds3_feat.extendedDynamicState3LogicOpEnable = avail_eds3.extendedDynamicState3LogicOpEnable;
+
+    VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gpl_feat{};
+    gpl_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT;
+    gpl_feat.graphicsPipelineLibrary = VK_TRUE;
 
     VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT swap_maint1_feat{};
     swap_maint1_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT;
@@ -399,6 +442,8 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
     VkPhysicalDeviceDescriptorBufferFeaturesEXT desc_buf_feat{};
     desc_buf_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT;
     void* feat_tail = nullptr;
+    if (enable_eds3) { eds3_feat.pNext = feat_tail; feat_tail = &eds3_feat; }
+    if (enable_gpl) { gpl_feat.pNext = feat_tail; feat_tail = &gpl_feat; }
     if (enable_swap_maint1) { swap_maint1_feat.pNext = feat_tail; feat_tail = &swap_maint1_feat; }
     if (enable_xfb) { xfb_feat.pNext = feat_tail; feat_tail = &xfb_feat; }
     if (enable_max_reconv) { max_reconv_feat.pNext = feat_tail; feat_tail = &max_reconv_feat; }
@@ -480,6 +525,11 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
     if (enable_coop_mat) dev_exts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
     if (enable_max_reconv) dev_exts.push_back(VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME);
     if (enable_xfb) dev_exts.push_back(VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME);
+    if (enable_eds3) dev_exts.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
+    if (enable_gpl) {
+        dev_exts.push_back(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
+        dev_exts.push_back(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+    }
 
     VkPhysicalDeviceVulkan11Features vk11_feat{};
     vk11_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
@@ -638,11 +688,54 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
     LOAD_DEV(CmdSetStencilOp);
     LOAD_DEV(CmdSetPrimitiveTopology);
     LOAD_DEV(CmdSetPrimitiveRestartEnable);
+    LOAD_DEV(CmdSetRasterizerDiscardEnable);
     has_vk13_dyn_state = (CmdSetCullMode != nullptr && CmdSetFrontFace != nullptr &&
                           CmdSetDepthTestEnable != nullptr && CmdSetDepthWriteEnable != nullptr &&
                           CmdSetDepthCompareOp != nullptr && CmdSetDepthBiasEnable != nullptr &&
                           CmdSetStencilTestEnable != nullptr && CmdSetStencilOp != nullptr &&
                           CmdSetPrimitiveTopology != nullptr && CmdSetPrimitiveRestartEnable != nullptr);
+    if (enable_eds3) {
+        LOAD_DEV(CmdSetColorBlendEnableEXT);
+        LOAD_DEV(CmdSetColorBlendEquationEXT);
+        LOAD_DEV(CmdSetColorWriteMaskEXT);
+        LOAD_DEV(CmdSetDepthClampEnableEXT);
+        LOAD_DEV(CmdSetAlphaToCoverageEnableEXT);
+        LOAD_DEV(CmdSetPolygonModeEXT);
+        LOAD_DEV(CmdSetLogicOpEnableEXT);
+        has_eds3_color_blend_enable = (eds3_feat.extendedDynamicState3ColorBlendEnable == VK_TRUE &&
+                                       CmdSetColorBlendEnableEXT != nullptr);
+        has_eds3_color_blend_equation = (eds3_feat.extendedDynamicState3ColorBlendEquation == VK_TRUE &&
+                                         CmdSetColorBlendEquationEXT != nullptr);
+        has_eds3_color_write_mask = (eds3_feat.extendedDynamicState3ColorWriteMask == VK_TRUE &&
+                                     CmdSetColorWriteMaskEXT != nullptr);
+        has_eds3_depth_clamp_enable = (eds3_feat.extendedDynamicState3DepthClampEnable == VK_TRUE &&
+                                       CmdSetDepthClampEnableEXT != nullptr);
+        has_eds3_alpha_to_coverage = (eds3_feat.extendedDynamicState3AlphaToCoverageEnable == VK_TRUE &&
+                                      CmdSetAlphaToCoverageEnableEXT != nullptr);
+        has_eds3_polygon_mode = (eds3_feat.extendedDynamicState3PolygonMode == VK_TRUE &&
+                                 CmdSetPolygonModeEXT != nullptr);
+        has_eds3_logic_op_enable = (eds3_feat.extendedDynamicState3LogicOpEnable == VK_TRUE &&
+                                    CmdSetLogicOpEnableEXT != nullptr);
+        has_eds3_blend = has_eds3_color_blend_enable && has_eds3_color_blend_equation;
+    }
+    has_gpl_fast_link = enable_gpl;
+    has_gpl_indep_interp = enable_gpl && (gpl_props.graphicsPipelineLibraryIndependentInterpolationDecoration == VK_TRUE);
+#ifdef MARIACHII_HOST_BUILD
+    if (std::getenv("MARIACHII_NO_GPL")) {
+        has_gpl_fast_link = false;
+        has_gpl_indep_interp = false;
+    }
+    if (std::getenv("MARIACHII_NO_EDS3")) {
+        has_eds3_blend = has_eds3_color_blend_enable = has_eds3_color_blend_equation = false;
+        has_eds3_color_write_mask = has_eds3_depth_clamp_enable = has_eds3_alpha_to_coverage = false;
+        has_eds3_polygon_mode = has_eds3_logic_op_enable = false;
+    }
+#endif
+    platform::Log("vk_ctx: dyn13=%d vi_dyn=%d eds3(blend=%d mask=%d dclamp=%d a2c=%d) gpl_fast=%d",
+                  has_vk13_dyn_state ? 1 : 0, (enable_vi_dyn ? 1 : 0),
+                  has_eds3_blend ? 1 : 0, has_eds3_color_write_mask ? 1 : 0,
+                  has_eds3_depth_clamp_enable ? 1 : 0, has_eds3_alpha_to_coverage ? 1 : 0,
+                  has_gpl_fast_link ? 1 : 0);
     LOAD_DEV(CmdSetVertexInputEXT);
     has_vertex_input_dynamic_state = (enable_vi_dyn && CmdSetVertexInputEXT != nullptr);
     has_vertex_attribute_divisor = enable_vi_div;

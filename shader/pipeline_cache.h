@@ -6,7 +6,11 @@
 
 #include <atomic>
 #include <cstdint>
+#include <pthread.h>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace mariachii::shader {
@@ -16,7 +20,14 @@ struct CompiledPipeline {
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkDescriptorSetLayout desc_layout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout desc_layout_fs = VK_NULL_HANDLE;
     bool owns_layouts = false;
+    bool owns_mesh_cs_pipes = true;
+    bool uses_split_sets = false;
+    size_t desc_set_size_vs = 0;
+    size_t desc_set_size_fs = 0;
+    uint32_t frag_color_mask = 0xFFFFFFFFu;
+    bool has_fs = true;
     double sass_compile_us = 0.0;
     double radv_aco_us = 0.0;
     size_t vs_spirv_bytes = 0;
@@ -104,6 +115,7 @@ public:
                                                     uint32_t stencil_state = 0u,
                                                     VkFormat depth_fmt = VK_FORMAT_D32_SFLOAT_S8_UINT, bool* out_transient_oom = nullptr);
     const CompiledPipeline* FindById(uint32_t pipeline_id) const;
+    size_t EntryCount() const { return entries_.size(); }
     uint64_t CollectCompileTime() { return compile_ns_.exchange(0, std::memory_order_relaxed); }
     bool HasAnyPtrListFill() const { return has_ptr_list_fill_; }
 
@@ -115,6 +127,7 @@ public:
         uint64_t gs_gpu_va = 0;
         uint64_t fs_gpu_va = 0;
         bool async_tag = false;
+        bool is_swapchain = false;
         Switch2GraphicsSpirvPair gfx_pair{};
         Switch2MeshSpirvBundle mesh_bundle{};
         Switch2SpirvOutput cs_out{};
@@ -189,6 +202,9 @@ public:
     // Stage B (post-wake, thread-safe across 4 CCX-1 workers): compile PendingAcoJob via RADV ACO.
     bool CompilePendingAco(const PendingAcoJob& job, CompiledPipeline* out_vk,
                            bool* out_transient_oom = nullptr) const;
+    // Returns true if a GPL graphics PendingAcoJob already has BOTH VS and FS libraries cached
+    // in RAM (so fast-link finishes in ~0.03 ms with zero ACO compile and should never be deferred).
+    bool IsGplFastLinkReady(const PendingAcoJob& job) const;
     // Main-thread commit of Stage B Vulkan handles into entries_[job.pipeline_id - 1].
     void CommitPendingAco(PendingAcoJob&& job, CompiledPipeline&& built, bool ok, bool transient_oom);
 
@@ -259,6 +275,50 @@ private:
                                    VkFormat depth_fmt, bool f2i_nan_indefinite) const;
     void SaveDiskCache();
 
+    struct GplKey128 {
+        uint64_t k0 = 0;
+        uint64_t k1 = 0;
+        bool operator==(const GplKey128& o) const { return k0 == o.k0 && k1 == o.k1; }
+    };
+    struct GplKey128Hash {
+        size_t operator()(const GplKey128& k) const noexcept {
+            return static_cast<size_t>(k.k0 ^ (k.k1 * 0x9E3779B97F4A7C15ull));
+        }
+    };
+    struct LayoutPairKey {
+        VkDescriptorSetLayout dsl0 = VK_NULL_HANDLE;
+        VkDescriptorSetLayout dsl1 = VK_NULL_HANDLE;
+        bool operator==(const LayoutPairKey& o) const { return dsl0 == o.dsl0 && dsl1 == o.dsl1; }
+    };
+    struct LayoutPairKeyHash {
+        size_t operator()(const LayoutPairKey& k) const noexcept {
+            const uint64_t a = reinterpret_cast<uint64_t>(k.dsl0);
+            const uint64_t b = reinterpret_cast<uint64_t>(k.dsl1);
+            return static_cast<size_t>((a * 0x9E3779B97F4A7C15ull) ^ (b * 0xBF58476D1CE4E5B9ull));
+        }
+    };
+
+    VkDescriptorSetLayout GetOrCreateCachedDsl(const std::vector<VkDescriptorSetLayoutBinding>& bindings,
+                                               uint32_t stage_tag) const;
+    VkPipelineLayout GetOrCreateIndependentLayout(VkDescriptorSetLayout dsl0, VkDescriptorSetLayout dsl1) const;
+    VkPipelineLayout GetOrCreateSingleSetLayout(VkDescriptorSetLayout dsl, uint32_t push_bytes,
+                                                VkShaderStageFlags push_stages) const;
+    VkPipeline GetOrCreateCachedMeshCompute(const std::vector<uint32_t>& spv, VkPipelineLayout layout,
+                                            bool* out_transient_oom) const;
+    VkPipeline GetOrCreateGplViLib(uint32_t topo_class, VkPrimitiveTopology vk_topo, bool* out_transient_oom) const;
+    VkPipeline GetOrCreateGplVsLib(const std::vector<uint32_t>& vs_spirv, VkDescriptorSetLayout vs_dsl,
+                                   VkPipelineLayout vs_layout, bool* out_transient_oom) const;
+    VkPipeline GetOrCreateGplFsLib(const std::vector<uint32_t>& fs_spirv, bool has_fs, bool use_sg32,
+                                   VkDescriptorSetLayout fs_dsl, VkPipelineLayout fs_layout,
+                                   bool* out_transient_oom) const;
+    VkPipeline GetOrCreateGplFoiLib(uint32_t att_cnt, const VkFormat* att_fmts, VkFormat eff_depth_fmt,
+                                    bool* out_transient_oom) const;
+    bool BuildSwitch2GplPipeline(uint64_t key, uint64_t vs_gpu_va, uint64_t fs_gpu_va,
+                                 const Switch2GraphicsSpirvPair& pair, uint32_t topology,
+                                 uint32_t att_cnt, const VkFormat* att_fmts, VkFormat eff_depth_fmt,
+                                 CompiledPipeline* out_cp, bool* out_transient_oom) const;
+    void DestroyGplCaches();
+
     gpu::VkContext* ctx_ = nullptr;
     VkPipelineLayout pipe_layout_ = VK_NULL_HANDLE;
     VkFormat color_format_ = VK_FORMAT_R8G8B8A8_UNORM;
@@ -269,6 +329,20 @@ private:
     std::vector<CompiledPipeline> entries_;
     std::vector<PendingAcoJob> pending_aco_;
     bool has_ptr_list_fill_ = false;
+
+    mutable pthread_mutex_t gpl_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    mutable pthread_cond_t gpl_cv_ = PTHREAD_COND_INITIALIZER;
+    mutable std::unordered_map<GplKey128, VkDescriptorSetLayout, GplKey128Hash> gpl_dsl_cache_;
+    mutable std::unordered_map<LayoutPairKey, VkPipelineLayout, LayoutPairKeyHash> gpl_layout_cache_;
+    mutable std::unordered_map<uint32_t, VkPipeline> gpl_vi_libs_;
+    mutable std::unordered_map<GplKey128, VkPipeline, GplKey128Hash> gpl_vs_libs_;
+    mutable std::unordered_map<GplKey128, VkPipeline, GplKey128Hash> gpl_fs_libs_;
+    mutable std::unordered_map<GplKey128, VkPipeline, GplKey128Hash> gpl_foi_libs_;
+    mutable std::unordered_map<GplKey128, VkPipelineLayout, GplKey128Hash> gpl_single_layout_cache_;
+    mutable std::unordered_map<GplKey128, VkPipeline, GplKey128Hash> gpl_mesh_cs_cache_;
+    mutable std::unordered_set<GplKey128, GplKey128Hash> gpl_inflight_vs_;
+    mutable std::unordered_set<GplKey128, GplKey128Hash> gpl_inflight_fs_;
+    mutable std::unordered_set<GplKey128, GplKey128Hash> gpl_inflight_cs_;
 };
 
 } // namespace mariachii::shader

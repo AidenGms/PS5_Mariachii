@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <vector>
 
@@ -134,6 +135,7 @@ struct Switch2GraphicsSpirvPair {
     uint32_t frag_color_mask = 0xFFFFFFFFu; // 4-bit RGBA written mask per RT0..RT7
     bool uses_render_area = false;
     bool uses_rescaling = false;
+    bool split_descriptor_sets = false;
     bool xfb_raster_discard = false;
     uint64_t xfb_layout_hash = 0ull;
     PtrListFillDesc ptr_list_fill{};
@@ -188,9 +190,98 @@ void SetHostShaderProfile(uint32_t max_subgroup_size, bool is_radv, uint32_t sg3
                           uint32_t max_compute_shared_memory_size = 65536u);
 void SetHostFloatControls(const HostFloatControls& fc);
 
+struct SpirvCompileStats {
+    uint64_t gfx_sass_compiles = 0;
+    uint64_t gfx_sass_ns = 0;
+    uint64_t vs_stage_hits = 0;
+    uint64_t fs_stage_hits = 0;
+    uint64_t cs_sass_compiles = 0;
+    uint64_t cs_sass_ns = 0;
+    uint64_t mesh_sass_compiles = 0;
+    uint64_t mesh_sass_ns = 0;
+    uint64_t disk_hits = 0;
+    uint64_t disk_misses = 0;
+};
+SpirvCompileStats GetSpirvCompileStats();
+
+struct PsoCompileStats {
+    uint64_t gfx_monolithic_n = 0;
+    uint64_t gfx_monolithic_ns = 0;
+    uint64_t gpl_vs_lib_n = 0;
+    uint64_t gpl_vs_lib_ns = 0;
+    uint64_t gpl_fs_lib_n = 0;
+    uint64_t gpl_fs_lib_ns = 0;
+    uint64_t gpl_foi_lib_n = 0;
+    uint64_t gpl_link_n = 0;
+    uint64_t gpl_link_ns = 0;
+    uint64_t cs_aco_n = 0;
+    uint64_t cs_aco_ns = 0;
+    uint64_t mesh_aco_n = 0;
+    uint64_t mesh_aco_ns = 0;
+    uint64_t async_deferred_draws = 0;
+    uint64_t async_completed_n = 0;
+};
+
+struct PsoTelemetryCounters {
+    std::atomic<uint64_t> gfx_monolithic_n{0};
+    std::atomic<uint64_t> gfx_monolithic_ns{0};
+    std::atomic<uint64_t> gpl_vs_lib_n{0};
+    std::atomic<uint64_t> gpl_vs_lib_ns{0};
+    std::atomic<uint64_t> gpl_fs_lib_n{0};
+    std::atomic<uint64_t> gpl_fs_lib_ns{0};
+    std::atomic<uint64_t> gpl_foi_lib_n{0};
+    std::atomic<uint64_t> gpl_link_n{0};
+    std::atomic<uint64_t> gpl_link_ns{0};
+    std::atomic<uint64_t> cs_aco_n{0};
+    std::atomic<uint64_t> cs_aco_ns{0};
+    std::atomic<uint64_t> mesh_aco_n{0};
+    std::atomic<uint64_t> mesh_aco_ns{0};
+    std::atomic<uint64_t> async_deferred_draws{0};
+    std::atomic<uint64_t> async_completed_n{0};
+};
+
+inline PsoTelemetryCounters& GlobalPsoTelemetry() {
+    static PsoTelemetryCounters s{};
+    return s;
+}
+
+inline PsoCompileStats GetGlobalPsoCompileStats() {
+    const auto& g = GlobalPsoTelemetry();
+    PsoCompileStats s{};
+    s.gfx_monolithic_n = g.gfx_monolithic_n.load(std::memory_order_relaxed);
+    s.gfx_monolithic_ns = g.gfx_monolithic_ns.load(std::memory_order_relaxed);
+    s.gpl_vs_lib_n = g.gpl_vs_lib_n.load(std::memory_order_relaxed);
+    s.gpl_vs_lib_ns = g.gpl_vs_lib_ns.load(std::memory_order_relaxed);
+    s.gpl_fs_lib_n = g.gpl_fs_lib_n.load(std::memory_order_relaxed);
+    s.gpl_fs_lib_ns = g.gpl_fs_lib_ns.load(std::memory_order_relaxed);
+    s.gpl_foi_lib_n = g.gpl_foi_lib_n.load(std::memory_order_relaxed);
+    s.gpl_link_n = g.gpl_link_n.load(std::memory_order_relaxed);
+    s.gpl_link_ns = g.gpl_link_ns.load(std::memory_order_relaxed);
+    s.cs_aco_n = g.cs_aco_n.load(std::memory_order_relaxed);
+    s.cs_aco_ns = g.cs_aco_ns.load(std::memory_order_relaxed);
+    s.mesh_aco_n = g.mesh_aco_n.load(std::memory_order_relaxed);
+    s.mesh_aco_ns = g.mesh_aco_ns.load(std::memory_order_relaxed);
+    s.async_deferred_draws = g.async_deferred_draws.load(std::memory_order_relaxed);
+    s.async_completed_n = g.async_completed_n.load(std::memory_order_relaxed);
+    return s;
+}
+
+inline void RecordAsyncDeferredDraw(uint64_t count = 1u) {
+    GlobalPsoTelemetry().async_deferred_draws.fetch_add(count, std::memory_order_relaxed);
+}
+
+inline void RecordAsyncCompletedPso(uint64_t count = 1u) {
+    GlobalPsoTelemetry().async_completed_n.fetch_add(count, std::memory_order_relaxed);
+}
+
+// Rewrites all OpDecorate <id> DescriptorSet <old> instructions in a SPIR-V module to new_set.
+void RewriteSpirvDescriptorSet(std::vector<uint32_t>& spv, uint32_t new_set);
+
 // Preloads the on-disk SPIR-V translation cache at startup (avoids UFS latency on first shader compile).
 void PreloadSpirvDiskCache();
 void FlushSpirvDiskCache();
+// Releases per-stage in-RAM SPIR-V caches across scene transitions (disk cache retains entries).
+void ClearStageRamCache();
 
 // Evaluates a Switch 2 Shader::Info::handle_programs bytecode program to produce a 32-bit TIC/TSC handle.
 uint32_t EvalSwitch2HandleProgram(const std::vector<uint32_t>& code,
@@ -240,6 +331,7 @@ struct ShaderEnvContext {
     bool has_tex_cb_slot = false;
     bool f2i_nan_indefinite = false; // Graphics SET_SHADER_CONTROL.FP32_F2I_NAN_BEHAVIOR
     bool is_maxwell_sass = false;    // Switch 1 native 64-bit Maxwell SM53 SASS (skip Ampere lowering)
+    bool split_descriptor_sets = false; // Place VS in DescriptorSet 0 and FS in DescriptorSet 1 for GPL fast-link
     bool has_xfb = false;
     bool xfb_raster_discard = false;
     uint64_t xfb_layout_hash = 0ull;

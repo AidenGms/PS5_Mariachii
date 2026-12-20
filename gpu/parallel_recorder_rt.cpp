@@ -2704,6 +2704,10 @@ void ParallelRecorder::PurgeForSceneTransition(const uint8_t* fastmem_base,
                                                uint64_t (*translate_va)(uint64_t gpu_va, void* user),
                                                void* user) {
     if (!initialized_ || !ctx_ || !ctx_->device) return;
+    steady_3d_frames_ = 0u;
+    DrainCompletedAsyncPipelines(nullptr, AsyncDrainMode::WaitAll);
+    DrainCompletedBgAco();
+    shader::ClearStageRamCache();
     FlushPendingPresents();
     CompleteSlotFence(0u);
     CompleteSlotFence(1u);

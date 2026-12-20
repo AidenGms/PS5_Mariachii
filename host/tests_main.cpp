@@ -28,6 +28,7 @@
 #include "gpu/parallel_recorder_internal.h"
 #include "gpu/tegra_regs.h"
 #include "gpu/tegra_swizzle.h"
+#include "gpu/test_shaders.h"
 #include "gpu/texture_cache.h"
 #include "loader/control_titles.h"
 #include "loader/npdm.h"
@@ -1307,6 +1308,36 @@ void TestPhase2NupVdecAndNativeOrder() {
         CHECK(o1.image == 1u && o1.pts_us == 33333ull,
               "vdec held-release clock re-anchor failed: got pts=%llu (want 33333, not dropped to 66666)",
               static_cast<unsigned long long>(o1.pts_us));
+        // Flush() after a decoded output is already queued must preserve outputs_ so GetOutputInfo()
+        // stays in step with completed syncpoints (prevents EOS Flush+GetOutputInfo asserts).
+        vdec.RegisterOrReleaseBuffer(1u, true, 12u);
+        for (int i = 0; i < 100 && vdec.CompletedSyncpt() < 103u; ++i) usleep(2000);
+        vdec.Flush();
+        video::VdecOutputInfo o2{};
+        CHECK(vdec.GetOutputInfo(&o2, 13u) && o2.image == 1u && o2.pts_us == 66666ull,
+              "vdec Flush() must preserve already-completed output ring entry (img=%u pts=%llu)",
+              o2.image, static_cast<unsigned long long>(o2.pts_us));
+        // Post-EOS ReleaseBuffer must NOT eagerly synthesize EOS outputs (keeps Flush+loop rings valid),
+        // while a client actively waiting past the 250 ms post-EOS grace window DOES drain cleanly.
+        CHECK(vdec.SubmitInput(nullptr, 0u, 99999ull, true, &sid), "vdec submit EOS");
+        const uint32_t eos_fence = vdec.RegisterOrReleaseBuffer(1u, true, 14u);
+        for (int i = 0; i < 100 && vdec.CompletedSyncpt() < eos_fence; ++i) usleep(2000);
+        video::VdecOutputInfo o_eos{};
+        CHECK(vdec.GetOutputInfo(&o_eos, 15u) && o_eos.end, "vdec EOS output received");
+        const uint32_t post_eos_fence = vdec.RegisterOrReleaseBuffer(1u, true, 16u);
+        CHECK(vdec.CompletedSyncpt() < post_eos_fence,
+              "post-EOS ReleaseBuffer must not eagerly advance syncpt before Wait/Flush");
+        vdec.NotifySyncptWaiter();
+        // Immediately (within 20 ms) it must NOT have drained yet (gives looping clients time to Flush).
+        usleep(20000);
+        CHECK(vdec.CompletedSyncpt() < post_eos_fence,
+              "post-EOS waiter must respect grace window before synthesizing EOS");
+        // After the 250 ms grace window without Flush/Submit, WorkerLoop drains the waiting fence.
+        for (int i = 0; i < 40 && vdec.CompletedSyncpt() < post_eos_fence; ++i) usleep(10000);
+        CHECK(vdec.CompletedSyncpt() >= post_eos_fence,
+              "post-EOS waiter must drain cleanly after grace window");
+        video::VdecOutputInfo o_drain{};
+        CHECK(vdec.GetOutputInfo(&o_drain, 17u) && o_drain.end, "drained synthetic EOS output available");
         vdec.Shutdown();
     }
 
@@ -1665,6 +1696,7 @@ void TestConfigQuitHotkey() {
     std::printf("[TEST] MariachiiConfig quit_hotkey masks & INI round-trip...\n");
     using ui::MariachiiConfig;
     MariachiiConfig def{};
+    CHECK(def.overlay_mode == ui::OverlayMode::Full, "Default overlay_mode must be Full (3)");
     CHECK(def.quit_hotkey == 0u, "Default quit_hotkey must be 0 (Touchpad + L1)");
     CHECK(MariachiiConfig::QuitHotkeyButtonMask(0u) == (0x00100000u | 0x00000400u),
           "Mode 0 mask must be Touchpad | L1");
@@ -2352,6 +2384,203 @@ static void TestFrameStatsCollector() {
     }
     const std::string jw = fs.FormatJson();
     CHECK(jw.find("\"frames\":4200,\"ring_n\":4096") != std::string::npos, "ring wrap caps ring_n=4096");
+
+    // Cold-cache hitch histogram (>33/>50/>100/>250ms) + compile_stall_ms + cold_compile JSON deltas
+    fs.Reset();
+    const auto before_def = shader::GetGlobalPsoCompileStats().async_deferred_draws;
+    const auto before_done = shader::GetGlobalPsoCompileStats().async_completed_n;
+    const float hitch_dts[] = {16.67f, 35.0f, 55.0f, 120.0f, 300.0f};
+    for (uint32_t i = 0; i < 5u; ++i) {
+        gpu::FrameStatsSample s{};
+        s.present_num = 9000u + i;
+        s.dt_ms = hitch_dts[i];
+        s.pso_compile_ms = (i >= 1u) ? (hitch_dts[i] - 16.0f) : 0.0f;
+        fs.Record(s);
+    }
+    shader::RecordAsyncDeferredDraw();
+    shader::RecordAsyncDeferredDraw();
+    shader::RecordAsyncCompletedPso();
+    CHECK(fs.hitch_gt33 == 4u && fs.hitch_gt50 == 3u && fs.hitch_gt100 == 2u && fs.hitch_gt250 == 1u,
+          "hitch histogram (%u,%u,%u,%u)", fs.hitch_gt33, fs.hitch_gt50, fs.hitch_gt100, fs.hitch_gt250);
+    const std::string jh = fs.FormatJson();
+    CHECK(jh.find("\"hitch_gt33\":4,\"hitch_gt50\":3,\"hitch_gt100\":2,\"hitch_gt250\":1") != std::string::npos,
+          "json hitch histogram");
+    CHECK(jh.find("\"async_deferred_draws\":2,\"async_completed_n\":1") != std::string::npos,
+          "json cold_compile async deltas");
+    CHECK(shader::GetGlobalPsoCompileStats().async_deferred_draws == before_def + 2u &&
+          shader::GetGlobalPsoCompileStats().async_completed_n == before_done + 1u,
+          "GlobalPsoTelemetry async counters incremented");
+    std::printf("  PASS\n");
+}
+
+static void TestColdCacheInvariants() {
+    std::printf("[TEST] Cold-Cache SPIR-V Set Rewrite & PendingAco Invariants...\n");
+    // 1. RewriteSpirvDescriptorSet: OpDecorate <id> DescriptorSet 0 -> 1 preserves validity & bindings
+    {
+        std::vector<uint32_t> spv(std::begin(gpu::kTestVertSpv), std::end(gpu::kTestVertSpv));
+        uint32_t ds_before = 0u, bind_before = 0u;
+        size_t i = 5u;
+        while (i < spv.size()) {
+            const uint32_t wc = spv[i] >> 16;
+            const uint32_t op = spv[i] & 0xFFFFu;
+            if (wc == 0u || i + wc > spv.size()) break;
+            if (op == 71u && wc == 4u) {
+                if (spv[i + 2u] == 34u && spv[i + 3u] == 0u) ++ds_before;
+                if (spv[i + 2u] == 33u && spv[i + 3u] == 0u) ++bind_before;
+            }
+            i += wc;
+        }
+        CHECK(ds_before == 1u && bind_before == 1u, "kTestVertSpv has 1 DescriptorSet=0 and 1 Binding=0");
+        shader::RewriteSpirvDescriptorSet(spv, 1u);
+        uint32_t ds0_after = 0u, ds1_after = 0u, bind_after = 0u;
+        i = 5u;
+        while (i < spv.size()) {
+            const uint32_t wc = spv[i] >> 16;
+            const uint32_t op = spv[i] & 0xFFFFu;
+            if (wc == 0u || i + wc > spv.size()) break;
+            if (op == 71u && wc == 4u) {
+                if (spv[i + 2u] == 34u && spv[i + 3u] == 0u) ++ds0_after;
+                if (spv[i + 2u] == 34u && spv[i + 3u] == 1u) ++ds1_after;
+                if (spv[i + 2u] == 33u && spv[i + 3u] == 0u) ++bind_after;
+            }
+            i += wc;
+        }
+        CHECK(ds0_after == 0u && ds1_after == 1u && bind_after == 1u,
+              "RewriteSpirvDescriptorSet rewrote only DescriptorSet 0->1");
+        spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_3);
+        CHECK(tools.Validate(spv), "Rewritten SPIR-V passes spirv-val");
+    }
+    // 2. PendingAcoJob preserves is_swapchain flag for Layer 3B critical-pass protection
+    {
+        shader::PipelineCache pc;
+        shader::PipelineCache::PendingAcoJob j{};
+        j.kind = shader::PipelineCache::PendingAcoKind::Graphics;
+        j.pipeline_id = 7u;
+        j.is_swapchain = true;
+        pc.EnqueuePendingAco(std::move(j));
+        auto taken = pc.TakePendingAcoJobs();
+        CHECK(taken.size() == 1u && taken[0].is_swapchain, "PendingAcoJob preserves is_swapchain");
+    }
+    // 3. Split-set non-GS VS+FS with sparse varyings (Generic0 + Generic2, skipping Generic1)
+    //    must preserve Location 2 in BOTH VS output and FS input (guards against accidental
+    //    geometry::Pack running on pre-translated non-GS FS IR) AND survive StageRamCache reuse.
+    {
+        using Shader::Ampere::Instruction;
+        constexpr size_t kArenaSz = 0x20000000ull;
+        void* fm_raw = mmap(nullptr, kArenaSz, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        CHECK(fm_raw != MAP_FAILED, "mmap sparse-varying test arena");
+        if (fm_raw != MAP_FAILED) {
+            auto* fm = static_cast<uint8_t*>(fm_raw);
+            constexpr uint64_t kVsVa = 0x10000000ull;
+            constexpr uint64_t kFsVa = 0x10001000ull;
+            constexpr Instruction kExit{{0x0000794du, 0u, 0x03800000u, 0u}};
+            auto make_mov_f = [](uint32_t rd, uint32_t bits) -> Instruction {
+                return Instruction{{0x00007802u | ((rd & 0xFFu) << 16), bits, 0x00000f00u, 0x000fe200u}};
+            };
+            auto make_ast = [](uint32_t addr, uint32_t reg, uint32_t comps) -> Instruction {
+                return Instruction{{0xff007322u, (reg & 0xFFu) | ((addr & 0x3FFu) << 8),
+                                    0x000000ffu | (((comps - 1u) & 3u) << 10), 0u}};
+            };
+            auto make_ipa = [](uint32_t rd, uint32_t addr) -> Instruction {
+                return Instruction{{0x00007326u | ((rd & 0xFFu) << 16), 0x000000ffu,
+                                    ((addr >> 2) & 0xFFu) | (7u << 17), 0u}};
+            };
+
+            // VS SPH (128B): sph_type=1, version=3, shader_type=1 (VertexB), omap Position + Generic0 + Generic2
+            uint8_t vs_hdr[128]{};
+            const uint32_t vs_c0 = 1u | (3u << 5) | (1u << 10);
+            std::memcpy(vs_hdr + 0x00, &vs_c0, 4);
+            vs_hdr[0x37] = 0xF0u; // omap_systemb position xyzw
+            vs_hdr[0x38] = 0x0Fu; // omap_generic_vector[0] low nibble = Generic0 xyzw
+            vs_hdr[0x39] = 0x0Fu; // omap_generic_vector[1] low nibble = Generic2 xyzw (Generic1 skipped!)
+            std::memcpy(fm + kVsVa, vs_hdr, sizeof(vs_hdr));
+            const Instruction vs_prog[] = {
+                make_mov_f(0u, 0x3f800000u),
+                make_mov_f(1u, 0x3f800000u),
+                make_mov_f(2u, 0x3f800000u),
+                make_mov_f(3u, 0x3f800000u),
+                make_ast(0x70u, 0u, 4u), // Position
+                make_ast(0x80u, 0u, 1u), // Generic0.x
+                make_ast(0xA0u, 1u, 1u), // Generic2.x (skipping Generic1 = 0x90)
+                kExit,
+            };
+            std::memcpy(fm + kVsVa + 128u, vs_prog, sizeof(vs_prog));
+
+            // FS SPH (128B): sph_type=2, version=3, shader_type=5 (Fragment), imap Generic0 & Generic2, omap RT0 RGBA
+            uint8_t fs_hdr[128]{};
+            const uint32_t fs_c0 = 2u | (3u << 5) | (5u << 10);
+            std::memcpy(fs_hdr + 0x00, &fs_c0, 4);
+            fs_hdr[0x18 + 0u] = 0x55u; // imap_generic_vector[0] Perspective
+            fs_hdr[0x18 + 2u] = 0x55u; // imap_generic_vector[2] Perspective (Generic1 unused!)
+            const uint32_t fs_omap_target = 0xFu;
+            std::memcpy(fs_hdr + 0x48, &fs_omap_target, 4);
+            std::memcpy(fm + kFsVa, fs_hdr, sizeof(fs_hdr));
+            const Instruction fs_prog[] = {
+                make_ipa(0u, 0x80u), // R0 = Generic0.x (Location 0)
+                make_ipa(1u, 0xA0u), // R1 = Generic2.x (Location 2)
+                make_mov_f(2u, 0x3f800000u),
+                make_mov_f(3u, 0x3f800000u),
+                kExit,
+            };
+            std::memcpy(fm + kFsVa + 128u, fs_prog, sizeof(fs_prog));
+
+            shader::ShaderEnvContext env{};
+            env.fastmem_base = fm;
+            env.translate_va = [](uint64_t gva, void*) -> uint64_t {
+                return (gva >= 0x10000000ull && gva < 0x18000000ull) ? gva : 0ull;
+            };
+            env.split_descriptor_sets = true;
+            shader::ClearStageRamCache();
+            const auto pair1 = shader::CompileSwitch2GraphicsPairToSpirv(fm, kVsVa, kVsVa, kFsVa, kFsVa, &env);
+            CHECK(pair1.ok, "Sparse-varying split-set VS+FS compile failed: %s", pair1.error);
+            if (pair1.ok) {
+                std::string vs_err, fs_err;
+                CHECK(ValidateSpirv(pair1.vs_spirv, &vs_err), "Sparse-varying VS SPIR-V invalid: %s", vs_err.c_str());
+                CHECK(ValidateSpirv(pair1.fs_spirv, &fs_err), "Sparse-varying FS SPIR-V invalid: %s", fs_err.c_str());
+                auto collect_var_locations = [](const std::vector<uint32_t>& spv, uint32_t storage_cls) {
+                    std::unordered_map<uint32_t, uint32_t> var_sc;
+                    std::vector<uint32_t> locs;
+                    size_t i = 5u;
+                    while (i < spv.size()) {
+                        const uint32_t wc = spv[i] >> 16;
+                        const uint32_t op = spv[i] & 0xFFFFu;
+                        if (wc == 0u || i + wc > spv.size()) break;
+                        if (op == 59u && wc >= 4u) var_sc[spv[i + 2u]] = spv[i + 3u]; // OpVariable
+                        i += wc;
+                    }
+                    i = 5u;
+                    while (i < spv.size()) {
+                        const uint32_t wc = spv[i] >> 16;
+                        const uint32_t op = spv[i] & 0xFFFFu;
+                        if (wc == 0u || i + wc > spv.size()) break;
+                        if (op == 71u && wc == 4u && spv[i + 2u] == 30u) { // OpDecorate Location
+                            auto it = var_sc.find(spv[i + 1u]);
+                            if (it != var_sc.end() && it->second == storage_cls) locs.push_back(spv[i + 3u]);
+                        }
+                        i += wc;
+                    }
+                    std::sort(locs.begin(), locs.end());
+                    return locs;
+                };
+                // StorageClass Input = 1, Output = 3
+                const auto vs_out_locs = collect_var_locations(pair1.vs_spirv, 3u);
+                const auto fs_in_locs = collect_var_locations(pair1.fs_spirv, 1u);
+                const bool vs_has_loc2 = std::binary_search(vs_out_locs.begin(), vs_out_locs.end(), 2u);
+                const bool fs_has_loc2 = std::binary_search(fs_in_locs.begin(), fs_in_locs.end(), 2u);
+                const bool fs_has_loc1 = std::binary_search(fs_in_locs.begin(), fs_in_locs.end(), 1u);
+                CHECK(vs_has_loc2 && fs_has_loc2 && !fs_has_loc1,
+                      "Non-GS split-set FS must preserve Location 2 (not pack to Location 1): vs_has2=%d fs_has2=%d fs_has1=%d",
+                      vs_has_loc2, fs_has_loc2, fs_has_loc1);
+                // Compile a second time to exercise StageRamCache hit + ClearStageRamCache
+                const auto pair2 = shader::CompileSwitch2GraphicsPairToSpirv(fm, kVsVa, kVsVa, kFsVa, kFsVa, &env);
+                CHECK(pair2.ok && pair2.vs_spirv == pair1.vs_spirv && pair2.fs_spirv == pair1.fs_spirv,
+                      "StageRamCache hit returned identical VS+FS SPIR-V");
+                shader::ClearStageRamCache();
+            }
+            munmap(fm_raw, kArenaSz);
+        }
+    }
     std::printf("  PASS\n");
 }
 
@@ -2572,6 +2801,7 @@ void TestWave4And5PerformanceInvariants() {
 
 int main(int argc, char** argv) {
     TestFrameStatsCollector();
+    TestColdCacheInvariants();
     TestWave4And5PerformanceInvariants();
     TestPendingRecords();
     TestStorageSpan();

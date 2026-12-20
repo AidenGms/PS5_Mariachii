@@ -525,7 +525,10 @@ bool ParallelRecorder::Init(VkContext* ctx, uint64_t program_id) {
     }
 
     async_stop_ = false;
-    async_outstanding_ = 0;
+    async_has_completed_.store(false, std::memory_order_relaxed);
+    async_sync_outstanding_ = 0;
+    async_bg_outstanding_ = 0;
+    async_outstanding_atomic_.store(0u, std::memory_order_relaxed);
     async_workers_running_ = false;
 #ifdef MARIACHII_HOST_BUILD
     if (std::getenv("MARIACHII_TEST_ASYNC")) {
@@ -545,6 +548,22 @@ bool ParallelRecorder::Init(VkContext* ctx, uint64_t program_id) {
 #ifdef MARIACHII_HOST_BUILD
     }
 #endif
+
+    steady_3d_frames_ = 0u;
+    bg_aco_stop_ = false;
+    bg_aco_outstanding_ = 0u;
+    bg_aco_outstanding_atomic_.store(0u, std::memory_order_relaxed);
+    bg_aco_active_ = 0u;
+    bg_aco_workers_running_ = false;
+    for (uint32_t i = 0; i < kMaxBgAcoThreads; ++i) bg_aco_thread_running_[i] = false;
+#ifdef MARIACHII_HOST_BUILD
+    bg_aco_enabled_ = (std::getenv("MARIACHII_TEST_BG_ACO") != nullptr);
+#else
+    bg_aco_enabled_ = true;
+#endif
+    if (bg_aco_enabled_) {
+        EnsureBgAcoWorkersStarted();
+    }
 
     initialized_ = true;
     platform::Log("gpu_rec: init OK | RT=%ux%u | desc_set=%zu B (stride=%zu B, cis=%zu ubo=%zu ssbo=%zu) | cached(u=%d v=%d s=%d d=%d) | 4 CCX-1 workers ready",
@@ -649,9 +668,15 @@ void ParallelRecorder::CompleteSlotFence(uint32_t s) {
 
 void ParallelRecorder::Shutdown() {
     StopPresentThread();
+    StopBgAcoWorkers();
     pthread_mutex_lock(&async_mtx_);
     async_stop_ = true;
     async_jobs_.clear();
+    async_bg_jobs_.clear();
+    async_sync_outstanding_ = 0;
+    async_bg_outstanding_ = 0;
+    async_outstanding_atomic_.store(0u, std::memory_order_relaxed);
+    async_has_completed_.store(false, std::memory_order_relaxed);
     pthread_cond_broadcast(&async_cv_);
     pthread_cond_broadcast(&async_idle_);
     pthread_mutex_unlock(&async_mtx_);
@@ -1091,35 +1116,50 @@ void* ParallelRecorder::AsyncCompileWorkerEntry(void* arg) {
 
 void ParallelRecorder::AsyncCompileWorkerLoop(uint32_t worker_id) {
 #ifndef MARIACHII_HOST_BUILD
-    // Worker 0 runs on CPU 12 (parser core, idle during DrainCompletedAsyncPipelines);
-    // Worker 1 runs on CPU 5 (idle CCX-1 worker core during cold pipeline drains).
-    const uint64_t aff = (worker_id == 0u) ? (1ull << 12) : (1ull << 5);
+    // Worker 0 runs on non-guest CPU 12 (prio 400 for sync loading batches, 610 for bg gameplay);
+    // Workers 1..5 run at prio 610 (strictly below Guest CPUs 600, strictly above zstd1_packer 710)
+    // so multi-core Stage A compilation NEVER starves a Guest Core!
+    static constexpr uint32_t kStageACpus[kMaxAsyncCompileThreads] = {12u, 5u, 7u, 9u, 11u, 3u};
+    const uint64_t aff = 1ull << kStageACpus[worker_id % kMaxAsyncCompileThreads];
+    int cur_prio = (worker_id == 0u) ? 400 : 610;
     (void)scePthreadSetaffinity(pthread_self(), aff);
-    (void)scePthreadSetprio(pthread_self(), 400);
+    (void)scePthreadSetprio(pthread_self(), cur_prio);
+#else
+    (void)worker_id;
 #endif
     uint32_t compiled_since_trim = 0;
     for (;;) {
         AsyncCompileJob job{};
+        bool from_sync = false;
         pthread_mutex_lock(&async_mtx_);
         for (;;) {
             if (async_stop_) break;
-            bool can_take = !async_jobs_.empty();
+            const bool has_sync = !async_jobs_.empty();
+            const bool has_bg = !async_bg_jobs_.empty();
+            bool can_take = has_sync || has_bg;
 #ifndef MARIACHII_HOST_BUILD
-            if (can_take && worker_id > 0u && async_active_compilers_ >= 1u) {
+            if (can_take && worker_id > 0u) {
                 uint64_t free_dm = 0, largest = 0;
-                const bool ok_dm = platform::GetCachedDmStats(&free_dm, &largest) &&
-                                   free_dm >= (160ull << 20);
-                if (!ok_dm) can_take = false;
+                uint32_t max_active = 1u;
+                if (platform::GetCachedDmStats(&free_dm, &largest)) {
+                    if (free_dm >= (384ull << 20)) max_active = has_sync ? kMaxAsyncCompileThreads : 2u;
+                    else if (free_dm >= (256ull << 20)) max_active = has_sync ? 3u : 2u;
+                    else if (free_dm >= (160ull << 20)) max_active = 2u;
+                }
+                if (async_active_compilers_ >= max_active) can_take = false;
             }
 #endif
-            if (can_take) break;
+            if (can_take) {
+                from_sync = has_sync;
+                break;
+            }
             if (compiled_since_trim >= 4u) {
                 compiled_since_trim = 0;
                 pthread_mutex_unlock(&async_mtx_);
 #ifndef MARIACHII_HOST_BUILD
                 (void)scePthreadSetprio(pthread_self(), 715);
                 ps5_heap_trim();
-                (void)scePthreadSetprio(pthread_self(), 400);
+                (void)scePthreadSetprio(pthread_self(), cur_prio);
 #endif
                 pthread_mutex_lock(&async_mtx_);
                 continue;
@@ -1130,10 +1170,24 @@ void ParallelRecorder::AsyncCompileWorkerLoop(uint32_t worker_id) {
             pthread_mutex_unlock(&async_mtx_);
             break;
         }
-        job = std::move(async_jobs_.front());
-        async_jobs_.pop_front();
+        if (from_sync) {
+            job = std::move(async_jobs_.front());
+            async_jobs_.pop_front();
+        } else {
+            job = std::move(async_bg_jobs_.front());
+            async_bg_jobs_.pop_front();
+        }
         ++async_active_compilers_;
         pthread_mutex_unlock(&async_mtx_);
+#ifndef MARIACHII_HOST_BUILD
+        if (worker_id == 0u) {
+            const int want_prio = from_sync ? 400 : 610;
+            if (want_prio != cur_prio) {
+                cur_prio = want_prio;
+                (void)scePthreadSetprio(pthread_self(), cur_prio);
+            }
+        }
+#endif
         ++compiled_since_trim;
 
         CompileQueuedPipeline(job);
@@ -1150,6 +1204,12 @@ void ParallelRecorder::CompileQueuedPipeline(const AsyncCompileJob& job) {
             env_ctx.depth_zero_to_one = ((job.draw_flags >> 10) & 1u) != 0;
             env_ctx.f2i_nan_indefinite = job.f2i_nan_indefinite;
             env_ctx.is_maxwell_sass = job.is_maxwell_sass;
+            env_ctx.split_descriptor_sets = (!job.is_mesh && job.gs_gpu_va == 0 && !job.has_xfb &&
+                                             !job.is_maxwell_sass && ctx_ != nullptr &&
+                                             ctx_->has_gpl_fast_link && ctx_->has_vk13_dyn_state &&
+                                             ctx_->has_vertex_input_dynamic_state &&
+                                             ctx_->has_eds3_blend && ctx_->has_eds3_color_write_mask &&
+                                             ctx_->has_eds3_depth_clamp_enable && ctx_->has_eds3_alpha_to_coverage);
             env_ctx.y_negate = ((job.draw_flags >> 31) & 1u) != 0;
             env_ctx.topology = job.topology;
             env_ctx.point_size = job.point_size;
@@ -1214,6 +1274,7 @@ void ParallelRecorder::CompileQueuedPipeline(const AsyncCompileJob& job) {
                         job.target_fmt, job.att_cnt, job.cmask_packed, job.att_fmts,
                         job.has_rt_blend ? job.rt_blend : nullptr, job.stencil_st, job.eff_depth_fmt,
                         /*async_tag=*/true, &res.cp, &res.pending_aco);
+                    res.pending_aco.is_swapchain = job.is_swapchain;
                     res.has_pending_aco = res.ok;
                 } else {
                     if (std::strstr(bundle.error, "bad_alloc") != nullptr) res.retry_transient = true;
@@ -1239,6 +1300,7 @@ void ParallelRecorder::CompileQueuedPipeline(const AsyncCompileJob& job) {
                         job.cmask_packed, job.att_fmts, job.has_rt_blend ? job.rt_blend : nullptr,
                         job.stencil_st, job.eff_depth_fmt, job.gs_gpu_va, /*async_tag=*/true,
                         &res.cp, &res.pending_aco);
+                    res.pending_aco.is_swapchain = job.is_swapchain;
                     res.has_pending_aco = res.ok;
                 } else {
                     if (std::strstr(pair.error, "bad_alloc") != nullptr) res.retry_transient = true;
@@ -1257,24 +1319,43 @@ void ParallelRecorder::CompileQueuedPipeline(const AsyncCompileJob& job) {
                 return;
             }
             async_completed_.push_back(std::move(res));
-            if (--async_outstanding_ == 0) pthread_cond_signal(&async_idle_);
-            else if (!async_jobs_.empty()) pthread_cond_broadcast(&async_cv_);
+            async_has_completed_.store(true, std::memory_order_release);
+            if (job.sync_required) {
+                if (async_sync_outstanding_ > 0u) --async_sync_outstanding_;
+            } else {
+                if (async_bg_outstanding_ > 0u) --async_bg_outstanding_;
+            }
+            async_outstanding_atomic_.store(async_sync_outstanding_ + async_bg_outstanding_, std::memory_order_relaxed);
+            if (async_sync_outstanding_ == 0u || (async_sync_outstanding_ + async_bg_outstanding_) == 0u) {
+                pthread_cond_broadcast(&async_idle_);
+            }
+            if (!async_jobs_.empty() || !async_bg_jobs_.empty()) {
+                pthread_cond_broadcast(&async_cv_);
+            }
             pthread_mutex_unlock(&async_mtx_);
 }
 
-size_t ParallelRecorder::DrainCompletedAsyncPipelines(std::vector<AsyncPublishedPipe>* out_published) {
+size_t ParallelRecorder::DrainCompletedAsyncPipelines(std::vector<AsyncPublishedPipe>* out_published,
+                                                      AsyncDrainMode mode) {
     if (!async_workers_running_) return 0;
+    if (mode == AsyncDrainMode::PollOnly && !async_has_completed_.load(std::memory_order_acquire)) {
+        return 0;
+    }
     std::vector<AsyncCompileResult> ready;
     pthread_mutex_lock(&async_mtx_);
-    // On a cold batch, keep the submitter working while the compiler drains the
-    // other end. Only publish after both readers have released the guest inputs.
-    while (async_outstanding_ && !async_stop_) {
-        bool assist = !async_jobs_.empty();
+    auto need_wait = [&]() -> bool {
+        if (async_stop_) return false;
+        if (mode == AsyncDrainMode::WaitSync) return async_sync_outstanding_ > 0u;
+        if (mode == AsyncDrainMode::WaitAll) return (async_sync_outstanding_ + async_bg_outstanding_) > 0u;
+        return false;
+    };
+    while (need_wait()) {
+        bool assist_sync = !async_jobs_.empty();
+        bool assist_bg = !assist_sync && (mode == AsyncDrainMode::WaitAll) && !async_bg_jobs_.empty();
+        bool assist = assist_sync || assist_bg;
 #ifndef MARIACHII_HOST_BUILD
         uint64_t free_dm = 0, largest = 0;
         if (assist) {
-            // ShaderReserve provides 8x8 MiB arenas for RADV shader allocations, so submitter
-            // assist only needs aggregate DM headroom for transient NIR/ACO heaps (not 32 MiB contiguous).
             assist = platform::GetCachedDmStats(&free_dm, &largest) &&
                      free_dm >= (144ull << 20);
         }
@@ -1283,8 +1364,9 @@ size_t ParallelRecorder::DrainCompletedAsyncPipelines(std::vector<AsyncPublished
             pthread_cond_wait(&async_idle_, &async_mtx_);
             continue;
         }
-        AsyncCompileJob job = std::move(async_jobs_.back());
-        async_jobs_.pop_back();
+        AsyncCompileJob job = assist_sync ? std::move(async_jobs_.back()) : std::move(async_bg_jobs_.back());
+        if (assist_sync) async_jobs_.pop_back();
+        else async_bg_jobs_.pop_back();
         ++async_active_compilers_;
         pthread_mutex_unlock(&async_mtx_);
         CompileQueuedPipeline(job);
@@ -1293,6 +1375,7 @@ size_t ParallelRecorder::DrainCompletedAsyncPipelines(std::vector<AsyncPublished
     if (!async_completed_.empty()) {
         ready.swap(async_completed_);
     }
+    async_has_completed_.store(false, std::memory_order_release);
     pthread_mutex_unlock(&async_mtx_);
     // Keep pipeline IDs independent of worker completion order.
     std::sort(ready.begin(), ready.end(), [](const auto& a, const auto& b) {
@@ -1325,11 +1408,242 @@ size_t ParallelRecorder::DrainCompletedAsyncPipelines(std::vector<AsyncPublished
     return published_cnt;
 }
 
-void ParallelRecorder::FinalizePendingPipelines() {
+void ParallelRecorder::EnsureBgAcoWorkersStarted() {
+    if (bg_aco_workers_running_) return;
+    pthread_mutex_lock(&bg_aco_mtx_);
+    if (!bg_aco_workers_running_) {
+        bg_aco_stop_ = false;
+        pthread_attr_t attr{};
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 8u * 1024u * 1024u);
+        for (uint32_t i = 0; i < kMaxBgAcoThreads; ++i) {
+            bg_aco_thread_running_[i] = false;
+            bg_aco_ctx_[i] = {this, i};
+            if (pthread_create(&bg_aco_threads_[i], &attr, BgAcoWorkerEntry, &bg_aco_ctx_[i]) == 0) {
+                bg_aco_thread_running_[i] = true;
+                bg_aco_workers_running_ = true;
+            }
+        }
+        pthread_attr_destroy(&attr);
+    }
+    pthread_mutex_unlock(&bg_aco_mtx_);
+}
+
+void ParallelRecorder::StopBgAcoWorkers() {
+    pthread_mutex_lock(&bg_aco_mtx_);
+    bg_aco_stop_ = true;
+    bg_aco_jobs_.clear();
+    pthread_cond_broadcast(&bg_aco_cv_);
+    pthread_mutex_unlock(&bg_aco_mtx_);
+    for (uint32_t i = 0; i < kMaxBgAcoThreads; ++i) {
+        if (bg_aco_thread_running_[i]) {
+            pthread_join(bg_aco_threads_[i], nullptr);
+            bg_aco_thread_running_[i] = false;
+        }
+    }
+    bg_aco_workers_running_ = false;
+    bg_aco_outstanding_ = 0u;
+    bg_aco_outstanding_atomic_.store(0u, std::memory_order_relaxed);
+    bg_aco_active_ = 0u;
+    for (auto& item : bg_aco_completed_) {
+        if (item.ok) pipe_cache_.DestroyCompiledPipeline(item.built);
+    }
+    bg_aco_completed_.clear();
+}
+
+void ParallelRecorder::SetBgAsyncAcoEnabled(bool enabled) {
+    bg_aco_enabled_ = enabled;
+    if (enabled && initialized_) {
+        EnsureBgAcoWorkersStarted();
+    }
+}
+
+size_t ParallelRecorder::BgAcoPendingCount() const {
+    pthread_mutex_lock(&bg_aco_mtx_);
+    const size_t n = bg_aco_outstanding_ + bg_aco_completed_.size();
+    pthread_mutex_unlock(&bg_aco_mtx_);
+    return n;
+}
+
+void* ParallelRecorder::BgAcoWorkerEntry(void* arg) {
+    auto* ctx = static_cast<AsyncWorkerCtx*>(arg);
+    ctx->owner->BgAcoWorkerLoop(ctx->id);
+    return nullptr;
+}
+
+void ParallelRecorder::BgAcoWorkerLoop(uint32_t worker_id) {
+    (void)worker_id;
+#ifndef MARIACHII_HOST_BUILD
+    // Priority 620 sits strictly below RenderThread/CCX-1 workers (384), Present (355), and
+    // Guest CPUs (600), and above zstd1_packer (710): zero preemption of gameplay/rendering,
+    // while immediately scavenging idle CPU cycles on spare cores.
+    const uint64_t aff = (worker_id == 0u)
+                             ? ((1ull << 12) | (1ull << 11) | (1ull << 9) | (1ull << 7))
+                             : ((1ull << 10) | (1ull << 8) | (1ull << 5));
+    (void)scePthreadSetaffinity(pthread_self(), aff);
+    (void)scePthreadSetprio(pthread_self(), 620);
+#endif
+    uint32_t compiled_since_trim = 0u;
+    for (;;) {
+        shader::PipelineCache::PendingAcoJob job{};
+        pthread_mutex_lock(&bg_aco_mtx_);
+        for (;;) {
+            if (bg_aco_stop_) break;
+            bool can_take = !bg_aco_jobs_.empty();
+#ifndef MARIACHII_HOST_BUILD
+            if (can_take && worker_id > 0u) {
+                uint64_t free_dm = 0, largest = 0;
+                const uint32_t max_active =
+                    (platform::GetCachedDmStats(&free_dm, &largest) && free_dm >= (384ull << 20)) ? kMaxBgAcoThreads : 1u;
+                if (bg_aco_active_ >= max_active) can_take = false;
+            }
+#endif
+            if (can_take) break;
+            if (compiled_since_trim >= 4u) {
+                compiled_since_trim = 0u;
+                pthread_mutex_unlock(&bg_aco_mtx_);
+#ifndef MARIACHII_HOST_BUILD
+                (void)scePthreadSetprio(pthread_self(), 715);
+                ps5_heap_trim();
+                (void)scePthreadSetprio(pthread_self(), 620);
+#endif
+                pthread_mutex_lock(&bg_aco_mtx_);
+                continue;
+            }
+            pthread_cond_wait(&bg_aco_cv_, &bg_aco_mtx_);
+        }
+        if (bg_aco_stop_) {
+            pthread_mutex_unlock(&bg_aco_mtx_);
+            break;
+        }
+        job = std::move(bg_aco_jobs_.front());
+        bg_aco_jobs_.pop_front();
+        ++bg_aco_active_;
+        pthread_mutex_unlock(&bg_aco_mtx_);
+        ++compiled_since_trim;
+
+        shader::CompiledPipeline built{};
+        bool toom = false;
+        const bool ok = pipe_cache_.CompilePendingAco(job, &built, &toom);
+        if (ok) shader::RecordAsyncCompletedPso();
+
+        pthread_mutex_lock(&bg_aco_mtx_);
+        if (bg_aco_active_ > 0u) --bg_aco_active_;
+        if (bg_aco_outstanding_ > 0u) --bg_aco_outstanding_;
+        bg_aco_outstanding_atomic_.store(bg_aco_outstanding_, std::memory_order_relaxed);
+        if (bg_aco_stop_) {
+            pthread_mutex_unlock(&bg_aco_mtx_);
+            if (ok) pipe_cache_.DestroyCompiledPipeline(built);
+            return;
+        }
+        bg_aco_completed_.push_back({std::move(job), std::move(built), ok, toom});
+        if (!bg_aco_jobs_.empty()) pthread_cond_broadcast(&bg_aco_cv_);
+        pthread_mutex_unlock(&bg_aco_mtx_);
+    }
+}
+
+void ParallelRecorder::DrainCompletedBgAco() {
+    if (!bg_aco_workers_running_) return;
+    std::vector<BgAcoCompleted> ready;
+    pthread_mutex_lock(&bg_aco_mtx_);
+    if (!bg_aco_completed_.empty()) {
+        ready.swap(bg_aco_completed_);
+    }
+    pthread_mutex_unlock(&bg_aco_mtx_);
+    for (auto& item : ready) {
+        pipe_cache_.CommitPendingAco(std::move(item.job), std::move(item.built), item.ok, item.transient_oom);
+    }
+}
+
+void ParallelRecorder::FinalizePendingPipelines(uint32_t frame_draws) {
+    // Always commit finished background ACO pipelines on RenderThread BEFORE Stage 2 workers wake.
+    DrainCompletedBgAco();
+    if (frame_draws >= 120u) {
+        if (steady_3d_frames_ < 1000000u) ++steady_3d_frames_;
+    } else {
+        steady_3d_frames_ = 0u;
+    }
     if (!pipe_cache_.HasPendingAco()) return;
-    auto jobs = pipe_cache_.TakePendingAcoJobs();
+    auto all_jobs = pipe_cache_.TakePendingAcoJobs();
+    if (all_jobs.empty()) return;
+
+    std::vector<shader::PipelineCache::PendingAcoJob> jobs;
+    jobs.reserve(all_jobs.size());
+    std::vector<shader::PipelineCache::PendingAcoJob> bg_batch;
+    const bool allow_bg = bg_aco_enabled_ && bg_aco_workers_running_ && (steady_3d_frames_ >= 6u);
+    size_t bg_cur_outstanding = 0u;
+    if (allow_bg) {
+        pthread_mutex_lock(&bg_aco_mtx_);
+        bg_cur_outstanding = bg_aco_outstanding_;
+        pthread_mutex_unlock(&bg_aco_mtx_);
+    }
+    for (auto& job : all_jobs) {
+        bool defer_bg = false;
+        const bool is_color_or_depth =
+            (job.color_att_count > 0u) || (job.depth_fmt != VK_FORMAT_UNDEFINED);
+        if (allow_bg && (bg_cur_outstanding + bg_batch.size()) < 128u && !job.is_swapchain &&
+            is_color_or_depth) {
+            const auto* cp = pipe_cache_.FindById(job.pipeline_id);
+            if (cp != nullptr && !cp->has_ssbo_write) {
+                if (job.kind == shader::PipelineCache::PendingAcoKind::Graphics &&
+                    job.gs_gpu_va == 0ull &&
+                    ((job.color_att_count > 0u && !job.gfx_pair.fs_spirv.empty()) ||
+                     (job.color_att_count == 0u && job.depth_fmt != VK_FORMAT_UNDEFINED)) &&
+                    !job.gfx_pair.uses_render_area && !job.gfx_pair.uses_rescaling &&
+                    !job.gfx_pair.xfb_raster_discard && job.gfx_pair.xfb_layout_hash == 0ull &&
+                    !job.gfx_pair.ptr_list_fill.valid && !pipe_cache_.IsGplFastLinkReady(job)) {
+                    defer_bg = true;
+                } else if (job.kind == shader::PipelineCache::PendingAcoKind::Mesh &&
+                           ((job.color_att_count > 0u && !job.mesh_bundle.fs_spirv.empty()) ||
+                            (job.color_att_count == 0u && job.depth_fmt != VK_FORMAT_UNDEFINED)) &&
+                           !job.mesh_bundle.uses_render_area && !job.mesh_bundle.uses_rescaling) {
+                    defer_bg = true;
+                }
+            }
+        }
+        if (defer_bg) {
+            bg_batch.push_back(std::move(job));
+        } else {
+            jobs.push_back(std::move(job));
+        }
+    }
+    if (!bg_batch.empty()) {
+        pthread_mutex_lock(&bg_aco_mtx_);
+        if (!bg_aco_stop_) {
+            for (auto& bj : bg_batch) {
+                bg_aco_jobs_.push_back(std::move(bj));
+                ++bg_aco_outstanding_;
+            }
+            bg_aco_outstanding_atomic_.store(bg_aco_outstanding_, std::memory_order_relaxed);
+            pthread_cond_broadcast(&bg_aco_cv_);
+        } else {
+            for (auto& bj : bg_batch) jobs.push_back(std::move(bj));
+        }
+        pthread_mutex_unlock(&bg_aco_mtx_);
+    }
+
     const uint32_t nj = static_cast<uint32_t>(jobs.size());
     if (nj == 0u) return;
+
+    // LPT (Longest Processing Time First) scheduling: start the largest SPIR-V shaders (e.g.
+    // multi-megabyte HMMA compute shaders or 200 KB material shaders) immediately on Worker 0
+    // so parallel CCX-1 workers finish smaller shaders concurrently without a tail stall.
+    if (nj > 1u) {
+        auto job_weight = [](const shader::PipelineCache::PendingAcoJob& j) -> size_t {
+            if (j.kind == shader::PipelineCache::PendingAcoKind::Compute) {
+                return j.cs_out.spirv.size() * (j.cs_out.uses_hmma ? 8u : 4u);
+            }
+            if (j.kind == shader::PipelineCache::PendingAcoKind::Mesh) {
+                return (j.mesh_bundle.mesh_cs_spirv.size() + j.mesh_bundle.task_cs_spirv.size() +
+                        j.mesh_bundle.dist_cs_spirv.size() + j.mesh_bundle.emul_vs_spirv.size() +
+                        j.mesh_bundle.fs_spirv.size()) * 4u;
+            }
+            return (j.gfx_pair.vs_spirv.size() + j.gfx_pair.fs_spirv.size() + j.gfx_pair.gs_spirv.size()) * 4u;
+        };
+        std::stable_sort(jobs.begin(), jobs.end(), [&](const auto& a, const auto& b) {
+            return job_weight(a) > job_weight(b);
+        });
+    }
 
     uint32_t max_w = kMaxWorkers;
 #ifndef MARIACHII_HOST_BUILD
@@ -1410,13 +1724,24 @@ uint32_t ParallelRecorder::ResolveSwitch2Pipeline(const uint8_t* fastmem_base,
     const uint64_t gs_gpu_va = (dr != nullptr && !is_mesh) ? dr->gs_gpu_va : 0ull;
     const bool dyn_topo = (dyn13 && !is_mesh && gs_gpu_va == 0);
     const bool dyn_vi = (ctx_ != nullptr && ctx_->has_vertex_input_dynamic_state && !is_mesh);
-    const uint32_t key_draw_flags = dyn13 ? (dr != nullptr ? (draw_flags & 0x80000400u)
-                                                           : (draw_flags & 0xFFFFF408u))
+    const bool eds3_blend = (ctx_ != nullptr && ctx_->has_eds3_blend);
+    const bool eds3_cmask = (ctx_ != nullptr && ctx_->has_eds3_color_write_mask);
+    const bool eds3_dclamp = (ctx_ != nullptr && ctx_->has_eds3_depth_clamp_enable);
+    const bool eds3_a2c = (ctx_ != nullptr && ctx_->has_eds3_alpha_to_coverage);
+    const uint32_t key_draw_flags = dyn13 ? ((dr != nullptr || eds3_blend) ? (draw_flags & 0x80000400u)
+                                                                           : (draw_flags & 0xFFFFF408u))
                                           : (draw_flags & 0xFFFFFFFEu);
     const uint32_t stencil_st = st_p ? st_p->stencil_state : 0u;
-    const uint32_t key_stencil = dyn13 ? (stencil_st & 0x06000000u) : stencil_st;
-    // Points need their own variant: the vertex shader must write the fixed PointSize.
-    const uint32_t key_topo = dyn_topo ? (topology == 0u ? 0xFu : 0u) : topology;
+    const uint32_t stencil_static_mask = (eds3_dclamp ? 0u : 0x02000000u) | (eds3_a2c ? 0u : 0x04000000u);
+    const uint32_t key_stencil = dyn13 ? (stencil_st & stencil_static_mask) : stencil_st;
+    // Points need their own variant (fixed PointSize); lines & patches match RADV topology class.
+    auto topo_class_key = [](uint32_t t) -> uint32_t {
+        if (t == 0u) return 0xFu;
+        if (t == 1u || t == 3u || t == 10u || t == 11u) return 0xEu;
+        if (t == 14u) return 0xDu;
+        return 0u;
+    };
+    const uint32_t key_topo = dyn_topo ? topo_class_key(topology) : topology;
     uint32_t used_streams = 0u;
     if (!dyn_vi && vtx_attrib_regs != nullptr && vb_stride != nullptr && !is_mesh) {
         for (uint32_t a = 0; a < kMaxVtxAttribs; ++a) {
@@ -1430,6 +1755,7 @@ uint32_t ParallelRecorder::ResolveSwitch2Pipeline(const uint8_t* fastmem_base,
                                    ? static_cast<uint16_t>(st_p->vb_instanced_mask & (is_mesh ? 0xFFFFu : used_streams))
                                    : 0u;
     const uint32_t cmask_packed = st_p ? st_p->color_mask_packed : 0xFFFFFFFFu;
+    const uint32_t key_cmask = eds3_cmask ? 0u : cmask_packed;
     uint64_t vh = (dr && dr->f2i_nan_indefinite ? (1ull << 61) : 0ull) |
                   key_topo | (static_cast<uint64_t>(key_draw_flags) << 8) |
                   (static_cast<uint64_t>(att_cnt) << 56) |
@@ -1438,12 +1764,12 @@ uint32_t ParallelRecorder::ResolveSwitch2Pipeline(const uint8_t* fastmem_base,
         vh ^= (static_cast<uint64_t>(eff_depth_fmt) + 1ull) * 0x9e3779b97f4a7c15ull;
     }
     vh ^= (static_cast<uint64_t>(inst_mask) * 0x94d049bb133111ebull) ^
-          (static_cast<uint64_t>(cmask_packed) * 0x2545f4914f6cdd1dull) ^
+          (static_cast<uint64_t>(key_cmask) * 0x2545f4914f6cdd1dull) ^
           (static_cast<uint64_t>(target_fmt) * 0x9e3779b97f4a7c15ull) ^
           (static_cast<uint64_t>(key_stencil) * 0x369dea0f31a53f85ull);
     for (uint32_t ai = 0; ai < att_cnt; ++ai) {
         vh = (vh * 1315423911ull) ^ static_cast<uint64_t>(att_fmts[ai]);
-        if (st_p != nullptr) {
+        if (st_p != nullptr && !eds3_blend) {
             vh = (vh * 1315423911ull) ^ static_cast<uint64_t>(st_p->rt_blend[ai]);
         }
     }
@@ -1497,6 +1823,12 @@ uint32_t ParallelRecorder::ResolveSwitch2Pipeline(const uint8_t* fastmem_base,
     env_ctx.tic_pool_gpu_va = dr ? dr->tic_pool_va : 0ull;
     env_ctx.depth_zero_to_one = ((draw_flags >> 10) & 1u) != 0;
     env_ctx.f2i_nan_indefinite = dr && dr->f2i_nan_indefinite;
+    env_ctx.split_descriptor_sets = (!is_mesh && gs_gpu_va == 0 && !has_xfb &&
+                                     !(dr && dr->is_maxwell_sass) && ctx_ != nullptr &&
+                                     ctx_->has_gpl_fast_link && ctx_->has_vk13_dyn_state &&
+                                     ctx_->has_vertex_input_dynamic_state &&
+                                     ctx_->has_eds3_blend && ctx_->has_eds3_color_write_mask &&
+                                     ctx_->has_eds3_depth_clamp_enable && ctx_->has_eds3_alpha_to_coverage);
     env_ctx.y_negate = ((draw_flags >> 31) & 1u) != 0;
     env_ctx.topology = topology;
     if (st_p != nullptr) env_ctx.point_size = st_p->point_size;
@@ -1555,15 +1887,22 @@ uint32_t ParallelRecorder::ResolveSwitch2Pipeline(const uint8_t* fastmem_base,
             env_ctx.has_tex_cb_slot = true;
         }
     }
-    if (allow_async && !is_swapchain && async_workers_running_ && translate_va_ts != nullptr) {
+    if (allow_async && async_workers_running_ && translate_va_ts != nullptr) {
+        const bool bg_stage_a = bg_aco_enabled_ && (steady_3d_frames_ >= 6u) &&
+                                !is_swapchain && (gs_gpu_va == 0ull) && !has_xfb &&
+                                ((att_cnt > 0u && fs_gpu_va != 0ull) ||
+                                 (att_cnt == 0u && eff_depth_fmt != VK_FORMAT_UNDEFINED));
         pthread_mutex_lock(&async_mtx_);
-        const bool can_queue = !async_stop_ && async_outstanding_ < 24u;
+        const bool can_queue = !async_stop_ &&
+                               ((async_sync_outstanding_ + async_bg_outstanding_) < 512u);
         pthread_mutex_unlock(&async_mtx_);
         // On saturation, compile on this thread while the worker drains queued jobs.
         if (can_queue) {
             AsyncCompileJob job{};
             job.sw2_idx = lookup.index;
             job.is_mesh = is_mesh;
+            job.is_swapchain = is_swapchain;
+            job.sync_required = !bg_stage_a;
             job.fastmem_base = fastmem_base;
             job.translate_va_ts = translate_va_ts;
             job.user = user;
@@ -1681,8 +2020,14 @@ uint32_t ParallelRecorder::ResolveSwitch2Pipeline(const uint8_t* fastmem_base,
                 job.mesh_cpu_va = translate_va ? translate_va(mi_p->mesh_gpu_va, user) : mi_p->mesh_gpu_va;
             }
             pthread_mutex_lock(&async_mtx_);
-            async_jobs_.push_back(std::move(job));
-            ++async_outstanding_;
+            if (job.sync_required) {
+                async_jobs_.push_back(std::move(job));
+                ++async_sync_outstanding_;
+            } else {
+                async_bg_jobs_.push_back(std::move(job));
+                ++async_bg_outstanding_;
+            }
+            async_outstanding_atomic_.store(async_sync_outstanding_ + async_bg_outstanding_, std::memory_order_relaxed);
             pthread_cond_broadcast(&async_cv_);
             pthread_mutex_unlock(&async_mtx_);
             return 0u;
@@ -1720,6 +2065,7 @@ uint32_t ParallelRecorder::ResolveSwitch2Pipeline(const uint8_t* fastmem_base,
                     pid = cp->pipeline_id;
                     if (is_new) {
                         pjob.pipeline_id = pid;
+                        pjob.is_swapchain = is_swapchain;
                         pipe_cache_.EnqueuePendingAco(std::move(pjob));
                     }
                 }
@@ -1749,6 +2095,7 @@ uint32_t ParallelRecorder::ResolveSwitch2Pipeline(const uint8_t* fastmem_base,
                     pid = cp->pipeline_id;
                     if (is_new) {
                         pjob.pipeline_id = pid;
+                        pjob.is_swapchain = is_swapchain;
                         pipe_cache_.EnqueuePendingAco(std::move(pjob));
                     }
                 }

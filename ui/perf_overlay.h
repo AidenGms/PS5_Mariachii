@@ -21,6 +21,10 @@ struct PerfFrameSample {
     uint32_t tex_vram_mib = 0;
     uint32_t dm_free_mib = 0;
     uint32_t dm_packed_mib = 0;
+    uint32_t shaders_compiling = 0;
+    uint32_t shaders_compiled_frame = 0;
+    uint32_t shaders_cached = 0;
+    float shader_compile_ms = 0.0f;
 };
 
 // Live 60 FPS GPU-composited performance overlay rendered onto the WSI swapchain
@@ -43,7 +47,7 @@ public:
 
 private:
     UiRenderer* renderer_ = nullptr;
-    std::atomic<uint32_t> mode_{static_cast<uint32_t>(OverlayMode::Compact)};
+    std::atomic<uint32_t> mode_{static_cast<uint32_t>(OverlayMode::Full)};
     OverlayPos pos_ = OverlayPos::TopLeft;
     float opacity_ = 0.82f;
     unsigned interface_language_ = 0;
@@ -65,6 +69,9 @@ private:
     PerfFrameSample last_{};
     uint64_t sample_count_ = 0;
     uint64_t last_toast_ns_ = 0;
+    uint64_t shader_active_until_ns_ = 0;
+    uint32_t recent_shader_compiled_ = 0;
+    float recent_shader_ms_ = 0.0f;
 };
 
 } // namespace mariachii::ui

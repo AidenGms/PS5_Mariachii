@@ -237,8 +237,13 @@ public:
         uint64_t gs_key = 0;
         uint64_t fs_va = 0;
     };
-    size_t DrainCompletedAsyncPipelines(std::vector<AsyncPublishedPipe>* out_published = nullptr);
-    void FinalizePendingPipelines();
+    enum class AsyncDrainMode : uint8_t { PollOnly = 0, WaitSync = 1, WaitAll = 2 };
+    size_t DrainCompletedAsyncPipelines(std::vector<AsyncPublishedPipe>* out_published = nullptr,
+                                        AsyncDrainMode mode = AsyncDrainMode::WaitSync);
+    void FinalizePendingPipelines(uint32_t frame_draws = 0u);
+    void DrainCompletedBgAco();
+    void SetBgAsyncAcoEnabled(bool enabled);
+    size_t BgAcoPendingCount() const;
 
     VkFormat ResolvePassRtFormat(const PassBatch& pass, uint32_t rt_idx, bool is_swapchain) const;
     VkFormat ResolvePassDepthFormat(const PassBatch& pass) const;
@@ -281,6 +286,13 @@ public:
     };
     ResolveTiming LastResolveTiming() const { return resolve_timing_; }
     uint64_t CollectCompileTime() { return pipe_cache_.CollectCompileTime(); }
+    uint32_t PendingShaderCompileCount() const {
+        return async_outstanding_atomic_.load(std::memory_order_relaxed) +
+               bg_aco_outstanding_atomic_.load(std::memory_order_relaxed);
+    }
+    uint32_t CachedPipelineCount() const {
+        return static_cast<uint32_t>(pipe_cache_.EntryCount());
+    }
     const TextureCache::FrameUploadStats GetTexUploadStats() const { return tex_cache_.GetFrameUploadStats(); }
     void SetPerfOverlay(ui::PerfOverlay* ov) { perf_overlay_ = ov; }
     void SetDebugState(DebugControlState* dbg) { dbg_state_ = dbg; }
@@ -372,6 +384,7 @@ public:
     uint32_t TextureVramMiB() const { return static_cast<uint32_t>(tex_cache_.VramBytes() / (1024ull * 1024ull)); }
     bool HasVk13DynState() const { return ctx_ != nullptr && ctx_->has_vk13_dyn_state; }
     bool HasDynVertexInput() const { return ctx_ != nullptr && ctx_->has_vertex_input_dynamic_state; }
+    uint32_t Eds3DynMask() const { return ctx_ != nullptr ? ctx_->Eds3DynMask() : 0u; }
 
     void NotifySparseTextureMaps(const std::pair<uint64_t, uint64_t>* ranges, size_t count) {
         tex_cache_.NotifySparseRangesMapped(ranges, count);
@@ -762,7 +775,8 @@ public:
                                   void* user,
                                   bool* io_cb_open = nullptr,
                                   TranslateSpanFn translate_span = nullptr,
-                                  bool defer_gw_sync = false);
+                                  bool defer_gw_sync = false,
+                                  TranslateSpanWorkerFn translate_span_ts = nullptr);
 
 private:
     struct Worker {
@@ -1779,11 +1793,13 @@ private:
     bool last_any_matched_rt_ = false;
     PipelineIndex sw2_pipes_;
 
-    // Up to two background compilers plus submitter assist (throttled dynamically by DM headroom).
-    static constexpr uint32_t kMaxAsyncCompileThreads = 2;
+    // Up to 6 Stage-A SASS->SPIR-V compilers plus submitter assist (throttled dynamically by DM headroom).
+    static constexpr uint32_t kMaxAsyncCompileThreads = 6;
     struct AsyncCompileJob {
         uint32_t sw2_idx = 0;
         bool is_mesh = false;
+        bool is_swapchain = false;
+        bool sync_required = true;
         const uint8_t* fastmem_base = nullptr;
         uint64_t (*translate_va_ts)(uint64_t gpu_va, void* user) = nullptr;
         void* user = nullptr;
@@ -1863,13 +1879,46 @@ private:
     bool async_thread_running_[kMaxAsyncCompileThreads]{};
     bool async_workers_running_ = false;
     std::atomic<bool> async_stop_{false};
-    uint32_t async_outstanding_ = 0; // queued and compiling, under async_mtx_
+    std::atomic<bool> async_has_completed_{false};
+    uint32_t async_sync_outstanding_ = 0; // queued and compiling sync/critical Stage-A jobs, under async_mtx_
+    uint32_t async_bg_outstanding_ = 0;   // queued and compiling non-blocking gameplay Stage-A jobs, under async_mtx_
+    std::atomic<uint32_t> async_outstanding_atomic_{0};
     uint32_t async_active_compilers_ = 0; // active CompileQueuedPipeline count, under async_mtx_
     pthread_cond_t async_idle_ = PTHREAD_COND_INITIALIZER;
     pthread_mutex_t async_mtx_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t async_cv_ = PTHREAD_COND_INITIALIZER;
     std::deque<AsyncCompileJob> async_jobs_;
+    std::deque<AsyncCompileJob> async_bg_jobs_;
     std::vector<AsyncCompileResult> async_completed_;
+
+    // Layer 3B: strictly-guarded non-blocking background ACO pool for cold 3D material shaders
+    // during steady gameplay (never defers loading screens, compute, mesh, GS, XFB, shadow,
+    // post-proc, swapchain/UI, SSBO-write, or already-cached GPL fast-link pairs).
+    static constexpr uint32_t kMaxBgAcoThreads = 2;
+    struct BgAcoCompleted {
+        shader::PipelineCache::PendingAcoJob job{};
+        shader::CompiledPipeline built{};
+        bool ok = false;
+        bool transient_oom = false;
+    };
+    static void* BgAcoWorkerEntry(void* arg);
+    void BgAcoWorkerLoop(uint32_t worker_id);
+    void EnsureBgAcoWorkersStarted();
+    void StopBgAcoWorkers();
+    AsyncWorkerCtx bg_aco_ctx_[kMaxBgAcoThreads]{};
+    pthread_t bg_aco_threads_[kMaxBgAcoThreads]{};
+    bool bg_aco_thread_running_[kMaxBgAcoThreads]{};
+    bool bg_aco_workers_running_ = false;
+    bool bg_aco_enabled_ = false;
+    uint32_t steady_3d_frames_ = 0;
+    std::atomic<bool> bg_aco_stop_{false};
+    uint32_t bg_aco_outstanding_ = 0;
+    std::atomic<uint32_t> bg_aco_outstanding_atomic_{0};
+    uint32_t bg_aco_active_ = 0;
+    mutable pthread_mutex_t bg_aco_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t bg_aco_cv_ = PTHREAD_COND_INITIALIZER;
+    std::deque<shader::PipelineCache::PendingAcoJob> bg_aco_jobs_;
+    std::vector<BgAcoCompleted> bg_aco_completed_;
     struct Sw2ComputePipeEntry {
         uint32_t shared_mem = 0;
         uint64_t cs_va = 0;

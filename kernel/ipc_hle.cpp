@@ -3050,6 +3050,9 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                         vsess->wait_val = target;
                     }
                     pthread_mutex_unlock(&vdec_wait_mtx_);
+                    if (!reached && vsess) {
+                        vsess->engine.NotifySyncptWaiter();
+                    }
                     if (reached && signal_event_fn_) signal_event_fn_(signal_event_ctx_, ev);
                 } else if (IsGpuSyncpt(sp)) {
                     const uint32_t cur_sp = __atomic_load_n(&syncpoints_[sp], __ATOMIC_ACQUIRE);
@@ -10604,10 +10607,10 @@ void IpcHle::PollSyncptMemory(bool force_ack, int32_t changed_id) {
             if (w == 0) {
                 constexpr uint64_t kGpuSpMask = ((1ull << kGpuSyncptEnd) - 1ull) & ~((1ull << kGpuSyncptBase) - 1ull);
                 tracked |= kGpuSpMask;
-                const uint64_t gpu_new = newly_armed & kGpuSpMask;
-                if (gpu_new != 0ull) {
+                const uint64_t gpu_armed = armed & kGpuSpMask;
+                if (gpu_armed != 0ull) {
                     for (uint32_t sp = kGpuSyncptBase; sp < kGpuSyncptEnd; ++sp) {
-                        if ((gpu_new & (1ull << sp)) != 0ull &&
+                        if ((gpu_armed & (1ull << sp)) != 0ull &&
                             __atomic_load_n(&syncpoints_[sp], __ATOMIC_ACQUIRE) <
                                 __atomic_load_n(&submitted_gpu_syncpt_[sp], __ATOMIC_ACQUIRE)) {
                             newly_armed_gpu |= (1u << sp);
@@ -11626,7 +11629,7 @@ bool IpcHle::PrepareDrawPrefix(gpu::Stage1FrontEnd::DrawPrefix input) {
     input.count = std::min(input.count, plan.planned + gpu::Stage1FrontEnd::kBatchDraws);
     if (records.size() < input.count) records.resize(input.count);
     VertexPreflight::Context ctx{this, nullptr, input, nullptr, records.data(), &plan, nullptr,
-                                 recorder_->HasVk13DynState(), recorder_->HasDynVertexInput(), 0};
+                                 recorder_->HasVk13DynState(), recorder_->HasDynVertexInput(), recorder_->Eds3DynMask(), 0};
     PrepareVertices<true>(plan.planned, input.count, 0, &ctx);
     plan.planned = input.count;
     plan.elapsed_ns += platform::NowNs() - begin;

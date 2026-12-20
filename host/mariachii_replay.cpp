@@ -2129,6 +2129,132 @@ int RunVkMultiFrameSelfTest(bool force_sw) {
         }
     }
 
+    // Cold-cache EDS3 key-collapse + GPL 4-part stage reuse + IsGplFastLinkReady validation test
+    if (vk.has_vk13_dyn_state && vk.has_vertex_input_dynamic_state &&
+        vk.has_eds3_blend && vk.has_eds3_color_write_mask &&
+        vk.has_eds3_depth_clamp_enable && vk.has_eds3_alpha_to_coverage && vk.has_gpl_fast_link) {
+        VkDescriptorSetLayout dummy_dsl = VK_NULL_HANDLE;
+        VkPipelineLayout dummy_pl = VK_NULL_HANDLE;
+        VkDescriptorSetLayoutCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        dci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+        VkPipelineLayoutCreateInfo plci{};
+        plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        plci.setLayoutCount = 1u;
+        plci.pSetLayouts = &dummy_dsl;
+        if (vk.CreateDescriptorSetLayout(vk.device, &dci, nullptr, &dummy_dsl) == VK_SUCCESS &&
+            vk.CreatePipelineLayout(vk.device, &plci, nullptr, &dummy_pl) == VK_SUCCESS) {
+            shader::PipelineCache gpl_pc;
+            if (!gpl_pc.Init(&vk, dummy_pl, VK_FORMAT_R8G8B8A8_UNORM, 0ull)) {
+                std::fprintf(stderr, "vk-self-test FAIL: GPL PipelineCache::Init failed\n");
+                ++errs;
+            } else {
+                std::vector<uint32_t> vs1(std::begin(gpu::kTestVertSpv), std::end(gpu::kTestVertSpv));
+                std::vector<uint32_t> vs2 = vs1;
+                for (auto& w : vs2) {
+                    if (w == 0xbf000000u) { w = 0xbe800000u; break; }
+                }
+                std::vector<uint32_t> vs3 = vs1;
+                for (auto& w : vs3) {
+                    if (w == 0xbf000000u) { w = 0xbd800000u; break; }
+                }
+                std::vector<uint32_t> fs1(std::begin(gpu::kTestFragSpv), std::end(gpu::kTestFragSpv));
+                std::vector<uint32_t> fs2 = fs1;
+                for (auto& w : fs2) {
+                    if (w == 0x5f74756fu) { w = 0x5f747561u; break; }
+                }
+                auto make_pair = [](const std::vector<uint32_t>& vs, const std::vector<uint32_t>& fs) {
+                    shader::Switch2GraphicsSpirvPair p{};
+                    p.ok = true;
+                    p.split_descriptor_sets = true;
+                    p.frag_color_mask = 0xFu;
+                    p.vs_spirv = vs;
+                    p.fs_spirv = fs;
+                    shader::DescriptorBindingSpec ubo{};
+                    ubo.binding = 0u;
+                    ubo.type = 0u;
+                    ubo.stage_mask = 1u;
+                    ubo.cbuf_index = 0u;
+                    ubo.count = 1u;
+                    p.bindings.push_back(ubo);
+                    return p;
+                };
+                const VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM;
+                const uint32_t blend_off[8]{0u};
+                const uint32_t blend_on[8]{1u | (6u << 1) | (7u << 6) | (6u << 14) | (7u << 19)};
+                const auto p0 = shader::GetGlobalPsoCompileStats();
+                auto p11 = make_pair(vs1, fs1);
+                const auto* cp_a = gpl_pc.GetOrCompileSwitch2(
+                    0x10000ull, 0x20000ull, p11, nullptr, nullptr, 4u, 0u, fmt, 1u, 0u,
+                    0xFFFFFFFFu, &fmt, blend_off, 0u, VK_FORMAT_D32_SFLOAT_S8_UINT);
+                const auto* cp_b = gpl_pc.GetOrCompileSwitch2(
+                    0x10000ull, 0x20000ull, p11, nullptr, nullptr, 4u, 0u, fmt, 1u, 0u,
+                    0x00000007u, &fmt, blend_on, (1u << 25) | (1u << 26), VK_FORMAT_D32_SFLOAT_S8_UINT);
+                const auto p1 = shader::GetGlobalPsoCompileStats();
+                auto p12 = make_pair(vs1, fs2);
+                const auto* cp_12 = gpl_pc.GetOrCompileSwitch2(
+                    0x10000ull, 0x21000ull, p12, nullptr, nullptr, 4u, 0u, fmt, 1u, 0u,
+                    0xFFFFFFFFu, &fmt, blend_off, 0u, VK_FORMAT_D32_SFLOAT_S8_UINT);
+                const auto p2 = shader::GetGlobalPsoCompileStats();
+                auto p21 = make_pair(vs2, fs1);
+                const auto* cp_21 = gpl_pc.GetOrCompileSwitch2(
+                    0x11000ull, 0x20000ull, p21, nullptr, nullptr, 4u, 0u, fmt, 1u, 0u,
+                    0xFFFFFFFFu, &fmt, blend_off, 0u, VK_FORMAT_D32_SFLOAT_S8_UINT);
+                const auto p3 = shader::GetGlobalPsoCompileStats();
+
+                shader::PipelineCache::PendingAcoJob ready_job{};
+                ready_job.kind = shader::PipelineCache::PendingAcoKind::Graphics;
+                ready_job.gfx_pair = make_pair(vs2, fs2);
+                const bool ready_22 = gpl_pc.IsGplFastLinkReady(ready_job);
+
+                shader::PipelineCache::PendingAcoJob cold_job{};
+                cold_job.kind = shader::PipelineCache::PendingAcoKind::Graphics;
+                cold_job.gfx_pair = make_pair(vs3, fs2);
+                const bool ready_32 = gpl_pc.IsGplFastLinkReady(cold_job);
+
+                auto p22 = make_pair(vs2, fs2);
+                const auto* cp_22 = gpl_pc.GetOrCompileSwitch2(
+                    0x11000ull, 0x21000ull, p22, nullptr, nullptr, 4u, 0u, fmt, 1u, 0u,
+                    0xFFFFFFFFu, &fmt, blend_off, 0u, VK_FORMAT_D32_SFLOAT_S8_UINT);
+                const auto p4 = shader::GetGlobalPsoCompileStats();
+
+                const bool ok_eds3 = (cp_a != nullptr && cp_b != nullptr &&
+                                      cp_a->pipeline_id == cp_b->pipeline_id && cp_a->uses_split_sets);
+                const bool ok_reuse = (cp_12 != nullptr && cp_21 != nullptr && cp_22 != nullptr &&
+                                       (p1.gpl_vs_lib_n - p0.gpl_vs_lib_n) == 1u &&
+                                       (p1.gpl_fs_lib_n - p0.gpl_fs_lib_n) == 1u &&
+                                       (p2.gpl_vs_lib_n - p1.gpl_vs_lib_n) == 0u &&
+                                       (p2.gpl_fs_lib_n - p1.gpl_fs_lib_n) == 1u &&
+                                       (p3.gpl_vs_lib_n - p2.gpl_vs_lib_n) == 1u &&
+                                       (p3.gpl_fs_lib_n - p2.gpl_fs_lib_n) == 0u &&
+                                       (p4.gpl_vs_lib_n - p3.gpl_vs_lib_n) == 0u &&
+                                       (p4.gpl_fs_lib_n - p3.gpl_fs_lib_n) == 0u &&
+                                       (p4.gpl_link_n - p0.gpl_link_n) == 4u &&
+                                       ready_22 && !ready_32);
+                if (!ok_eds3 || !ok_reuse) {
+                    std::fprintf(stderr,
+                                 "vk-self-test FAIL: EDS3/GPL check failed (eds3=%d reuse=%d ready22=%d ready32=%d vs=%llu/%llu/%llu/%llu fs=%llu/%llu/%llu/%llu links=%llu)\n",
+                                 ok_eds3 ? 1 : 0, ok_reuse ? 1 : 0, ready_22 ? 1 : 0, ready_32 ? 1 : 0,
+                                 static_cast<unsigned long long>(p1.gpl_vs_lib_n - p0.gpl_vs_lib_n),
+                                 static_cast<unsigned long long>(p2.gpl_vs_lib_n - p1.gpl_vs_lib_n),
+                                 static_cast<unsigned long long>(p3.gpl_vs_lib_n - p2.gpl_vs_lib_n),
+                                 static_cast<unsigned long long>(p4.gpl_vs_lib_n - p3.gpl_vs_lib_n),
+                                 static_cast<unsigned long long>(p1.gpl_fs_lib_n - p0.gpl_fs_lib_n),
+                                 static_cast<unsigned long long>(p2.gpl_fs_lib_n - p1.gpl_fs_lib_n),
+                                 static_cast<unsigned long long>(p3.gpl_fs_lib_n - p2.gpl_fs_lib_n),
+                                 static_cast<unsigned long long>(p4.gpl_fs_lib_n - p3.gpl_fs_lib_n),
+                                 static_cast<unsigned long long>(p4.gpl_link_n - p0.gpl_link_n));
+                    ++errs;
+                } else {
+                    std::printf("vk-self-test: EDS3 key-collapse + GPL 4-part stage reuse + IsGplFastLinkReady PASS\n");
+                }
+                gpl_pc.Shutdown();
+            }
+            vk.DestroyPipelineLayout(vk.device, dummy_pl, nullptr);
+            vk.DestroyDescriptorSetLayout(vk.device, dummy_dsl, nullptr);
+        }
+    }
+
     rec.Shutdown();
     vk.Shutdown();
     munmap(raw_mem, kGuestSize);

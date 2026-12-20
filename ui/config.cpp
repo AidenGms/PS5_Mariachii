@@ -56,8 +56,8 @@ bool MariachiiConfig::Load(const char* path) {
         const std::string v = Trim(line.substr(eq + 1));
 
         if (k == "overlay_mode") {
-            const uint32_t m = ParseU32(v, 2);
-            overlay_mode = static_cast<OverlayMode>(m < static_cast<uint32_t>(OverlayMode::Count) ? m : 2u);
+            const uint32_t m = ParseU32(v, 3);
+            overlay_mode = static_cast<OverlayMode>(m < static_cast<uint32_t>(OverlayMode::Count) ? m : 3u);
         } else if (k == "overlay_pos") {
             const uint32_t p = ParseU32(v, 0);
             overlay_pos = static_cast<OverlayPos>(p < static_cast<uint32_t>(OverlayPos::Count) ? p : 0u);

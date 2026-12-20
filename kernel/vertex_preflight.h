@@ -65,6 +65,7 @@ struct VertexPreflight {
         std::atomic<uint32_t>* cold_pipe_cnt;
         bool dyn13;
         bool dyn_vi;
+        uint32_t eds3_mask;
         uint32_t prepared;
         bool translations_valid = false;
         uint64_t sequence = 0, mapping = 0;

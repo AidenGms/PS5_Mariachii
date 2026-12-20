@@ -155,7 +155,41 @@ struct VkContext {
     PFN_vkCmdSetStencilOp CmdSetStencilOp = nullptr;
     PFN_vkCmdSetPrimitiveTopology CmdSetPrimitiveTopology = nullptr;
     PFN_vkCmdSetPrimitiveRestartEnable CmdSetPrimitiveRestartEnable = nullptr;
+    PFN_vkCmdSetRasterizerDiscardEnable CmdSetRasterizerDiscardEnable = nullptr;
     bool has_vk13_dyn_state = false;
+    // VK_EXT_extended_dynamic_state3 (eliminates blend/write-mask/depth-clamp/A2C PSO permutations)
+    PFN_vkCmdSetColorBlendEnableEXT CmdSetColorBlendEnableEXT = nullptr;
+    PFN_vkCmdSetColorBlendEquationEXT CmdSetColorBlendEquationEXT = nullptr;
+    PFN_vkCmdSetColorWriteMaskEXT CmdSetColorWriteMaskEXT = nullptr;
+    PFN_vkCmdSetDepthClampEnableEXT CmdSetDepthClampEnableEXT = nullptr;
+    PFN_vkCmdSetAlphaToCoverageEnableEXT CmdSetAlphaToCoverageEnableEXT = nullptr;
+    PFN_vkCmdSetPolygonModeEXT CmdSetPolygonModeEXT = nullptr;
+    PFN_vkCmdSetLogicOpEnableEXT CmdSetLogicOpEnableEXT = nullptr;
+    bool has_eds3_color_blend_enable = false;
+    bool has_eds3_color_blend_equation = false;
+    bool has_eds3_color_write_mask = false;
+    bool has_eds3_depth_clamp_enable = false;
+    bool has_eds3_alpha_to_coverage = false;
+    bool has_eds3_polygon_mode = false;
+    bool has_eds3_logic_op_enable = false;
+    bool has_eds3_blend = false;
+    // VK_EXT_graphics_pipeline_library (fast-link independently compiled stage libraries)
+    bool has_gpl_fast_link = false;
+    bool has_gpl_indep_interp = false;
+    static constexpr uint32_t kEds3Blend = 1u << 0;
+    static constexpr uint32_t kEds3ColorWriteMask = 1u << 1;
+    static constexpr uint32_t kEds3DepthClamp = 1u << 2;
+    static constexpr uint32_t kEds3AlphaToCoverage = 1u << 3;
+    static constexpr uint32_t kEds3PolygonMode = 1u << 4;
+    static constexpr uint32_t kEds3LogicOp = 1u << 5;
+    uint32_t Eds3DynMask() const {
+        return (has_eds3_blend ? kEds3Blend : 0u) |
+               (has_eds3_color_write_mask ? kEds3ColorWriteMask : 0u) |
+               (has_eds3_depth_clamp_enable ? kEds3DepthClamp : 0u) |
+               (has_eds3_alpha_to_coverage ? kEds3AlphaToCoverage : 0u) |
+               (has_eds3_polygon_mode ? kEds3PolygonMode : 0u) |
+               (has_eds3_logic_op_enable ? kEds3LogicOp : 0u);
+    }
     // VK_EXT_vertex_input_dynamic_state (eliminates per-mesh vertex layout pipeline permutations)
     PFN_vkCmdSetVertexInputEXT CmdSetVertexInputEXT = nullptr;
     bool has_vertex_input_dynamic_state = false;

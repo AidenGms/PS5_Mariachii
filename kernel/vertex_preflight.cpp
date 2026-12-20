@@ -66,23 +66,37 @@ void IpcHle::PrepareVertices(uint32_t begin, uint32_t end, uint32_t wid, void* u
     uint64_t dummy_c = 0;
     const bool dyn13 = ctx->dyn13;
     const bool dyn_vi_cap = ctx->dyn_vi;
+    const uint32_t eds3_mask = ctx->eds3_mask;
+    const bool eds3_blend = (eds3_mask & gpu::VkContext::kEds3Blend) != 0u;
+    const bool eds3_cmask = (eds3_mask & gpu::VkContext::kEds3ColorWriteMask) != 0u;
+    const bool eds3_dclamp = (eds3_mask & gpu::VkContext::kEds3DepthClamp) != 0u;
+    const bool eds3_a2c = (eds3_mask & gpu::VkContext::kEds3AlphaToCoverage) != 0u;
+    const uint32_t stencil_static_mask = (eds3_dclamp ? 0u : 0x02000000u) | (eds3_a2c ? 0u : 0x04000000u);
+    auto topo_class_key = [](uint32_t t) -> uint32_t {
+        if (t == 0u) return 0xFu;
+        if (t == 1u || t == 3u || t == 10u || t == 11u) return 0xEu;
+        if (t == 14u) return 0xDu;
+        return 0u;
+    };
     // Adjacent draws often share an identical pipeline.
     const PipeL1Entry* prev_pe = nullptr;
-    auto match_pipe = [](const PipeL1Entry& pe, const gpu::DrawPacket& d, const gpu::DrawResources& dr,
-                         const gpu::DrawRenderState& st,
-                         uint64_t vs_key, uint64_t gs_va, uint64_t fmt_sig, uint32_t rt_cnt,
-                         uint32_t k_flags, uint32_t k_topo, uint32_t k_stencil, uint32_t ps_bits,
-                         uint32_t hle_bank, uint16_t k_inst, uint64_t vi_key, bool dyn_vi_eff) -> bool {
+    auto match_pipe = [&](const PipeL1Entry& pe, const gpu::DrawPacket& d, const gpu::DrawResources& dr,
+                          const gpu::DrawRenderState& st,
+                          uint64_t vs_key, uint64_t gs_va, uint64_t fmt_sig, uint32_t rt_cnt,
+                          uint32_t k_flags, uint32_t k_topo, uint32_t k_cmask, uint32_t k_stencil, uint32_t ps_bits,
+                          uint32_t hle_bank, uint16_t k_inst, uint64_t vi_key, bool dyn_vi_eff) -> bool {
         if (pe.pid == 0 || vs_key != pe.vs_va || gs_va != pe.gs_va || d.fs_gpu_va != pe.fs_va ||
             fmt_sig != pe.fmt_sig || k_flags != pe.draw_flags || k_topo != pe.topo ||
-            st.color_mask_packed != pe.cmask || k_stencil != pe.stencil ||
+            k_cmask != pe.cmask || k_stencil != pe.stencil ||
             ps_bits != pe.point_size_bits || hle_bank != pe.hle_cb_bank ||
             dr.hle_bv_off != pe.hle_bv_off || dr.hle_bi_off != pe.hle_bi_off ||
             k_inst != pe.inst_mask) {
             return false;
         }
-        for (uint32_t r = 0; r < rt_cnt && r < 8u; ++r) {
-            if (st.rt_blend[r] != pe.rt_blend[r]) return false;
+        if (!eds3_blend) {
+            for (uint32_t r = 0; r < rt_cnt && r < 8u; ++r) {
+                if (st.rt_blend[r] != pe.rt_blend[r]) return false;
+            }
         }
         if (dr.is_mesh_draw) {
             const auto& mi = dr.Mesh();
@@ -165,8 +179,9 @@ void IpcHle::PrepareVertices(uint32_t begin, uint32_t end, uint32_t wid, void* u
             const bool dyn_vi_eff = dyn_vi_cap && !is_mesh;
             const uint32_t k_flags = (d.draw_flags & (dyn13 ? 0x80000400u : 0xFFFFFFFEu)) |
                                      dr.f2i_nan_indefinite;
-            const uint32_t k_stencil = dyn13 ? (st.stencil_state & 0x06000000u) : st.stencil_state;
-            const uint32_t k_topo = dyn_topo ? (d.topology == 0u ? 0xFu : 0u) : d.topology;
+            const uint32_t k_stencil = dyn13 ? (st.stencil_state & stencil_static_mask) : st.stencil_state;
+            const uint32_t k_cmask = eds3_cmask ? 0u : st.color_mask_packed;
+            const uint32_t k_topo = dyn_topo ? topo_class_key(d.topology) : d.topology;
             uint32_t ps_bits = 0u;
             if (d.topology == 0u) std::memcpy(&ps_bits, &st.point_size, 4);
             const uint32_t hle_bank = (dr.hle_bv_off != UINT32_MAX || dr.hle_bi_off != UINT32_MAX) ? dr.hle_cb_bank : 0u;
@@ -174,11 +189,11 @@ void IpcHle::PrepareVertices(uint32_t begin, uint32_t end, uint32_t wid, void* u
             const uint64_t vi_key = dyn_vi_eff ? (st.vi_gen ? st.vi_type_key : gpu::tegra::PackVtxAttribTypeKey(st.vtx_attrib_regs)) : 0ull;
             if (prev_pe != nullptr &&
                 match_pipe(*prev_pe, d, dr, st, vs_key, gs_va, fmt_sig, rt_cnt,
-                           k_flags, k_topo, k_stencil, ps_bits, hle_bank, k_inst, vi_key, dyn_vi_eff)) {
+                           k_flags, k_topo, k_cmask, k_stencil, ps_bits, hle_bank, k_inst, vi_key, dyn_vi_eff)) {
                 pid = prev_pe->pid;
                 vs_uses_vid = prev_pe->uses_vertex_id;
             } else {
-                const uint32_t extra_h = st.color_mask_packed ^ k_stencil ^ st.rt_blend[0] ^
+                const uint32_t extra_h = k_cmask ^ k_stencil ^ (eds3_blend ? 0u : st.rt_blend[0]) ^
                                          static_cast<uint32_t>(gs_va >> 8) ^
                                          static_cast<uint32_t>(fmt_sig ^ (fmt_sig >> 32)) ^
                                          static_cast<uint32_t>(vi_key ^ (vi_key >> 32)) ^
@@ -192,7 +207,7 @@ void IpcHle::PrepareVertices(uint32_t begin, uint32_t end, uint32_t wid, void* u
                 for (uint32_t way = 0; way < 2u; ++way) {
                     const auto& pe = s_pipe_l1[l1_slot][way];
                     if (match_pipe(pe, d, dr, st, vs_key, gs_va, fmt_sig, rt_cnt,
-                                   k_flags, k_topo, k_stencil, ps_bits, hle_bank, k_inst, vi_key, dyn_vi_eff)) {
+                                   k_flags, k_topo, k_cmask, k_stencil, ps_bits, hle_bank, k_inst, vi_key, dyn_vi_eff)) {
                         hit_pid = pe.pid;
                         prev_pe = &pe;
                         vs_uses_vid = pe.uses_vertex_id;

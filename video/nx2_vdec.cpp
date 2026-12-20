@@ -204,6 +204,8 @@ void Nx2VideoEngine::ResetSession(uint32_t base_syncpt_val) {
     config_sent_ = false;
     stream_ended_ = false;
     end_queued_ = false;
+    has_post_eos_waiter_ = false;
+    eos_reached_us_ = 0;
     has_clock_ = false;
     has_last_decoded_pts_ = false;
     last_decoded_pts_us_ = 0;
@@ -249,6 +251,8 @@ void Nx2VideoEngine::Configure(const char* codec_mime, uint32_t width, uint32_t 
     flush_req_ = true;
     stream_ended_ = false;
     end_queued_ = false;
+    has_post_eos_waiter_ = false;
+    eos_reached_us_ = 0;
     has_clock_ = false;
     has_last_decoded_pts_ = false;
     last_decoded_pts_us_ = 0;
@@ -290,20 +294,20 @@ void Nx2VideoEngine::CompleteHandedLocked() {
 }
 
 void Nx2VideoEngine::Flush() {
-    // Flush (cmd 8): drop queued input/decoded/output frames synchronously without completing handed
-    // fences (some titles flush after EOS and treat every completed fence as a frame to acquire).
-    // Wait until any in-flight worker WriteDecodedFrame/decode step finishes so no stale output or
-    // syncpoint advance can arrive after Flush() returns (prevents nn::movie teardown asserts).
+    // Flush (cmd 8): drop queued input and not-yet-output decoded frames synchronously without
+    // clearing outputs_ or completing handed fences (images already written/handed out keep their
+    // place so completed syncpt values stay in step with the client's GetOutputInfo ring).
     pthread_mutex_lock(&mtx_);
     ++flush_gen_;
     inputs_.clear();
     for (auto& p : decoded_) FreePic(p);
     decoded_.clear();
-    outputs_.clear();
     flush_req_ = true;
     config_sent_ = false;
     stream_ended_ = false;
     end_queued_ = false;
+    has_post_eos_waiter_ = false;
+    eos_reached_us_ = 0;
     has_clock_ = false;
     has_last_decoded_pts_ = false;
     has_acquired_img_ = false;
@@ -312,7 +316,6 @@ void Nx2VideoEngine::Flush() {
     while (worker_started_ && worker_busy_) {
         pthread_cond_wait(&cv_, &mtx_);
     }
-    outputs_.clear();
     const uint32_t sp = syncpt_cur_.load(std::memory_order_acquire);
     const bool sig_ready = running_;
     pthread_mutex_unlock(&mtx_);
@@ -331,6 +334,8 @@ void Nx2VideoEngine::Stop() {
     config_sent_ = false;
     stream_ended_ = false;
     end_queued_ = false;
+    has_post_eos_waiter_ = false;
+    eos_reached_us_ = 0;
     has_clock_ = false;
     has_last_decoded_pts_ = false;
     has_acquired_img_ = false;
@@ -406,32 +411,20 @@ uint32_t Nx2VideoEngine::RegisterOrReleaseBuffer(uint32_t image_id, bool is_rele
             }
         }
     }
-    if (is_release && stream_ended_ && inputs_.empty() && decoded_.empty()) {
-        // After EOS, complete any queued free buffers plus this returned buffer as synthetic EOS
-        // outputs so clients waiting on every released buffer's syncpoint fence never deadlock.
-        while (!free_imgs_.empty()) {
-            const uint32_t fimg = free_imgs_.front();
-            free_imgs_.pop_front();
-            outputs_.push_back({fimg, width_, height_, last_pts_us_, 0u, true});
-            syncpt_cur_.fetch_add(1u, std::memory_order_acq_rel);
-        }
-        const uint32_t val = handed_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
-        outputs_.push_back({image_id, width_, height_, last_pts_us_, 0u, true});
-        uint32_t sp = syncpt_cur_.load(std::memory_order_acquire);
-        if (sp < val) {
-            syncpt_cur_.store(val, std::memory_order_release);
-            sp = val;
-        }
-        pthread_cond_signal(&cv_);
-        pthread_mutex_unlock(&mtx_);
-        if (progress_fn_) progress_fn_(sp, false, user_);
-        return val;
-    }
     free_imgs_.push_back(image_id);
     const uint32_t val = handed_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
     pthread_cond_signal(&cv_);
     pthread_mutex_unlock(&mtx_);
     return val;
+}
+
+void Nx2VideoEngine::NotifySyncptWaiter() {
+    pthread_mutex_lock(&mtx_);
+    if (stream_ended_ && inputs_.empty() && decoded_.empty() && !free_imgs_.empty()) {
+        has_post_eos_waiter_ = true;
+        pthread_cond_signal(&cv_);
+    }
+    pthread_mutex_unlock(&mtx_);
 }
 
 void Nx2VideoEngine::UnregisterBuffer(uint32_t image_id) {
@@ -688,6 +681,35 @@ void Nx2VideoEngine::WorkerLoop() {
         while (!quit_ && !flush_req_ &&
                !(running_ && !decoded_.empty() && !free_imgs_.empty()) &&
                !(!inputs_.empty() && decoded_.size() < kMaxDecodedAhead)) {
+            if (running_ && stream_ended_ && has_post_eos_waiter_ &&
+                inputs_.empty() && decoded_.empty() && !free_imgs_.empty()) {
+                const int64_t elapsed_us = NowUs() - eos_reached_us_;
+                if (elapsed_us >= 250'000ll) {
+                    uint32_t cur_sp = syncpt_cur_.load(std::memory_order_acquire);
+                    while (!free_imgs_.empty()) {
+                        const uint32_t fimg = free_imgs_.front();
+                        free_imgs_.pop_front();
+                        outputs_.push_back({fimg, width_, height_, last_pts_us_, 0u, true});
+                        cur_sp = syncpt_cur_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+                    }
+                    has_post_eos_waiter_ = false;
+                    pthread_mutex_unlock(&mtx_);
+                    if (progress_fn_) progress_fn_(cur_sp, false, user_);
+                    pthread_mutex_lock(&mtx_);
+                    continue;
+                }
+                const int64_t rem_us = 250'000ll - elapsed_us;
+                struct timespec ts {};
+                clock_gettime(CLOCK_REALTIME, &ts);
+                const int64_t wait_ns = std::min<int64_t>(rem_us, 20'000ll) * 1000ll;
+                ts.tv_nsec += static_cast<long>(wait_ns);
+                if (ts.tv_nsec >= 1'000'000'000l) {
+                    ts.tv_sec += 1;
+                    ts.tv_nsec -= 1'000'000'000l;
+                }
+                pthread_cond_timedwait(&cv_, &mtx_, &ts);
+                continue;
+            }
             if (running_ && !end_queued_ && !stream_ended_ && inputs_.size() < kMaxQueuedInputs &&
                 progress_fn_ != nullptr) {
                 // Re-signal the auto-clearing submission-ready event every 4 ms while the input
@@ -812,16 +834,10 @@ void Nx2VideoEngine::WorkerLoop() {
                 stream_ended_ = true;
                 end_queued_ = false;
                 has_clock_ = false;
+                eos_reached_us_ = NowUs();
+                has_post_eos_waiter_ = false;
             }
             uint32_t new_sp = syncpt_cur_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
-            if (pic.end && inputs_.empty() && decoded_.empty()) {
-                while (!free_imgs_.empty()) {
-                    const uint32_t fimg = free_imgs_.front();
-                    free_imgs_.pop_front();
-                    outputs_.push_back({fimg, out_w, out_h, pic.pts_us, 0u, true});
-                    new_sp = syncpt_cur_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
-                }
-            }
             ++frames_out_;
             if (frames_out_ == 1u || (frames_out_ % 300u) == 0u || pic.end) {
                 platform::Log("nx2:vdec: frame #%llu (%ux%u pts=%llu us%s) img=%u dropped=%llu syncpt=%u/%u",

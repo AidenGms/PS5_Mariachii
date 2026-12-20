@@ -22,6 +22,7 @@
 #include "shader_recompiler/runtime_info.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -286,7 +287,6 @@ bool EvalIsTexturePixelFormatInteger(const ShaderEnvContext* env_ctx, u32 raw_ha
     return false;
 }
 
-#ifndef MARIACHII_HOST_BUILD
 bool VerifyCachedProbes(const std::vector<CachedEnvProbe>& probes, const ShaderEnvContext* env_ctx, bool is_compute) {
     for (const auto& p : probes) {
         uint32_t cur = 0u;
@@ -318,7 +318,6 @@ bool VerifyCachedProbes(const std::vector<CachedEnvProbe>& probes, const ShaderE
     }
     return true;
 }
-#endif
 
 Shader::Stage ToLichiiStage(uint32_t stage) {
     switch (stage) {
@@ -1084,7 +1083,8 @@ static Switch2SpirvOutput CompileSwitch2StageInternal(const uint8_t* fastmem_bas
                                                       std::vector<CachedEnvProbe>* probe_log = nullptr,
                                                       const CapturedAmpereStage* pre_cap = nullptr,
                                                       TranslatedStage* ready = nullptr,
-                                                      const Shader::Info* consumer = nullptr) {
+                                                      const Shader::Info* consumer = nullptr,
+                                                      bool pack_gs_varyings = false) {
     Switch2SpirvOutput out{};
     std::optional<TranslatedStage> local;
     if (!ready) {
@@ -1389,7 +1389,7 @@ static Switch2SpirvOutput CompileSwitch2StageInternal(const uint8_t* fastmem_bas
         const auto footprint = stage == 6 ? ConstantFootprint{} : AnalyzeConstantRanges(program);
         const uint32_t base_binding = bindings.unified;
         out.spirv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, program, bindings);
-        if (consumer || !local) geometry::Pack(out.spirv, prev_stores, out_stores);
+        if (pack_gs_varyings) geometry::Pack(out.spirv, prev_stores, out_stores);
 #ifdef MARIACHII_HOST_BUILD
         if (const char* dump_dir = std::getenv("MARIACHII_DUMP_SPIRV")) {
             if (dump_dir[0] != '\0' && !out.spirv.empty()) {
@@ -1515,7 +1515,20 @@ static Switch2SpirvOutput CompileSwitch2StageInternal(const uint8_t* fastmem_bas
 
 namespace {
 
-#ifndef MARIACHII_HOST_BUILD
+struct SpirvTelemetryCounters {
+    std::atomic<uint64_t> gfx_sass_compiles{0};
+    std::atomic<uint64_t> gfx_sass_ns{0};
+    std::atomic<uint64_t> vs_stage_hits{0};
+    std::atomic<uint64_t> fs_stage_hits{0};
+    std::atomic<uint64_t> cs_sass_compiles{0};
+    std::atomic<uint64_t> cs_sass_ns{0};
+    std::atomic<uint64_t> mesh_sass_compiles{0};
+    std::atomic<uint64_t> mesh_sass_ns{0};
+    std::atomic<uint64_t> disk_hits{0};
+    std::atomic<uint64_t> disk_misses{0};
+};
+SpirvTelemetryCounters g_spirv_telemetry{};
+
 struct Hash128 {
     uint64_t k0 = 0xCBF29CE484222325ull;
     uint64_t k1 = 0x9E3779B97F4A7C15ull;
@@ -1552,10 +1565,142 @@ struct SpirvKey128Hash {
     }
 };
 
+// Per-stage in-RAM cache for split-set VS and FS translations so a VS shared across N fragment shaders
+// or an FS shared across M vertex shaders is never re-translated from SM86 SASS on cold installs.
+class StageRamCache {
+public:
+    static StageRamCache& Instance() {
+        static StageRamCache inst;
+        return inst;
+    }
+
+    struct VsEntry {
+        std::vector<CachedEnvProbe> probes;
+        Switch2SpirvOutput out;
+        Shader::VaryingState stores{};
+    };
+
+    struct FsVariant {
+        Shader::VaryingState eff_mask{};
+        std::vector<CachedEnvProbe> probes;
+        Switch2SpirvOutput out;
+        uint32_t frag_color_mask = 0xFFFFFFFFu;
+    };
+
+    struct FsBucket {
+        Shader::VaryingState loads{};
+        bool loads_indexed = false;
+        std::vector<FsVariant> variants;
+    };
+
+    bool LookupVs(const SpirvKey128& key, const ShaderEnvContext* env_ctx,
+                  Switch2SpirvOutput* out, Shader::VaryingState* out_stores,
+                  std::vector<CachedEnvProbe>* out_probes) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = vs_map_.find(key);
+        if (it == vs_map_.end()) return false;
+        for (const auto& e : it->second) {
+            if (VerifyCachedProbes(e.probes, env_ctx, false)) {
+                *out = e.out;
+                if (out_stores) *out_stores = e.stores;
+                if (out_probes) *out_probes = e.probes;
+                g_spirv_telemetry.vs_stage_hits.fetch_add(1u, std::memory_order_relaxed);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void StoreVs(const SpirvKey128& key, const std::vector<CachedEnvProbe>& probes,
+                 const Switch2SpirvOutput& out, const Shader::VaryingState& stores) {
+        const size_t bytes = out.spirv.size() * sizeof(uint32_t);
+        if (bytes > (1024u * 1024u)) return;
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (vs_count_ >= 2048u || vs_bytes_ + bytes > (64u * 1024u * 1024u)) {
+            vs_map_.clear();
+            vs_count_ = 0;
+            vs_bytes_ = 0;
+        }
+        auto& vec = vs_map_[key];
+        if (vec.size() < 4u) {
+            vec.push_back({probes, out, stores});
+            ++vs_count_;
+            vs_bytes_ += bytes;
+        }
+    }
+
+    bool LookupFs(const SpirvKey128& key, const Shader::VaryingState& vs_stores,
+                  const ShaderEnvContext* env_ctx, Switch2SpirvOutput* out,
+                  uint32_t* out_fmask, std::vector<CachedEnvProbe>* out_probes) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = fs_map_.find(key);
+        if (it == fs_map_.end()) return false;
+        const auto& b = it->second;
+        Shader::VaryingState want{};
+        want.mask = b.loads_indexed ? vs_stores.mask : (vs_stores.mask & b.loads.mask);
+        for (const auto& v : b.variants) {
+            if (v.eff_mask.mask == want.mask && VerifyCachedProbes(v.probes, env_ctx, false)) {
+                *out = v.out;
+                if (out_fmask) *out_fmask = v.frag_color_mask;
+                if (out_probes) *out_probes = v.probes;
+                g_spirv_telemetry.fs_stage_hits.fetch_add(1u, std::memory_order_relaxed);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void StoreFs(const SpirvKey128& key, const Shader::VaryingState& fs_loads, bool loads_indexed,
+                 const Shader::VaryingState& vs_stores, const std::vector<CachedEnvProbe>& probes,
+                 const Switch2SpirvOutput& out, uint32_t fmask) {
+        const size_t bytes = out.spirv.size() * sizeof(uint32_t);
+        if (bytes > (1024u * 1024u)) return;
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (fs_count_ >= 2048u || fs_bytes_ + bytes > (64u * 1024u * 1024u)) {
+            fs_map_.clear();
+            fs_count_ = 0;
+            fs_bytes_ = 0;
+        }
+        auto& b = fs_map_[key];
+        if (b.variants.empty()) {
+            b.loads = fs_loads;
+            b.loads_indexed = loads_indexed;
+        }
+        Shader::VaryingState eff{};
+        eff.mask = b.loads_indexed ? vs_stores.mask : (vs_stores.mask & b.loads.mask);
+        if (b.variants.size() < 8u) {
+            b.variants.push_back({eff, probes, out, fmask});
+            ++fs_count_;
+            fs_bytes_ += bytes;
+        }
+    }
+
+    void Clear() {
+        std::lock_guard<std::mutex> lk(mtx_);
+        vs_map_.clear();
+        fs_map_.clear();
+        vs_count_ = 0;
+        vs_bytes_ = 0;
+        fs_count_ = 0;
+        fs_bytes_ = 0;
+    }
+
+private:
+    std::mutex mtx_;
+    std::unordered_map<SpirvKey128, std::vector<VsEntry>, SpirvKey128Hash> vs_map_;
+    std::unordered_map<SpirvKey128, FsBucket, SpirvKey128Hash> fs_map_;
+    size_t vs_count_ = 0;
+    size_t vs_bytes_ = 0;
+    size_t fs_count_ = 0;
+    size_t fs_bytes_ = 0;
+};
+
+#ifndef MARIACHII_HOST_BUILD
 constexpr uint32_t kSpirvDiskMagic = 0x53505632u; // "SPV2"
 constexpr uint32_t kSpirvDiskVersion = 5u;
 // Rebuild older graphics entries only if they could contain oversized
 // constant ranges. Mesh bundles now serialize the sizes. Compute is unchanged.
+constexpr uint8_t kGfxSplitDescriptorSets = 4u;
 constexpr uint8_t kBoundedGraphicsFootprint = 8u;
 constexpr uint8_t kHasDescriptorArrayStride = 16u;
 constexpr uint8_t kHasTextureTypes = 32u;
@@ -1696,9 +1841,12 @@ public:
     }
 
     void StoreGfx(const SpirvKey128& key, std::vector<CachedEnvProbe> probes, const Switch2GraphicsSpirvPair& pair) {
+        std::vector<uint8_t> compressed;
+        uint64_t csum = 0;
+        if (!CompressRecord(SerializeGfxPayload(probes, pair), compressed, csum)) return;
         std::lock_guard<std::mutex> lk(mtx_);
         EnsureLoadedLocked();
-        AppendGfxLocked(key, probes, pair);
+        StageCompressedLocked(1u, key, compressed, csum);
     }
 
     bool LookupComp(const SpirvKey128& key, const ShaderEnvContext* env_ctx, Switch2SpirvOutput* out,
@@ -1749,9 +1897,12 @@ public:
     }
 
     void StoreComp(const SpirvKey128& key, std::vector<CachedEnvProbe> probes, const Switch2SpirvOutput& out) {
+        std::vector<uint8_t> compressed;
+        uint64_t csum = 0;
+        const bool have_c = CompressRecord(SerializeCompPayload(probes, out), compressed, csum);
         std::lock_guard<std::mutex> lk(mtx_);
         EnsureLoadedLocked();
-        AppendCompLocked(key, probes, out);
+        if (have_c) StageCompressedLocked(2u, key, compressed, csum);
         const size_t spv_bytes = out.spirv.size() * sizeof(uint32_t);
         if (comp_ram_count_ < 256u && spv_bytes <= 256u * 1024u &&
             comp_ram_bytes_ + spv_bytes <= 4u * 1024u * 1024u) {
@@ -1880,6 +2031,7 @@ private:
         }
         pair.uses_render_area = (flags & 1u) != 0;
         pair.uses_rescaling = (flags & 2u) != 0;
+        pair.split_descriptor_sets = (flags & kGfxSplitDescriptorSets) != 0;
         pair.ok = !pair.vs_spirv.empty();
         return pair.ok;
     }
@@ -1966,8 +2118,13 @@ private:
     }
 
     void RecordStatLocked(bool hit) {
-        if (hit) ++hits_;
-        else ++misses_;
+        if (hit) {
+            ++hits_;
+            g_spirv_telemetry.disk_hits.fetch_add(1u, std::memory_order_relaxed);
+        } else {
+            ++misses_;
+            g_spirv_telemetry.disk_misses.fetch_add(1u, std::memory_order_relaxed);
+        }
         const uint64_t tot = hits_ + misses_;
         if ((tot & 255u) == 0u) {
             platform::Log("spirv_cache: stats hits=%llu misses=%llu (%.1f%% hit)",
@@ -2066,31 +2223,39 @@ private:
                       ((gfx_cnt + comp_cnt) * 48u) / 1024u);
     }
 
-    void StageRecordLocked(uint32_t kind, const SpirvKey128& key, const std::vector<uint8_t>& payload) {
-        if (rw_fd_ < 0 || payload.empty()) return;
-        const uint8_t* store_ptr = payload.data();
-        size_t store_sz = payload.size();
-        std::vector<uint8_t> zbuf;
+    static bool CompressRecord(const std::vector<uint8_t>& payload,
+                               std::vector<uint8_t>& out_buf, uint64_t& out_csum) {
+        if (payload.empty()) return false;
         const size_t bound = ZSTD_compressBound(payload.size());
         if (bound > 0 && bound <= (64u * 1024u * 1024u)) {
-            zbuf.resize(bound);
-            const size_t csz = ZSTD_compress(zbuf.data(), zbuf.size(), payload.data(), payload.size(), 1);
+            out_buf.resize(bound);
+            const size_t csz = ZSTD_compress(out_buf.data(), out_buf.size(), payload.data(), payload.size(), 1);
             if (!ZSTD_isError(csz) && csz > 0 && csz < payload.size()) {
-                store_ptr = zbuf.data();
-                store_sz = csz;
+                out_buf.resize(csz);
+                out_csum = ChecksumPayload(out_buf.data(), out_buf.size());
+                return true;
             }
         }
+        out_buf = payload;
+        out_csum = ChecksumPayload(out_buf.data(), out_buf.size());
+        return true;
+    }
+
+    void StageCompressedLocked(uint32_t kind, const SpirvKey128& key,
+                               const std::vector<uint8_t>& store_buf, uint64_t csum) {
+        if (rw_fd_ < 0 || store_buf.empty()) return;
+        const size_t store_sz = store_buf.size();
         DiskRecHdr hdr{};
         hdr.magic = kSpirvDiskMagic;
         hdr.version = kSpirvDiskVersion;
         hdr.kind = kind;
         hdr.payload_bytes = static_cast<uint32_t>(store_sz);
-        hdr.checksum = ChecksumPayload(store_ptr, store_sz);
+        hdr.checksum = csum;
         hdr.k0 = key.k0;
         hdr.k1 = key.k1;
         const uint64_t payload_off = write_end_ + pending_.size() + sizeof(hdr);
         if (pending_index_.size() >= 32768u || payload_off + store_sz > (2048ull << 20) ||
-            !pending_.Append(&hdr, sizeof(hdr), store_ptr, store_sz)) {
+            !pending_.Append(&hdr, sizeof(hdr), store_buf.data(), store_sz)) {
             // Keep using the compiled pipeline. Only persistence is optional.
             ++overflow_;
             return;
@@ -2102,8 +2267,15 @@ private:
         else if (kind == 3u) mesh_idx_[key].push_back(loc);
     }
 
-    void AppendGfxLocked(const SpirvKey128& key, const std::vector<CachedEnvProbe>& probes,
-                         const Switch2GraphicsSpirvPair& pair) {
+    void StageRecordLocked(uint32_t kind, const SpirvKey128& key, const std::vector<uint8_t>& payload) {
+        std::vector<uint8_t> compressed;
+        uint64_t csum = 0;
+        if (!CompressRecord(payload, compressed, csum)) return;
+        StageCompressedLocked(kind, key, compressed, csum);
+    }
+
+    static std::vector<uint8_t> SerializeGfxPayload(const std::vector<CachedEnvProbe>& probes,
+                                                    const Switch2GraphicsSpirvPair& pair) {
         std::vector<uint8_t> pay;
         pay.reserve(4096);
         WriteVec(pay, probes);
@@ -2122,15 +2294,16 @@ private:
         WriteRaw(pay, pair.fs_cbuf_sizes, sizeof(pair.fs_cbuf_sizes));
         WritePod(pay, pair.frag_color_mask);
         const uint8_t flags = (pair.uses_render_area ? 1u : 0u) | (pair.uses_rescaling ? 2u : 0u) |
+                              (pair.split_descriptor_sets ? kGfxSplitDescriptorSets : 0u) |
                               kBoundedGraphicsFootprint | kHasDescriptorArrayStride | kHasTextureTypes |
                               kHasImageReadWrite;
         WritePod(pay, flags);
         WritePod(pay, pair.ptr_list_fill);
-        StageRecordLocked(1u, key, pay);
+        return pay;
     }
 
-    void AppendCompLocked(const SpirvKey128& key, const std::vector<CachedEnvProbe>& probes,
-                          const Switch2SpirvOutput& out) {
+    static std::vector<uint8_t> SerializeCompPayload(const std::vector<CachedEnvProbe>& probes,
+                                                     const Switch2SpirvOutput& out) {
         std::vector<uint8_t> pay;
         pay.reserve(4096);
         WriteVec(pay, probes);
@@ -2151,7 +2324,7 @@ private:
                               kHasImageReadWrite;
         WritePod(pay, flags);
         WritePod(pay, out.ptr_list_fill);
-        StageRecordLocked(2u, key, pay);
+        return pay;
     }
 
     static bool DecodeMeshRest(Reader& rd, Switch2MeshSpirvBundle& out) {
@@ -2254,6 +2427,37 @@ private:
 
 } // namespace
 
+SpirvCompileStats GetSpirvCompileStats() {
+    SpirvCompileStats s{};
+    s.gfx_sass_compiles = g_spirv_telemetry.gfx_sass_compiles.load(std::memory_order_relaxed);
+    s.gfx_sass_ns = g_spirv_telemetry.gfx_sass_ns.load(std::memory_order_relaxed);
+    s.vs_stage_hits = g_spirv_telemetry.vs_stage_hits.load(std::memory_order_relaxed);
+    s.fs_stage_hits = g_spirv_telemetry.fs_stage_hits.load(std::memory_order_relaxed);
+    s.cs_sass_compiles = g_spirv_telemetry.cs_sass_compiles.load(std::memory_order_relaxed);
+    s.cs_sass_ns = g_spirv_telemetry.cs_sass_ns.load(std::memory_order_relaxed);
+    s.mesh_sass_compiles = g_spirv_telemetry.mesh_sass_compiles.load(std::memory_order_relaxed);
+    s.mesh_sass_ns = g_spirv_telemetry.mesh_sass_ns.load(std::memory_order_relaxed);
+    s.disk_hits = g_spirv_telemetry.disk_hits.load(std::memory_order_relaxed);
+    s.disk_misses = g_spirv_telemetry.disk_misses.load(std::memory_order_relaxed);
+    return s;
+}
+
+void RewriteSpirvDescriptorSet(std::vector<uint32_t>& spv, uint32_t new_set) {
+    if (spv.size() < 6u || spv[0] != 0x07230203u) return;
+    size_t i = 5u;
+    while (i < spv.size()) {
+        const uint32_t w = spv[i];
+        const uint32_t wc = w >> 16;
+        const uint32_t op = w & 0xFFFFu;
+        if (wc == 0u || i + wc > spv.size()) break;
+        if (op == 54u /*OpFunction*/) break;
+        if (op == 71u /*OpDecorate*/ && wc >= 4u && spv[i + 2u] == 34u /*DecorationDescriptorSet*/) {
+            spv[i + 3u] = new_set;
+        }
+        i += wc;
+    }
+}
+
 void FlushSpirvDiskCache() {
 #ifndef MARIACHII_HOST_BUILD
     SpirvDiskCache::Instance().Flush();
@@ -2264,6 +2468,10 @@ void PreloadSpirvDiskCache() {
 #ifndef MARIACHII_HOST_BUILD
     SpirvDiskCache::Instance().Preload();
 #endif
+}
+
+void ClearStageRamCache() {
+    StageRamCache::Instance().Clear();
 }
 
 Switch2SpirvOutput CompileSwitch2ShaderToSpirv(const uint8_t* fastmem_base, uint64_t shader_cpu_va,
@@ -2284,6 +2492,8 @@ Switch2GraphicsSpirvPair CompileSwitch2GraphicsPairToSpirv(const uint8_t* fastme
     const bool is_maxwell = (env_ctx != nullptr && env_ctx->is_maxwell_sass);
     const bool has_gs = (gs_gpu_va != 0ull && gs_cpu_va >= 0x100000ULL && gs_cpu_va < 0x4000000000ULL);
     const bool has_fs = (fs_gpu_va != 0ull);
+    const bool split_sets = (env_ctx != nullptr && env_ctx->split_descriptor_sets &&
+                             !has_gs && !env_ctx->has_xfb && !is_maxwell);
     CapturedAmpereStage vs_cap{};
     CapturedAmpereStage gs_cap{};
     CapturedAmpereStage fs_cap{};
@@ -2317,7 +2527,8 @@ Switch2GraphicsSpirvPair CompileSwitch2GraphicsPairToSpirv(const uint8_t* fastme
         const uint32_t kind_tag = 1u;
         kh.MixPod(kind_tag);
         kh.MixPod(g_host_max_subgroup);
-        const uint8_t prof_bits = 8u | (g_host_is_radv ? 1u : 0u) | (has_gs ? 2u : 0u) | (has_fs ? 4u : 0u);
+        const uint8_t prof_bits = 8u | (g_host_is_radv ? 1u : 0u) | (has_gs ? 2u : 0u) | (has_fs ? 4u : 0u) |
+                                  (split_sets ? 16u : 0u);
         kh.MixPod(prof_bits);
         if (include_vas) {
             kh.MixPod(vs_gpu_va);
@@ -2386,17 +2597,167 @@ Switch2GraphicsSpirvPair CompileSwitch2GraphicsPairToSpirv(const uint8_t* fastme
     probe_log.reserve(16);
     std::vector<CachedEnvProbe>* probe_ptr = &probe_log;
 #else
-    std::vector<CachedEnvProbe>* probe_ptr = nullptr;
+    std::vector<CachedEnvProbe> probe_log;
+    probe_log.reserve(16);
+    std::vector<CachedEnvProbe>* probe_ptr = split_sets ? &probe_log : nullptr;
 #endif
+
+    const uint64_t t_sass_gfx0 = platform::NowNs();
+    const CapturedAmpereStage* vs_cap_p = is_maxwell ? nullptr : &vs_cap;
+    const CapturedAmpereStage* gs_cap_p = is_maxwell ? nullptr : &gs_cap;
+    const CapturedAmpereStage* fs_cap_p = is_maxwell ? nullptr : &fs_cap;
+
+    if (split_sets) {
+        auto build_vs_stage_key = [&]() -> SpirvKey128 {
+            Hash128 kh{};
+            kh.MixPod(uint32_t{0x56533131u});
+            kh.MixPod(g_host_max_subgroup);
+            kh.MixPod(uint8_t(g_host_is_radv ? 1u : 0u));
+            const uint8_t env_bits = (env_ctx->depth_zero_to_one ? 1u : 0u) |
+                                     (env_ctx->y_negate ? 2u : 0u) |
+                                     (env_ctx->has_hle_draw_params ? 4u : 0u) |
+                                     (env_ctx->has_vtx_attribs ? 8u : 0u) |
+                                     ((!env_ctx->is_proprietary_driver) ? 16u : 0u) |
+                                     (env_ctx->f2i_nan_indefinite ? 32u : 0u);
+            kh.MixPod(env_bits);
+            if (env_ctx->has_tex_cb_slot && env_ctx->tex_cb_slot != 2u) kh.MixPod(env_ctx->tex_cb_slot);
+            const uint32_t topo_dec = static_cast<uint32_t>(DecodeInputTopology(env_ctx->topology));
+            kh.MixPod(topo_dec);
+            if (env_ctx->topology == 0u) kh.MixPod(env_ctx->point_size);
+            if (env_ctx->has_hle_draw_params) {
+                kh.MixPod(env_ctx->hle_cb_bank);
+                kh.MixPod(env_ctx->hle_bv_off);
+                kh.MixPod(env_ctx->hle_bi_off);
+            }
+            if (env_ctx->has_vtx_attribs) {
+                uint8_t vtypes[32]{};
+                for (uint32_t a = 0; a < 32u; ++a) {
+                    const uint32_t reg = env_ctx->vtx_attrib_regs[a];
+                    if (reg != 0 && ((reg >> 6) & 1u) == 0) {
+                        vtypes[a] = static_cast<uint8_t>(((reg >> 27) & 7u) + 1u);
+                    }
+                }
+                kh.MixBytes(vtypes, sizeof(vtypes));
+            }
+            kh.MixPod(vs_cap.sph);
+            kh.MixBytes(vs_cap.native_code.data(), vs_cap.native_code.size() * sizeof(Shader::Ampere::Instruction));
+            return {kh.k0, kh.k1};
+        };
+        auto build_fs_stage_key = [&]() -> SpirvKey128 {
+            Hash128 kh{};
+            kh.MixPod(uint32_t{0x46533131u});
+            kh.MixPod(g_host_max_subgroup);
+            kh.MixPod(uint8_t(g_host_is_radv ? 1u : 0u));
+            const uint8_t env_bits = (env_ctx->y_negate ? 2u : 0u) |
+                                     ((!env_ctx->is_proprietary_driver) ? 16u : 0u) |
+                                     (env_ctx->f2i_nan_indefinite ? 32u : 0u);
+            kh.MixPod(env_bits);
+            if (env_ctx->has_tex_cb_slot && env_ctx->tex_cb_slot != 2u) kh.MixPod(env_ctx->tex_cb_slot);
+            kh.MixPod(fs_cap.sph);
+            kh.MixBytes(fs_cap.native_code.data(), fs_cap.native_code.size() * sizeof(Shader::Ampere::Instruction));
+            return {kh.k0, kh.k1};
+        };
+
+        bool did_sass = false;
+        const SpirvKey128 vs_key = build_vs_stage_key();
+        Switch2SpirvOutput vs{};
+        Shader::VaryingState vs_stores{};
+        std::vector<CachedEnvProbe> vs_probes;
+        if (!StageRamCache::Instance().LookupVs(vs_key, env_ctx, &vs, &vs_stores, &vs_probes)) {
+            did_sass = true;
+            vs_probes.reserve(8);
+            Shader::Backend::Bindings vs_bindings{};
+            vs = CompileSwitch2StageInternal(fastmem_base, vs_cpu_va, vs_gpu_va, 1u, vs_bindings,
+                                             nullptr, &vs_stores, env_ctx, nullptr, true, &vs_probes, vs_cap_p);
+            if (!vs.ok) {
+                std::snprintf(pair.error, sizeof(pair.error), "VS: %.110s", vs.error);
+                return pair;
+            }
+            StageRamCache::Instance().StoreVs(vs_key, vs_probes, vs, vs_stores);
+        }
+        probe_log.insert(probe_log.end(), vs_probes.begin(), vs_probes.end());
+
+        pair.vs_spirv = std::move(vs.spirv);
+        pair.handle_programs = std::move(vs.handle_programs);
+        pair.bindings = std::move(vs.bindings);
+        pair.vs_cbuf_mask = vs.cbuf_mask;
+        std::memcpy(pair.vs_cbuf_sizes, vs.cbuf_used_sizes, sizeof(pair.vs_cbuf_sizes));
+        pair.uses_render_area = vs.uses_render_area;
+        pair.uses_rescaling = vs.uses_rescaling;
+        pair.ptr_list_fill = vs.ptr_list_fill;
+        pair.split_descriptor_sets = true;
+
+        if (!has_fs) {
+            pair.frag_color_mask = 0u;
+            pair.ok = true;
+            if (did_sass) {
+                g_spirv_telemetry.gfx_sass_compiles.fetch_add(1u, std::memory_order_relaxed);
+                g_spirv_telemetry.gfx_sass_ns.fetch_add(platform::NowNs() - t_sass_gfx0, std::memory_order_relaxed);
+            }
+#ifndef MARIACHII_HOST_BUILD
+            SpirvDiskCache::Instance().StoreGfx(dkey, std::move(probe_log), pair);
+#endif
+            return pair;
+        }
+
+        const SpirvKey128 fs_key = build_fs_stage_key();
+        Switch2SpirvOutput fs{};
+        uint32_t fmask = 0xFFFFFFFFu;
+        std::vector<CachedEnvProbe> fs_probes;
+        if (!StageRamCache::Instance().LookupFs(fs_key, vs_stores, env_ctx, &fs, &fmask, &fs_probes)) {
+            did_sass = true;
+            fs_probes.reserve(8);
+            std::optional<TranslatedStage> fs_ir;
+            Switch2SpirvOutput link_error{};
+            if (!TranslateStage(fs_ir, link_error, fastmem_base, fs_cpu_va, fs_gpu_va, 5u,
+                                env_ctx, &fs_probes, fs_cap_p)) {
+                std::snprintf(pair.error, sizeof(pair.error), "FS: %.110s", link_error.error);
+                return pair;
+            }
+            const Shader::VaryingState fs_loads = fs_ir->program.info.loads;
+            const bool fs_loads_idx = fs_ir->program.info.loads_indexed_attributes;
+            Shader::Backend::Bindings fs_bindings{};
+            fs = CompileSwitch2StageInternal(fastmem_base, fs_cpu_va, fs_gpu_va, 5u, fs_bindings,
+                                             &vs_stores, nullptr, env_ctx, &fmask, false, &fs_probes,
+                                             fs_cap_p, &*fs_ir);
+            if (!fs.ok) {
+                std::snprintf(pair.error, sizeof(pair.error), "FS: %.110s", fs.error);
+                return pair;
+            }
+            RewriteSpirvDescriptorSet(fs.spirv, 1u);
+            StageRamCache::Instance().StoreFs(fs_key, fs_loads, fs_loads_idx, vs_stores,
+                                              fs_probes, fs, fmask);
+        }
+        probe_log.insert(probe_log.end(), fs_probes.begin(), fs_probes.end());
+
+        pair.fs_spirv = std::move(fs.spirv);
+        const uint32_t fs_hp_base = static_cast<uint32_t>(pair.handle_programs.size());
+        for (auto& hp : fs.handle_programs) pair.handle_programs.push_back(std::move(hp));
+        for (auto& b : fs.bindings) {
+            if (b.handle_program != 0xFFFFFFFFu) b.handle_program += fs_hp_base;
+        }
+        pair.bindings.insert(pair.bindings.end(), fs.bindings.begin(), fs.bindings.end());
+        pair.fs_cbuf_mask = fs.cbuf_mask;
+        std::memcpy(pair.fs_cbuf_sizes, fs.cbuf_used_sizes, sizeof(pair.fs_cbuf_sizes));
+        pair.frag_color_mask = fmask;
+        pair.uses_render_area = pair.uses_render_area || fs.uses_render_area;
+        pair.uses_rescaling = pair.uses_rescaling || fs.uses_rescaling;
+        pair.ok = true;
+        if (did_sass) {
+            g_spirv_telemetry.gfx_sass_compiles.fetch_add(1u, std::memory_order_relaxed);
+            g_spirv_telemetry.gfx_sass_ns.fetch_add(platform::NowNs() - t_sass_gfx0, std::memory_order_relaxed);
+        }
+#ifndef MARIACHII_HOST_BUILD
+        SpirvDiskCache::Instance().StoreGfx(dkey, std::move(probe_log), pair);
+#endif
+        return pair;
+    }
 
     Shader::Backend::Bindings bindings{};
     // Translate the next stage before emitting its producer. Descriptor bindings
     // still advance in VS, GS, FS order, and each stage is translated only once.
     std::optional<TranslatedStage> gs_ir, fs_ir;
     Switch2SpirvOutput link_error{};
-    const CapturedAmpereStage* vs_cap_p = is_maxwell ? nullptr : &vs_cap;
-    const CapturedAmpereStage* gs_cap_p = is_maxwell ? nullptr : &gs_cap;
-    const CapturedAmpereStage* fs_cap_p = is_maxwell ? nullptr : &fs_cap;
     if (has_gs && !TranslateStage(gs_ir, link_error, fastmem_base, gs_cpu_va, gs_gpu_va, 4u,
                                   env_ctx, probe_ptr, gs_cap_p)) {
         std::snprintf(pair.error, sizeof(pair.error), "GS: %.110s", link_error.error);
@@ -2405,7 +2766,7 @@ Switch2GraphicsSpirvPair CompileSwitch2GraphicsPairToSpirv(const uint8_t* fastme
     Shader::VaryingState vs_stores{};
     auto vs = CompileSwitch2StageInternal(fastmem_base, vs_cpu_va, vs_gpu_va, 1u, bindings,
                                           nullptr, &vs_stores, env_ctx, nullptr, !has_gs, probe_ptr, vs_cap_p,
-                                          nullptr, gs_ir ? &gs_ir->program.info : nullptr);
+                                          nullptr, gs_ir ? &gs_ir->program.info : nullptr, has_gs);
     if (!vs.ok) {
         std::snprintf(pair.error, sizeof(pair.error), "VS: %.110s", vs.error);
         return pair;
@@ -2435,7 +2796,7 @@ Switch2GraphicsSpirvPair CompileSwitch2GraphicsPairToSpirv(const uint8_t* fastme
         }
         gs = CompileSwitch2StageInternal(fastmem_base, gs_cpu_va, gs_gpu_va, 4u, bindings,
                                          &vs_stores, &gs_stores, env_ctx, nullptr, true, probe_ptr, gs_cap_p,
-                                         &*gs_ir, fs_ir ? &fs_ir->program.info : nullptr);
+                                         &*gs_ir, fs_ir ? &fs_ir->program.info : nullptr, true);
         gs_ir.reset();
         if (!gs.ok) {
             std::snprintf(pair.error, sizeof(pair.error), "GS: %.110s", gs.error);
@@ -2467,6 +2828,8 @@ Switch2GraphicsSpirvPair CompileSwitch2GraphicsPairToSpirv(const uint8_t* fastme
     if (!has_fs) {
         pair.frag_color_mask = 0u;
         pair.ok = true;
+        g_spirv_telemetry.gfx_sass_compiles.fetch_add(1u, std::memory_order_relaxed);
+        g_spirv_telemetry.gfx_sass_ns.fetch_add(platform::NowNs() - t_sass_gfx0, std::memory_order_relaxed);
 #ifndef MARIACHII_HOST_BUILD
         if (!is_maxwell) SpirvDiskCache::Instance().StoreGfx(dkey, std::move(probe_log), pair);
 #endif
@@ -2475,7 +2838,7 @@ Switch2GraphicsSpirvPair CompileSwitch2GraphicsPairToSpirv(const uint8_t* fastme
     uint32_t fmask = 0xFFFFFFFFu;
     auto fs = CompileSwitch2StageInternal(fastmem_base, fs_cpu_va, fs_gpu_va, 5u, bindings,
                                           fs_prev, nullptr, env_ctx, &fmask, false, probe_ptr, fs_cap_p,
-                                          fs_ir ? &*fs_ir : nullptr);
+                                          fs_ir ? &*fs_ir : nullptr, nullptr, has_gs);
     if (!fs.ok) {
         std::snprintf(pair.error, sizeof(pair.error), "FS: %.110s", fs.error);
         return pair;
@@ -2493,6 +2856,8 @@ Switch2GraphicsSpirvPair CompileSwitch2GraphicsPairToSpirv(const uint8_t* fastme
     pair.uses_render_area = pair.uses_render_area || fs.uses_render_area;
     pair.uses_rescaling = pair.uses_rescaling || fs.uses_rescaling;
     pair.ok = true;
+    g_spirv_telemetry.gfx_sass_compiles.fetch_add(1u, std::memory_order_relaxed);
+    g_spirv_telemetry.gfx_sass_ns.fetch_add(platform::NowNs() - t_sass_gfx0, std::memory_order_relaxed);
 #ifndef MARIACHII_HOST_BUILD
     if (!is_maxwell) SpirvDiskCache::Instance().StoreGfx(dkey, std::move(probe_log), pair);
 #endif
@@ -2988,6 +3353,7 @@ Switch2SpirvOutput CompileSwitch2ComputeToSpirv(const uint8_t* fastmem_base,
         return out;
     }
 #endif
+    const uint64_t t_sass_cs0 = platform::NowNs();
     std::vector<CachedEnvProbe> probe_log;
     probe_log.reserve(16);
     Shader::Backend::Bindings bindings{};
@@ -2995,6 +3361,8 @@ Switch2SpirvOutput CompileSwitch2ComputeToSpirv(const uint8_t* fastmem_base,
                                       nullptr, nullptr, env_ctx, nullptr, true, &probe_log,
                                       is_maxwell ? nullptr : &cs_cap);
     if (out.ok) {
+        g_spirv_telemetry.cs_sass_compiles.fetch_add(1u, std::memory_order_relaxed);
+        g_spirv_telemetry.cs_sass_ns.fetch_add(platform::NowNs() - t_sass_cs0, std::memory_order_relaxed);
         PopulateSsboProbeMetadata(probe_log, out);
 #ifndef MARIACHII_HOST_BUILD
         if (!is_maxwell) SpirvDiskCache::Instance().StoreComp(dkey, std::move(probe_log), out);

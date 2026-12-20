@@ -23,6 +23,9 @@ void PerfOverlay::Configure(UiRenderer* renderer, const MariachiiConfig& cfg, co
     ema_cpu_ms_ = 0.0f;
     ema_gpu_ms_ = 0.0f;
     sample_count_ = 0;
+    shader_active_until_ns_ = 0;
+    recent_shader_compiled_ = 0;
+    recent_shader_ms_ = 0.0f;
 }
 
 void PerfOverlay::CycleMode() {
@@ -48,6 +51,20 @@ void PerfOverlay::PushFrameSample(const PerfFrameSample& s) {
     ema_tex_ms_ = ema_tex_ms_ * (1.0f - a) + s.tex_ms * a;
     ema_rec_ms_ = ema_rec_ms_ * (1.0f - a) + s.rec_ms * a;
     ++sample_count_;
+
+    const uint64_t now_ns = platform::NowNs();
+    if (s.shaders_compiling > 0u || s.shaders_compiled_frame > 0u || s.shader_compile_ms >= 0.5f) {
+        if (now_ns > shader_active_until_ns_) {
+            recent_shader_compiled_ = 0u;
+            recent_shader_ms_ = 0.0f;
+        }
+        recent_shader_compiled_ += s.shaders_compiled_frame;
+        recent_shader_ms_ += s.shader_compile_ms;
+        shader_active_until_ns_ = now_ns + 750000000ull; // 750 ms readable hold window
+    } else if (now_ns > shader_active_until_ns_) {
+        recent_shader_compiled_ = 0u;
+        recent_shader_ms_ = 0.0f;
+    }
 }
 
 void PerfOverlay::Render(VkCommandBuffer cb, VkImageView target_view,
@@ -70,7 +87,7 @@ void PerfOverlay::Render(VkCommandBuffer cb, VkImageView target_view,
     // Panel dimensions per mode (1920x1080 virtual pixels)
     float pw = 178.0f, ph = 52.0f;
     if (m == OverlayMode::Compact) { pw = 372.0f; ph = 86.0f; }
-    else if (m == OverlayMode::Full) { pw = 468.0f; ph = 248.0f; }
+    else if (m == OverlayMode::Full) { pw = 468.0f; ph = 274.0f; }
 
     constexpr float kMargin = 28.0f;
     float px = kMargin;
@@ -166,12 +183,38 @@ void PerfOverlay::Render(VkCommandBuffer cb, VkImageView target_view,
         }
         line(184, text_sub);
 
-        renderer_->DrawRect(px + 16, py + 212, pw - 32, 1, 0, Color::Hex(0x282D3F, .8f));
-        renderer_->DrawText(px + 16, py + 219, "Mariachii", 13.5f, coral, true);
-        DrawXCredit(*renderer_, px + 98, py + 229, 13.5f, text_hi);
+        // Row 4: Live shader compilation indicator (helps users immediately recognize shader-compile hitches)
+        const uint64_t now_ns = platform::NowNs();
+        const bool compiling_now = (last_.shaders_compiling > 0u) || (now_ns <= shader_active_until_ns_);
+        const Color shd_dot = compiling_now ? amber : Color::Hex(0x1EE08A, 0.85f);
+        const Color shd_txt = compiling_now ? Color::Hex(0xFFC83D) : text_sub;
+        renderer_->DrawRect(px + 16.0f, py + 214.0f, 8.0f, 8.0f, 4.0f, shd_dot);
+        if (last_.shaders_compiling > 0u) {
+            std::snprintf(buf, sizeof(buf), "SHADERS  Compiling (%u queued)   |   %u cached",
+                          last_.shaders_compiling, last_.shaders_cached);
+        } else if (compiling_now) {
+            if (recent_shader_compiled_ > 0u) {
+                std::snprintf(buf, sizeof(buf), "SHADERS  Compiling +%u (%.0f ms)   |   %u cached",
+                              recent_shader_compiled_, recent_shader_ms_, last_.shaders_cached);
+            } else {
+                std::snprintf(buf, sizeof(buf), "SHADERS  Compiling (%.0f ms)   |   %u cached",
+                              recent_shader_ms_, last_.shaders_cached);
+            }
+        } else {
+            std::snprintf(buf, sizeof(buf), "SHADERS  Ready   |   %u cached", last_.shaders_cached);
+        }
+        {
+            const float room = pw - 46.0f;
+            const float scale = std::min(1.0f, room / std::max(1.0f, renderer_->MeasureText(buf, 16.0f)));
+            renderer_->DrawText(px + 30.0f, py + 209.0f, buf, 16.0f * scale, shd_txt, compiling_now);
+        }
+
+        renderer_->DrawRect(px + 16, py + 238, pw - 32, 1, 0, Color::Hex(0x282D3F, .8f));
+        renderer_->DrawText(px + 16, py + 245, "Mariachii", 13.5f, coral, true);
+        DrawXCredit(*renderer_, px + 98, py + 255, 13.5f, text_hi);
         if (hotkey_ < 2) {
             std::snprintf(buf, sizeof(buf), "%s   %s", hotkey_ ? words.touchpad : "L3+R3", words.mode);
-            renderer_->DrawText(px + pw - 16, py + 219, buf, 13.5f, text_sub, false, TextAlign::Right, 224);
+            renderer_->DrawText(px + pw - 16, py + 245, buf, 13.5f, text_sub, false, TextAlign::Right, 224);
         }
     }
 

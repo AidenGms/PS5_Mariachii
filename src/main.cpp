@@ -518,10 +518,13 @@ int main() {
     ui::MariachiiConfig ui_cfg;
     const bool profile_ok = ui::Players::Open(ui_cfg);
 
+    // Disable Mesa's redundant on-disk Fossilize shader cache: on cold installs, every cache miss
+    // invokes foz_write_entry_to_file() (flock + fwrite + fflush x2 on /data during active gameplay),
+    // which triggers 250-1875 ms PS5 PFS I/O stalls across cold_swap.bin and RomFS reads.
+    // Mariachii's own VkPipelineCache (radv_pso_<pid>_v2.bin) persists 100% of compiled RADV
+    // shaders (monolithic, GPL VS/FS libraries, compute, mesh-emul) cleanly ONCE at shutdown.
     ::setenv("MESA_SHADER_CACHE_DIR", "/data/mariachii/mesa_cache_v2", 1);
-    ::setenv("MESA_SHADER_CACHE_DISABLE", ui_cfg.shader_disk_cache ? "false" : "true", 1);
-    // Use Mesa's single-file Fossilize DB (100% read-only on cache hit) instead of mesa_cache_db,
-    // which flushes 256 random access-time fwrites every ~135 pipelines (~187 ms UFS stall on PS5!).
+    ::setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
     ::setenv("MESA_DISK_CACHE_SINGLE_FILE", "1", 1);
     ::setenv("MESA_DISK_CACHE_DATABASE", "0", 1);
 

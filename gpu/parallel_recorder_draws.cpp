@@ -85,6 +85,29 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
     }
     const bool dyn13 = ctx_->has_vk13_dyn_state;
     const bool dyn_vi = ctx_->has_vertex_input_dynamic_state;
+    const bool pass_is_depth_only = (!pass.HasAnyColorRt() && pass.zeta_va != 0);
+    const uint32_t pass_att_cnt = pass_is_depth_only ? 0u : ((pass.rt_count >= 1u && pass.rt_count <= 8u) ? pass.rt_count : 1u);
+    uint8_t pass_int_rt_mask = 0u;
+    if (draw_res != nullptr && pass_att_cnt > 0u) {
+        for (uint32_t r = 0; r < pass_att_cnt; ++r) {
+            const uint64_t rva = (r == 0 && pass.rt_vas[0] == 0) ? pass.rt_va : pass.rt_vas[r];
+            const VkFormat rfmt = (rva == 0ull) ? VK_FORMAT_UNDEFINED : ResolvePassRtFormat(pass, r, rva == swapchain_rt_va_);
+            if (tegra::IsIntegerVkFormat(rfmt)) pass_int_rt_mask |= static_cast<uint8_t>(1u << r);
+        }
+    }
+    const bool eds3_blend = (ctx_->has_eds3_blend && pass_att_cnt > 0u);
+    const bool eds3_cmask = (ctx_->has_eds3_color_write_mask && pass_att_cnt > 0u);
+    const bool eds3_dclamp = ctx_->has_eds3_depth_clamp_enable;
+    const bool eds3_a2c = ctx_->has_eds3_alpha_to_coverage;
+    const bool eds3_pmode = ctx_->has_eds3_polygon_mode;
+    const bool eds3_logic = ctx_->has_eds3_logic_op_enable;
+    bool eds3_pass_inited = false;
+    bool cur_eds3_blend_valid = false;
+    uint32_t cur_eds3_rt_blend[8]{};
+    bool cur_eds3_cmask_valid = false;
+    uint32_t cur_eds3_eff_cmask = 0u;
+    int cur_eds3_dclamp = -1;
+    int cur_eds3_a2c = -1;
     uint32_t cur_dyn_df = UINT32_MAX;
     uint32_t cur_dyn_st = UINT32_MAX;
     uint32_t cur_dyn_topo = UINT32_MAX;
@@ -191,6 +214,8 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
                 if (cp->ptr_list_fill.valid || cp->is_compute || cp->pipeline == VK_NULL_HANDLE) {
                     if (cp->is_compute) {
                         platform::Log("gpu_rec: WARN skipped compute pipeline id=%u in graphics draw", d.pipeline_id);
+                    } else if (cp->pipeline == VK_NULL_HANDLE && !cp->ptr_list_fill.valid) {
+                        shader::RecordAsyncDeferredDraw();
                     }
                     mark_occ_skip();
                     continue;
@@ -443,6 +468,68 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
                     }
                 } else {
                     cur_dyn_topo = UINT32_MAX;
+                }
+            }
+            if (cp != nullptr) {
+                if (__builtin_expect(!eds3_pass_inited, 0)) {
+                    eds3_pass_inited = true;
+                    if (eds3_pmode) ctx_->CmdSetPolygonModeEXT(cb, VK_POLYGON_MODE_FILL);
+                    if (eds3_logic) ctx_->CmdSetLogicOpEnableEXT(cb, VK_FALSE);
+                }
+                if (eds3_dclamp) {
+                    const int want_dc = ((st.stencil_state >> 25) & 1u) ? 1 : 0;
+                    if (want_dc != cur_eds3_dclamp) {
+                        ctx_->CmdSetDepthClampEnableEXT(cb, want_dc ? VK_TRUE : VK_FALSE);
+                        cur_eds3_dclamp = want_dc;
+                    }
+                }
+                if (eds3_a2c) {
+                    const int want_a2c = (((st.stencil_state >> 26) & 1u) && cp->has_fs &&
+                                          (cp->frag_color_mask & 0x8u) != 0u) ? 1 : 0;
+                    if (want_a2c != cur_eds3_a2c) {
+                        ctx_->CmdSetAlphaToCoverageEnableEXT(cb, want_a2c ? VK_TRUE : VK_FALSE);
+                        cur_eds3_a2c = want_a2c;
+                    }
+                }
+                if (eds3_blend && (!cur_eds3_blend_valid || state_changed)) {
+                    bool diff = !cur_eds3_blend_valid;
+                    if (!diff) {
+                        for (uint32_t ai = 0; ai < pass_att_cnt; ++ai) {
+                            if (st.rt_blend[ai] != cur_eds3_rt_blend[ai]) { diff = true; break; }
+                        }
+                    }
+                    if (diff) {
+                        VkBool32 enables[8]{};
+                        VkColorBlendEquationEXT eqs[8]{};
+                        for (uint32_t ai = 0; ai < pass_att_cnt; ++ai) {
+                            VkPipelineColorBlendAttachmentState tmp{};
+                            tegra::UnpackRtBlend(st.rt_blend[ai], tmp);
+                            const bool is_int = ((pass_int_rt_mask & (1u << ai)) != 0u);
+                            enables[ai] = is_int ? VK_FALSE : tmp.blendEnable;
+                            eqs[ai].srcColorBlendFactor = tmp.srcColorBlendFactor;
+                            eqs[ai].dstColorBlendFactor = tmp.dstColorBlendFactor;
+                            eqs[ai].colorBlendOp = tmp.colorBlendOp;
+                            eqs[ai].srcAlphaBlendFactor = tmp.srcAlphaBlendFactor;
+                            eqs[ai].dstAlphaBlendFactor = tmp.dstAlphaBlendFactor;
+                            eqs[ai].alphaBlendOp = tmp.alphaBlendOp;
+                            cur_eds3_rt_blend[ai] = st.rt_blend[ai];
+                        }
+                        ctx_->CmdSetColorBlendEnableEXT(cb, 0, pass_att_cnt, enables);
+                        ctx_->CmdSetColorBlendEquationEXT(cb, 0, pass_att_cnt, eqs);
+                        cur_eds3_blend_valid = true;
+                    }
+                }
+                if (eds3_cmask) {
+                    const uint32_t want_cm = st.color_mask_packed & cp->frag_color_mask;
+                    if (!cur_eds3_cmask_valid || want_cm != cur_eds3_eff_cmask) {
+                        VkColorComponentFlags masks[8]{};
+                        for (uint32_t ai = 0; ai < pass_att_cnt; ++ai) {
+                            masks[ai] = static_cast<VkColorComponentFlags>((want_cm >> (ai * 4u)) & 0xFu);
+                        }
+                        ctx_->CmdSetColorWriteMaskEXT(cb, 0, pass_att_cnt, masks);
+                        cur_eds3_eff_cmask = want_cm;
+                        cur_eds3_cmask_valid = true;
+                    }
                 }
             }
         }
@@ -820,9 +907,19 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
             }
         }
         if (eff_desc_off != bound_desc_off || want_layout != bound_desc_layout) {
-            const VkDeviceSize offset = eff_desc_off;
-            ctx_->CmdSetDescriptorBufferOffsetsEXT(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                                   want_layout, 0, 1, &buf_idx, &offset);
+            if (cp != nullptr && cp->uses_split_sets) {
+                const uint32_t bidxs[2] = {buf_idx, buf_idx};
+                const VkDeviceSize offs[2] = {
+                    static_cast<VkDeviceSize>(eff_desc_off),
+                    static_cast<VkDeviceSize>(eff_desc_off) + cp->desc_set_size_vs,
+                };
+                ctx_->CmdSetDescriptorBufferOffsetsEXT(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                                       want_layout, 0, 2, bidxs, offs);
+            } else {
+                const VkDeviceSize offset = eff_desc_off;
+                ctx_->CmdSetDescriptorBufferOffsetsEXT(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                                       want_layout, 0, 1, &buf_idx, &offset);
+            }
             bound_desc_off = eff_desc_off;
             bound_desc_layout = want_layout;
         }

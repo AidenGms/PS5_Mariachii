@@ -1735,7 +1735,7 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
     const uint64_t t_tex_cbuf = TexProfNowNs();
     if (has_computes) {
         ResolveComputeDispatches(fastmem_base, *computes, translate_va, user, &cb_open, translate_span,
-                                 /*defer_gw_sync=*/(ctx_->CmdUpdateBuffer != nullptr));
+                                 /*defer_gw_sync=*/(ctx_->CmdUpdateBuffer != nullptr), translate_span_ts);
     }
     const uint64_t t_tex_comp = TexProfNowNs();
     if (constant_snapshot_active_) {
@@ -4571,7 +4571,8 @@ void ParallelRecorder::ResolveComputeDispatches(const uint8_t* fastmem_base,
                                                 void* user,
                                                 bool* io_cb_open,
                                                 TranslateSpanFn translate_span,
-                                                bool defer_gw_sync) {
+                                                bool defer_gw_sync,
+                                                TranslateSpanWorkerFn translate_span_ts) {
     cs_array_elems_.clear();
     cs_array_spans_.clear();
     if (!initialized_ || fastmem_base == nullptr || translate_va == nullptr || computes.empty()) return;
@@ -4702,6 +4703,136 @@ void ParallelRecorder::ResolveComputeDispatches(const uint8_t* fastmem_base,
     const bool prof_comp = dbg_state_ && (dbg_state_->flag_profile_once.load(std::memory_order_acquire) == 2u);
     const uint32_t cur_cs_frame32 = static_cast<uint32_t>(wsi_frames_presented_ + 1ull);
     RefreshAllGwRanges();
+    // Layer 3A: Pre-scan cold unique compute shaders and translate SM86 SASS -> SPIR-V in parallel
+    // across CCX-1 workers whenever >= 2 cold compute shaders arrive in the same frame.
+    struct PrecompiledCs {
+        uint64_t code_va = 0;
+        uint64_t wg_key = 0;
+        uint32_t shared_mem = 0;
+        uint64_t cs_cpu = 0;
+        shader::ShaderEnvContext env_ctx{};
+        shader::Switch2SpirvOutput out{};
+        bool consumed = false;
+    };
+    std::vector<PrecompiledCs> precompiled_cs;
+    if (translate_span_ts != nullptr && computes.size() >= 2u) {
+        if (sw2_compute_pipe_hash_.empty()) {
+            sw2_compute_pipe_hash_.assign(kSw2ComputePipeHashBuckets, -1);
+        }
+        for (const auto& c : computes) {
+            if (c.code_va < 0x100000ull || c.grid[0] == 0 || c.grid[1] == 0 || c.grid[2] == 0) continue;
+            const uint64_t wg_key = static_cast<uint64_t>(c.block[0]) |
+                                    (static_cast<uint64_t>(c.block[1]) << 16) |
+                                    (static_cast<uint64_t>(c.block[2]) << 32);
+            uint64_t ch = (c.code_va >> 4) ^ (wg_key * 0x9e3779b97f4a7c15ull) ^ c.shared_mem;
+            ch ^= ch >> 33;
+            ch *= 0xff51afd7ed558ccdull;
+            ch ^= ch >> 33;
+            size_t cslot = static_cast<size_t>(ch) & (kSw2ComputePipeHashBuckets - 1u);
+            bool cached = false;
+            for (size_t pr = 0; pr < 64u; ++pr) {
+                const int32_t ei = sw2_compute_pipe_hash_[cslot];
+                if (ei < 0) break;
+                const auto& e = sw2_compute_pipes_[static_cast<size_t>(ei)];
+                if (e.cs_va == c.code_va && e.wg_key == wg_key && e.shared_mem == c.shared_mem) {
+                    cached = true;
+                    break;
+                }
+                cslot = (cslot + 1u) & (kSw2ComputePipeHashBuckets - 1u);
+            }
+            if (cached) continue;
+            bool dup = false;
+            for (const auto& p : precompiled_cs) {
+                if (p.code_va == c.code_va && p.wg_key == wg_key && p.shared_mem == c.shared_mem) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            PrecompiledCs pc{};
+            pc.code_va = c.code_va;
+            pc.wg_key = wg_key;
+            pc.shared_mem = c.shared_mem;
+            pc.cs_cpu = translate_va(c.code_va, user);
+            const uint64_t tic_cpu = (c.tic_pool_va != 0) ? translate_va(c.tic_pool_va, user) : 0ull;
+            pc.env_ctx.fastmem_base = fastmem_base;
+            pc.env_ctx.tic_pool_ptr = (tic_cpu >= 0x100000ull && tic_cpu < 0x4000000000ull)
+                                          ? (fastmem_base + tic_cpu) : nullptr;
+            pc.env_ctx.tic_pool_gpu_va = c.tic_pool_va;
+            pc.env_ctx.workgroup_size[0] = c.block[0];
+            pc.env_ctx.workgroup_size[1] = c.block[1];
+            pc.env_ctx.workgroup_size[2] = c.block[2];
+            pc.env_ctx.shared_mem_size = c.shared_mem;
+            pc.env_ctx.local_mem_size = c.local_mem;
+            for (uint32_t cb = 0; cb < 8u; ++cb) {
+                if (c.cbuf_gpu_va[cb] >= ring_base && c.cbuf_gpu_va[cb] < ring_end && c.cbuf_size[cb] > 0 &&
+                    (c.cbuf_gpu_va[cb] - ring_base) + c.cbuf_size[cb] <= ubo_ring_.Capacity()) {
+                    pc.env_ctx.cbuf_ptrs[0][cb] = ring_cpu + (c.cbuf_gpu_va[cb] - ring_base);
+                    pc.env_ctx.cbuf_sizes[0][cb] = c.cbuf_size[cb];
+                } else if (c.guest_cbuf_va[cb] != 0) {
+                    const uint64_t cb_cpu = translate_va(c.guest_cbuf_va[cb], user);
+                    if (cb_cpu >= 0x100000ull && cb_cpu < 0x4000000000ull) {
+                        pc.env_ctx.cbuf_ptrs[0][cb] = fastmem_base + cb_cpu;
+                        pc.env_ctx.cbuf_sizes[0][cb] = (c.cbuf_size[cb] > 0) ? c.cbuf_size[cb] : 0x10000u;
+                    }
+                }
+            }
+            pc.env_ctx.is_proprietary_driver = (c.qmd_major < 3u);
+            pc.env_ctx.is_maxwell_sass = c.is_maxwell_sass;
+            if (c.is_maxwell_sass && c.tex_cb_slot < 18u) {
+                pc.env_ctx.tex_cb_slot = c.tex_cb_slot;
+                pc.env_ctx.has_tex_cb_slot = true;
+            }
+            precompiled_cs.push_back(std::move(pc));
+        }
+        if (precompiled_cs.size() >= 2u) {
+            if (constant_snapshot_active_) FinishConstantSnapshot();
+            struct CsParCtx {
+                const uint8_t* fastmem_base;
+                TranslateSpanWorkerFn translate_span_ts;
+                void* user;
+                PrecompiledCs* items;
+                uint32_t count;
+                std::atomic<uint32_t> next{0u};
+            } pctx{fastmem_base, translate_span_ts, user, precompiled_cs.data(),
+                   static_cast<uint32_t>(precompiled_cs.size()), {0u}};
+            uint32_t max_w = kMaxWorkers;
+#ifndef MARIACHII_HOST_BUILD
+            uint64_t free_dm = 0, largest = 0;
+            if (platform::GetCachedDmStats(&free_dm, &largest)) {
+                if (free_dm < (160ull << 20)) max_w = 1u;
+                else if (free_dm < (224ull << 20)) max_w = 2u;
+            } else {
+                max_w = 2u;
+            }
+#endif
+            RunParallelExact(
+                pctx.count, max_w,
+                [](uint32_t /*begin*/, uint32_t /*end*/, uint32_t wid, void* u) {
+                    auto* ctx = static_cast<CsParCtx*>(u);
+                    struct LocalTrans {
+                        TranslateSpanWorkerFn fn;
+                        void* user;
+                        uint32_t wid;
+                    } lt{ctx->translate_span_ts, ctx->user, wid};
+                    auto ts_cb = [](uint64_t gva, void* lu) -> uint64_t {
+                        const auto* l = static_cast<const LocalTrans*>(lu);
+                        return l->fn(gva, nullptr, l->wid, l->user);
+                    };
+                    for (;;) {
+                        const uint32_t ji = ctx->next.fetch_add(1u, std::memory_order_relaxed);
+                        if (ji >= ctx->count) break;
+                        auto& it = ctx->items[ji];
+                        it.env_ctx.translate_va = ts_cb;
+                        it.env_ctx.translate_user = &lt;
+                        it.out = shader::CompileSwitch2ComputeToSpirv(ctx->fastmem_base, it.cs_cpu, it.code_va, &it.env_ctx);
+                    }
+                },
+                &pctx);
+        } else {
+            precompiled_cs.clear();
+        }
+    }
     uint64_t pc_pipe = 0, pc_ssbo_hit = 0, pc_ssbo_probe = 0, pc_ssbo_res = 0, pc_tex_cache = 0, pc_post = 0;
     uint32_t pn_ssbo_hit = 0, pn_ssbo_probe = 0, pn_ssbo_res = 0, pn_tex_cache = 0, pn_tex_sparse = 0;
     for (size_t ci_idx = 0; ci_idx < computes.size(); ++ci_idx) {
@@ -4801,43 +4932,58 @@ void ParallelRecorder::ResolveComputeDispatches(const uint8_t* fastmem_base,
 
         if (found_idx < 0 || need_rebuild) {
             if (constant_snapshot_active_) FinishConstantSnapshot();
-            const uint64_t cs_cpu = translate_va(c.code_va, user);
-            shader::ShaderEnvContext env_ctx{};
-            env_ctx.fastmem_base = fastmem_base;
-            env_ctx.translate_va = translate_va;
-            env_ctx.translate_user = user;
-            env_ctx.tic_pool_ptr = has_tic ? (fastmem_base + tic_pool_cpu) : nullptr;
-            env_ctx.tic_pool_gpu_va = c.tic_pool_va;
-            env_ctx.workgroup_size[0] = c.block[0];
-            env_ctx.workgroup_size[1] = c.block[1];
-            env_ctx.workgroup_size[2] = c.block[2];
-            env_ctx.shared_mem_size = c.shared_mem;
-            env_ctx.local_mem_size = c.local_mem;
-            for (uint32_t cb = 0; cb < 8u; ++cb) {
-                if (c.cbuf_gpu_va[cb] >= ring_base && c.cbuf_gpu_va[cb] < ring_end && c.cbuf_size[cb] > 0 &&
-                    (c.cbuf_gpu_va[cb] - ring_base) + c.cbuf_size[cb] <= ubo_ring_.Capacity()) {
-                    env_ctx.cbuf_ptrs[0][cb] = ring_cpu + (c.cbuf_gpu_va[cb] - ring_base);
-                    env_ctx.cbuf_sizes[0][cb] = c.cbuf_size[cb];
-                } else if (c.guest_cbuf_va[cb] != 0) {
-                    const uint64_t cb_cpu = translate_va(c.guest_cbuf_va[cb], user);
-                    if (cb_cpu >= 0x100000ull && cb_cpu < 0x4000000000ull) {
-                        env_ctx.cbuf_ptrs[0][cb] = fastmem_base + cb_cpu;
-                        env_ctx.cbuf_sizes[0][cb] = (c.cbuf_size[cb] > 0) ? c.cbuf_size[cb] : 0x10000u;
+            shader::Switch2SpirvOutput cs_out{};
+            bool used_precompiled = false;
+            if (found_idx < 0 && !precompiled_cs.empty()) {
+                for (auto& pc : precompiled_cs) {
+                    if (!pc.consumed && pc.code_va == c.code_va && pc.wg_key == wg_key &&
+                        pc.shared_mem == c.shared_mem) {
+                        cs_out = std::move(pc.out);
+                        pc.consumed = true;
+                        used_precompiled = true;
+                        break;
                     }
                 }
             }
-            if (found_idx >= 0 && !sw2_compute_pipes_[static_cast<size_t>(found_idx)].keep_ssbo_keys.empty()) {
-                const auto& prev = sw2_compute_pipes_[static_cast<size_t>(found_idx)].keep_ssbo_keys;
-                env_ctx.keep_ssbo_keys = prev.data();
-                env_ctx.keep_ssbo_count = static_cast<uint32_t>(prev.size());
+            if (!used_precompiled) {
+                const uint64_t cs_cpu = translate_va(c.code_va, user);
+                shader::ShaderEnvContext env_ctx{};
+                env_ctx.fastmem_base = fastmem_base;
+                env_ctx.translate_va = translate_va;
+                env_ctx.translate_user = user;
+                env_ctx.tic_pool_ptr = has_tic ? (fastmem_base + tic_pool_cpu) : nullptr;
+                env_ctx.tic_pool_gpu_va = c.tic_pool_va;
+                env_ctx.workgroup_size[0] = c.block[0];
+                env_ctx.workgroup_size[1] = c.block[1];
+                env_ctx.workgroup_size[2] = c.block[2];
+                env_ctx.shared_mem_size = c.shared_mem;
+                env_ctx.local_mem_size = c.local_mem;
+                for (uint32_t cb = 0; cb < 8u; ++cb) {
+                    if (c.cbuf_gpu_va[cb] >= ring_base && c.cbuf_gpu_va[cb] < ring_end && c.cbuf_size[cb] > 0 &&
+                        (c.cbuf_gpu_va[cb] - ring_base) + c.cbuf_size[cb] <= ubo_ring_.Capacity()) {
+                        env_ctx.cbuf_ptrs[0][cb] = ring_cpu + (c.cbuf_gpu_va[cb] - ring_base);
+                        env_ctx.cbuf_sizes[0][cb] = c.cbuf_size[cb];
+                    } else if (c.guest_cbuf_va[cb] != 0) {
+                        const uint64_t cb_cpu = translate_va(c.guest_cbuf_va[cb], user);
+                        if (cb_cpu >= 0x100000ull && cb_cpu < 0x4000000000ull) {
+                            env_ctx.cbuf_ptrs[0][cb] = fastmem_base + cb_cpu;
+                            env_ctx.cbuf_sizes[0][cb] = (c.cbuf_size[cb] > 0) ? c.cbuf_size[cb] : 0x10000u;
+                        }
+                    }
+                }
+                if (found_idx >= 0 && !sw2_compute_pipes_[static_cast<size_t>(found_idx)].keep_ssbo_keys.empty()) {
+                    const auto& prev = sw2_compute_pipes_[static_cast<size_t>(found_idx)].keep_ssbo_keys;
+                    env_ctx.keep_ssbo_keys = prev.data();
+                    env_ctx.keep_ssbo_count = static_cast<uint32_t>(prev.size());
+                }
+                env_ctx.is_proprietary_driver = (c.qmd_major < 3u);
+                env_ctx.is_maxwell_sass = c.is_maxwell_sass;
+                if (c.is_maxwell_sass && c.tex_cb_slot < 18u) {
+                    env_ctx.tex_cb_slot = c.tex_cb_slot;
+                    env_ctx.has_tex_cb_slot = true;
+                }
+                cs_out = shader::CompileSwitch2ComputeToSpirv(fastmem_base, cs_cpu, c.code_va, &env_ctx);
             }
-            env_ctx.is_proprietary_driver = (c.qmd_major < 3u);
-            env_ctx.is_maxwell_sass = c.is_maxwell_sass;
-            if (c.is_maxwell_sass && c.tex_cb_slot < 18u) {
-                env_ctx.tex_cb_slot = c.tex_cb_slot;
-                env_ctx.has_tex_cb_slot = true;
-            }
-            auto cs_out = shader::CompileSwitch2ComputeToSpirv(fastmem_base, cs_cpu, c.code_va, &env_ctx);
             auto unbound_slots = cs_out.unbound_ssbo_slots;
             auto mapped_keys = cs_out.mapped_ssbo_keys;
             uint32_t pid = 0;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gpu/draw_packet.h"
+#include "shader/lichii_sass_bridge.h"
 
 #include <algorithm>
 #include <atomic>
@@ -77,8 +78,15 @@ struct FrameStatsCollector {
     uint32_t count = 0;
     uint32_t write_idx = 0;
     uint32_t drops = 0;
+    uint32_t hitch_gt33 = 0;
+    uint32_t hitch_gt50 = 0;
+    uint32_t hitch_gt100 = 0;
+    uint32_t hitch_gt250 = 0;
     uint32_t overlap_eligible = 0;
     uint32_t overlap_active = 0;
+    shader::SpirvCompileStats base_spirv_{};
+    shader::PsoCompileStats base_pso_{};
+    double sum_pso_compile_ms = 0.0;
 
     double sum_dt_ms = 0.0;
     double sum_gc_ms = 0.0;
@@ -111,8 +119,12 @@ struct FrameStatsCollector {
         count = 0;
         write_idx = 0;
         drops = 0;
+        hitch_gt33 = hitch_gt50 = hitch_gt100 = hitch_gt250 = 0;
         overlap_eligible = 0;
         overlap_active = 0;
+        base_spirv_ = shader::GetSpirvCompileStats();
+        base_pso_ = shader::GetGlobalPsoCompileStats();
+        sum_pso_compile_ms = 0.0;
         sum_dt_ms = sum_gc_ms = sum_ps_ms = sum_pw_ms = sum_pc_ms = 0.0;
         sum_parse_ms = sum_vb_ms = sum_tex_ms = sum_rec_ms = sum_wait_ms = 0.0;
         sum_gpu_ms = sum_gw_ms = sum_spw_ms = sum_spg_ms = sum_overlap_ms = 0.0;
@@ -129,6 +141,11 @@ struct FrameStatsCollector {
         write_idx = (write_idx + 1u) & (kCapacity - 1u);
         ++count;
         if (static_cast<double>(s.dt_ms) > kDropThresholdMs) ++drops;
+        if (s.dt_ms > 33.0f) ++hitch_gt33;
+        if (s.dt_ms > 50.0f) ++hitch_gt50;
+        if (s.dt_ms > 100.0f) ++hitch_gt100;
+        if (s.dt_ms > 250.0f) ++hitch_gt250;
+        sum_pso_compile_ms += static_cast<double>(s.pso_compile_ms);
         if (s.overlap_eligible) ++overlap_eligible;
         if (s.overlap_active) ++overlap_active;
 
@@ -198,14 +215,25 @@ struct FrameStatsCollector {
         const double overlap_pct =
             (overlap_eligible > 0u) ? (100.0 * static_cast<double>(overlap_active) / static_cast<double>(overlap_eligible)) : 0.0;
 
+        const auto cur_spv = shader::GetSpirvCompileStats();
+        const auto cur_pso = shader::GetGlobalPsoCompileStats();
+        auto sub64 = [](uint64_t a, uint64_t b) -> uint64_t { return a >= b ? (a - b) : 0ull; };
         std::string out;
-        out.reserve(2048);
-        char buf[1024];
+        out.reserve(3072);
+        char buf[1536];
         std::snprintf(
             buf, sizeof(buf),
             "{\"frames\":%u,\"ring_n\":%u,\"avg_dt_ms\":%.3f,\"avg_fps\":%.2f,"
             "\"p50_ms\":%.3f,\"p95_ms\":%.3f,\"p99_ms\":%.3f,\"p99_fps\":%.2f,"
             "\"p999_ms\":%.3f,\"p999_fps\":%.2f,\"max_ms\":%.3f,\"drops\":%u,"
+            "\"hitch_gt33\":%u,\"hitch_gt50\":%u,\"hitch_gt100\":%u,\"hitch_gt250\":%u,"
+            "\"compile_stall_ms\":%.2f,"
+            "\"sass_gfx_n\":%llu,\"sass_gfx_ms\":%.2f,\"sass_cs_n\":%llu,\"sass_cs_ms\":%.2f,"
+            "\"sass_vs_hits\":%llu,\"sass_fs_hits\":%llu,"
+            "\"aco_mono_n\":%llu,\"aco_mono_ms\":%.2f,\"gpl_vs_n\":%llu,\"gpl_vs_ms\":%.2f,"
+            "\"gpl_fs_n\":%llu,\"gpl_fs_ms\":%.2f,\"gpl_foi_n\":%llu,"
+            "\"gpl_link_n\":%llu,\"gpl_link_ms\":%.2f,\"aco_cs_n\":%llu,\"aco_cs_ms\":%.2f,"
+            "\"aco_mesh_n\":%llu,\"aco_mesh_ms\":%.2f,\"async_deferred_draws\":%llu,\"async_completed_n\":%llu,"
             "\"gc_ms\":%.3f,\"ps_ms\":%.3f,\"pw_ms\":%.3f,\"pc_ms\":%.3f,"
             "\"parse_ms\":%.3f,\"vb_ms\":%.3f,\"tex_ms\":%.3f,\"rec_ms\":%.3f,"
             "\"wait_ms\":%.3f,\"gpu_ms\":%.3f,\"gw_ms\":%.3f,\"spw_ms\":%.3f,\"spg_ms\":%.3f,"
@@ -214,6 +242,28 @@ struct FrameStatsCollector {
             "\"faults\":%llu,\"swap_reads\":%llu,\"tex_uploads\":%llu,\"tex_reuploads\":%llu,"
             "\"pso_compiles\":%llu,\"jit_compiles\":%llu,\"jit_reclaims\":%llu,\"top5\":[",
             count, ring_n, avg_dt, avg_fps, p50, p95, p99, p99_fps, p999, p999_fps, mx, drops,
+            hitch_gt33, hitch_gt50, hitch_gt100, hitch_gt250, sum_pso_compile_ms,
+            static_cast<unsigned long long>(sub64(cur_spv.gfx_sass_compiles, base_spirv_.gfx_sass_compiles)),
+            static_cast<double>(sub64(cur_spv.gfx_sass_ns, base_spirv_.gfx_sass_ns)) / 1e6,
+            static_cast<unsigned long long>(sub64(cur_spv.cs_sass_compiles, base_spirv_.cs_sass_compiles)),
+            static_cast<double>(sub64(cur_spv.cs_sass_ns, base_spirv_.cs_sass_ns)) / 1e6,
+            static_cast<unsigned long long>(sub64(cur_spv.vs_stage_hits, base_spirv_.vs_stage_hits)),
+            static_cast<unsigned long long>(sub64(cur_spv.fs_stage_hits, base_spirv_.fs_stage_hits)),
+            static_cast<unsigned long long>(sub64(cur_pso.gfx_monolithic_n, base_pso_.gfx_monolithic_n)),
+            static_cast<double>(sub64(cur_pso.gfx_monolithic_ns, base_pso_.gfx_monolithic_ns)) / 1e6,
+            static_cast<unsigned long long>(sub64(cur_pso.gpl_vs_lib_n, base_pso_.gpl_vs_lib_n)),
+            static_cast<double>(sub64(cur_pso.gpl_vs_lib_ns, base_pso_.gpl_vs_lib_ns)) / 1e6,
+            static_cast<unsigned long long>(sub64(cur_pso.gpl_fs_lib_n, base_pso_.gpl_fs_lib_n)),
+            static_cast<double>(sub64(cur_pso.gpl_fs_lib_ns, base_pso_.gpl_fs_lib_ns)) / 1e6,
+            static_cast<unsigned long long>(sub64(cur_pso.gpl_foi_lib_n, base_pso_.gpl_foi_lib_n)),
+            static_cast<unsigned long long>(sub64(cur_pso.gpl_link_n, base_pso_.gpl_link_n)),
+            static_cast<double>(sub64(cur_pso.gpl_link_ns, base_pso_.gpl_link_ns)) / 1e6,
+            static_cast<unsigned long long>(sub64(cur_pso.cs_aco_n, base_pso_.cs_aco_n)),
+            static_cast<double>(sub64(cur_pso.cs_aco_ns, base_pso_.cs_aco_ns)) / 1e6,
+            static_cast<unsigned long long>(sub64(cur_pso.mesh_aco_n, base_pso_.mesh_aco_n)),
+            static_cast<double>(sub64(cur_pso.mesh_aco_ns, base_pso_.mesh_aco_ns)) / 1e6,
+            static_cast<unsigned long long>(sub64(cur_pso.async_deferred_draws, base_pso_.async_deferred_draws)),
+            static_cast<unsigned long long>(sub64(cur_pso.async_completed_n, base_pso_.async_completed_n)),
             sum_gc_ms * inv_n, sum_ps_ms * inv_n, sum_pw_ms * inv_n, sum_pc_ms * inv_n,
             sum_parse_ms * inv_n, sum_vb_ms * inv_n, sum_tex_ms * inv_n, sum_rec_ms * inv_n,
             sum_wait_ms * inv_n, sum_gpu_ms * inv_n, sum_gw_ms * inv_n, sum_spw_ms * inv_n, sum_spg_ms * inv_n,

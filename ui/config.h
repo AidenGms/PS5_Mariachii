@@ -70,7 +70,7 @@ struct MariachiiConfig {
     void ApplyPreset(unsigned preset);
     unsigned Preset() const;
     // Performance Overlay
-    OverlayMode overlay_mode = OverlayMode::Compact;
+    OverlayMode overlay_mode = OverlayMode::Full;
     OverlayPos overlay_pos = OverlayPos::TopLeft;
     uint32_t overlay_opacity_pct = 82; // 60, 75, 82, 92
 

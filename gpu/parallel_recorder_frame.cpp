@@ -131,9 +131,7 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                                                    const std::vector<uint8_t>* inline_copy_data,
                                                    const OccQueryFrame* occ_queries) {
     FrameTimings out{};
-    if (pipe_cache_.HasPendingAco()) {
-        FinalizePendingPipelines();
-    }
+    FinalizePendingPipelines(static_cast<uint32_t>(draws.size()));
     if (worker_count == 0) worker_count = 1;
     if (worker_count > kMaxWorkers) worker_count = kMaxWorkers;
     const uint32_t num_passes = static_cast<uint32_t>(passes.size());
@@ -451,7 +449,8 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
             const auto& d = draws[di];
             if (d.pipeline_id == 0) continue;
             const auto* cp = pipe_cache_.FindById(d.pipeline_id);
-            if (!cp || !cp->is_mesh_emul) continue;
+            if (!cp || !cp->is_mesh_emul || cp->pipeline == VK_NULL_HANDLE ||
+                cp->mesh_cs_pipeline == VK_NULL_HANDLE) continue;
             const bool is_ind_mesh = (draw_res != nullptr && di < draw_res->size() &&
                                       (*draw_res)[di].indirect_gpu_va != 0 &&
                                       (*draw_res)[di].host_indirect_off != UINT64_MAX);
@@ -711,7 +710,7 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                 prev_dp_id = d.pipeline_id;
                 prev_dp_cp = cp;
                 if (cp != nullptr) {
-                    if (cp->ptr_list_fill.valid || cp->is_compute) continue;
+                    if (cp->ptr_list_fill.valid || cp->is_compute || cp->pipeline == VK_NULL_HANDLE) continue;
                     need = cp->desc_set_size;
                 }
             } else if (d.vs_gpu_va != 0u || d.fs_gpu_va != 0u) {
@@ -4299,7 +4298,12 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                     }
                 };
                 const auto* cp = pipe_cache_.FindById(d.pipeline_id);
-                if (!cp || !cp->is_mesh_emul) {
+                if (!cp || !cp->is_mesh_emul || cp->pipeline == VK_NULL_HANDLE ||
+                    cp->mesh_cs_pipeline == VK_NULL_HANDLE) {
+                    if (cp != nullptr && cp->is_mesh_emul &&
+                        (cp->pipeline == VK_NULL_HANDLE || cp->mesh_cs_pipeline == VK_NULL_HANDLE)) {
+                        shader::RecordAsyncDeferredDraw();
+                    }
                     skip_mesh_draw(false);
                     continue;
                 }

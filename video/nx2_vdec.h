@@ -75,6 +75,11 @@ public:
                                      bool has_release_fence = false, uint32_t rel_syncpt = 0,
                                      uint32_t rel_val = 0);
     void UnregisterBuffer(uint32_t image_id);
+    // Signals that a guest thread is actively waiting on this decoder's syncpoint.
+    // Used with a 250 ms post-EOS grace window so looping movies (Flush+Start) never get
+    // spurious synthetic EOS outputs, while teardown clients that wait on post-EOS released
+    // buffers before calling Stop() still unblock cleanly.
+    void NotifySyncptWaiter();
 
     // Returns false when the input queue is full (!eos && queued >= kMaxQueuedInputs) so caller
     // can reply ResultDecoderBusy (0x1c266f). Always accepts EOS packets.
@@ -135,6 +140,8 @@ private:
     uint64_t flush_gen_ = 0;
     bool stream_ended_ = false;
     bool end_queued_ = false;
+    bool has_post_eos_waiter_ = false;
+    int64_t eos_reached_us_ = 0;
     std::string codec_mime_;
     std::vector<uint8_t> config_data_;
     bool config_sent_ = false;
