@@ -121,6 +121,7 @@ bool ParseRgbExpect(const char* spec, RgbExpect* out) {
 
 int RunCoreSchedSelfTest();
 int RunMultiPadSelfTest();
+int RunLocalContentSelfTest();
 
 int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--core-sched-self-test") == 0) {
@@ -128,6 +129,9 @@ int main(int argc, char** argv) {
     }
     if (argc >= 2 && std::strcmp(argv[1], "--multipad-self-test") == 0) {
         return RunMultiPadSelfTest();
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--local-content-self-test") == 0) {
+        return RunLocalContentSelfTest();
     }
     if (argc < 2) {
         std::fprintf(stderr,

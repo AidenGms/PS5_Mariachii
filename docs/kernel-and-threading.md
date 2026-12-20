@@ -38,6 +38,8 @@ A pure user-space HLE SVC on Zen 2 should take **200–500 ns**, not 3.2 µs:
 
 ## 4. HLE Service Boundaries
 
+The add-on service can describe the inventory of a local package. A player profile or file on disk does not establish ownership. Preparation, mounting and unimplemented rights requests return unsupported. Both session and domain purchase managers report no purchase information and generate no purchase notifications. Test these boundaries with `mariachii_local_content_status`. The loader still combines local files automatically and cannot verify the right to use an additional layer.
+
 - Use `PS5_Lichii` as the behavioral specification for Switch 2 (`nx2:*`) services (`nx2:vi2`, `nx2:gsv`, `nx2:gpu`, `nvdrv`, `fs`, `hid`, `audio`).
 - **Async present decoupling:** Keep the presenting thread (`t30` / `vi2`) lightweight so it never blocks a guest worker core (in `PS5_Lichii`, `t30` was the #1 core-sharing blocker on its target core at 0.21 ms/frame plus 0.50 ms of kernel time).
 - **Never write/rename on `/data` during gameplay:** Buffer save writes, shader caches, AOT caches, and texture store indices in memory and flush cleanly at session end (avoids PS5's ~2 s global `/data` I/O stall).

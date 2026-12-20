@@ -1,5 +1,7 @@
 #include "ui/frontend.h"
+#ifndef MARIACHII_PUBLIC_BUILD
 #include "ui/tests/home_preview.h"
+#endif
 #include "ui/menu.h"
 #include "ui/theme.h"
 #include <sys/stat.h>
@@ -22,6 +24,11 @@ namespace mariachii::ui {
 namespace {
 
 constexpr const char* kModeFile = "/data/mariachii/frontend_test.flag";
+#ifdef MARIACHII_PUBLIC_BUILD
+constexpr const char* kPreviewPath = nullptr;
+#else
+constexpr const char* kPreviewPath = "/data/mariachii/ui_preview.ppm";
+#endif
 
 LaunchSelection Choose(const TitleEntry& entry, const MariachiiConfig& cfg) {
     LaunchSelection sel;
@@ -40,6 +47,7 @@ LaunchSelection Choose(const TitleEntry& entry, const MariachiiConfig& cfg) {
     return sel;
 }
 
+#ifndef MARIACHII_PUBLIC_BUILD
 // The menu-only smoke test uses the real navigation and rendering path. It never
 // saves settings, deletes data or starts a title. The legacy empty flag still boots.
 LaunchSelection Preview(GameLibrary& lib, UiRenderer& renderer, MenuAudio& audio, MariachiiConfig cfg,
@@ -468,6 +476,7 @@ LaunchSelection Preview(GameLibrary& lib, UiRenderer& renderer, MenuAudio& audio
     platform::Log("ui_preview: %s launch=%d", ok ? "PASS" : "FAIL", sel.launch ? 1 : 0);
     return sel;
 }
+#endif
 } // namespace
 
 FrontendMode MariachiiFrontend::ReadMode() {
@@ -476,12 +485,16 @@ FrontendMode MariachiiFrontend::ReadMode() {
     char mode[48]{};
     if (std::fgets(mode, sizeof(mode), file)) mode[std::strcspn(mode, "\r\n")] = 0;
     std::fclose(file);
+    if (std::strcmp(mode, "home-once") == 0) return FrontendMode::HomeOnce;
+#ifdef MARIACHII_PUBLIC_BUILD
+    return FrontendMode::Normal;
+#else
     if (std::strcmp(mode, "menu-art") == 0) return FrontendMode::TestArtwork;
     if (std::strcmp(mode, "menu-motion") == 0) return FrontendMode::TestMotion;
     if (std::strcmp(mode, "menu-experience") == 0) return FrontendMode::TestHome;
     if (std::strcmp(mode, "menu-only") == 0) return FrontendMode::TestMenu;
-    if (std::strcmp(mode, "home-once") == 0) return FrontendMode::HomeOnce;
     return FrontendMode::TestLaunch;
+#endif
 }
 
 bool MariachiiFrontend::SkipShortcut() {
@@ -582,6 +595,7 @@ LaunchSelection MariachiiFrontend::Run(gpu::VkContext* vk, UiRenderer* ren, Mari
     const auto start_page = cfg.start_page;
     GameLibrary library;
     library.Scan(cfg);
+#ifndef MARIACHII_PUBLIC_BUILD
     if (mode == FrontendMode::TestHome) {
         ArtworkService cached;
         auto offline = cfg;
@@ -605,11 +619,14 @@ LaunchSelection MariachiiFrontend::Run(gpu::VkContext* vk, UiRenderer* ren, Mari
         platform::Log("ui_preview: %s launch=0", ok ? "PASS" : "FAIL");
         return {};
     }
+#endif
     auto audio = std::make_unique<MenuAudio>();
     bool audio_ok = audio->Start(cfg);
+#ifndef MARIACHII_PUBLIC_BUILD
     if (mode == FrontendMode::TestLaunch || mode == FrontendMode::TestMenu ||
         mode == FrontendMode::TestArtwork || mode == FrontendMode::TestMotion)
         return Preview(library, *ren, *audio, cfg, mode);
+#endif
     ArtworkService artwork;
     if (once) cfg.start_page = 0;
     Menu menu(library, cfg);
@@ -677,7 +694,7 @@ LaunchSelection MariachiiFrontend::Run(gpu::VkContext* vk, UiRenderer* ren, Mari
         const bool capture = once && !captured && seconds >= 1.30f &&
                              menu.Current() == Page::Browse && !menu.Launching() &&
                              (!menu.LoadingArtwork() || seconds >= 5.f);
-        if (!ren->PresentStandaloneFrame(capture ? "/data/mariachii/ui_preview.ppm" : nullptr)) {
+        if (!ren->PresentStandaloneFrame(capture ? kPreviewPath : nullptr)) {
             if (++failures > 5) break;
             continue;
         }

@@ -329,7 +329,8 @@ add_test(NAME mariachii_handle_footprint COMMAND mariachii-handle-footprint)
 add_test(NAME mariachii_core_sched COMMAND mariachii-run-nro --core-sched-self-test)
 set_tests_properties(mariachii_core_sched PROPERTIES TIMEOUT 15)
 add_test(NAME mariachii_multipad_8p COMMAND mariachii-run-nro --multipad-self-test)
-set_tests_properties(mariachii_multipad_8p PROPERTIES TIMEOUT 15)
+add_test(NAME mariachii_local_content_status COMMAND mariachii-run-nro --local-content-self-test)
+set_tests_properties(mariachii_multipad_8p mariachii_local_content_status PROPERTIES TIMEOUT 15)
 
 # Exercise the native menu and controller pipelines without a WSI surface.
 pkg_check_modules(MENU_OPUS REQUIRED IMPORTED_TARGET opus)

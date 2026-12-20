@@ -6,6 +6,11 @@ set -euo pipefail
 
 vulkan=$1 sdk=$2 archive=$3
 shift 3
+runtime_dir=
+if [[ ${1:-} == --runtime-dir ]]; then
+    runtime_dir=$2
+    shift 2
+fi
 [[ ${1:-} == -- ]] && shift
 shift # compiler driver
 
@@ -101,9 +106,22 @@ EOF
 radv_link_flags+=(--version-script "$work/mariachii-local.map")
 
 recipe_inputs=()
+runtime_count=0
 for input in "${radv_link_inputs[@]}"; do
-    case $input in --start-group | --end-group) ;; *) recipe_inputs+=("$input") ;; esac
+    case $input in
+        --start-group | --end-group) continue ;;
+        */libc++.a | */libc++abi.a | */libunwind.a | */libclang_rt.builtins-x86_64.a)
+            if [[ -n $runtime_dir ]]; then
+                input="$runtime_dir/${input##*/}"
+                (( ++runtime_count ))
+            fi ;;
+    esac
+    recipe_inputs+=("$input")
 done
+if [[ -n $runtime_dir && $runtime_count != 4 ]]; then
+    echo "link-title.sh: expected four replacement runtime libraries" >&2
+    exit 2
+fi
 
 exported() {
     for library in "$sdk"/target/lib/*.so "$work/stubs/libSceAgc.so" "$work/stubs/libSceAgcDriver.so"; do

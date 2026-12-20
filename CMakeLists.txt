@@ -33,6 +33,7 @@ set(MARIACHII_PORTS_PREFIX "${MARIACHII_LICHII_DIR}/.deps/pacbrew/opt/ps5-payloa
     CACHE PATH "Console image, font, compression and XML libraries")
 set(MARIACHII_ZSTD_INC "${MARIACHII_PORTS_PREFIX}/include")
 set(MARIACHII_FFMPEG_PREFIX "${MARIACHII_LICHII_DIR}/.deps/ps5-prefix" CACHE PATH "FFmpeg and dav1d prefix for relinking")
+set(MARIACHII_RUNTIME_PREFIX "" CACHE PATH "Optional replacement LLVM runtime installation for relinking")
 set(MARIACHII_PORTS_LIB "${MARIACHII_PORTS_PREFIX}/lib")
 set(MARIACHII_CURL_DIR "${CMAKE_SOURCE_DIR}/build/artwork-http/install"
     CACHE PATH "Home curl + mbedTLS prefix")
@@ -206,8 +207,20 @@ elseif(MARIACHII_PGO_MODE STREQUAL "use" AND EXISTS "${MARIACHII_PGO_PROFILE}")
     )
 endif()
 
+set(runtime_args "")
+if(MARIACHII_RUNTIME_PREFIX)
+    foreach(runtime c++ c++abi unwind clang_rt.builtins-x86_64)
+        set(library "${MARIACHII_RUNTIME_PREFIX}/lib/lib${runtime}.a")
+        if(NOT EXISTS "${library}")
+            message(FATAL_ERROR "Incomplete runtime prefix. Missing ${library}")
+        endif()
+        set_property(TARGET mariachii-ps5 APPEND PROPERTY LINK_DEPENDS "${library}")
+    endforeach()
+    set(runtime_args " --runtime-dir \"${MARIACHII_RUNTIME_PREFIX}/lib\"")
+endif()
+set_property(TARGET mariachii-ps5 APPEND PROPERTY LINK_DEPENDS "${CMAKE_SOURCE_DIR}/tools/link-title.sh")
 set_target_properties(mariachii-ps5 PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
     RULE_LAUNCH_LINK
-        "${CMAKE_SOURCE_DIR}/tools/link-title.sh \"${PS5_VULKAN_DIR}\" \"${PS5_PAYLOAD_SDK}\" \"${MARIACHII_RADV_ARCHIVE}\" --"
+        "${CMAKE_SOURCE_DIR}/tools/link-title.sh \"${PS5_VULKAN_DIR}\" \"${PS5_PAYLOAD_SDK}\" \"${MARIACHII_RADV_ARCHIVE}\"${runtime_args} --"
 )

@@ -1,10 +1,10 @@
-# Engineering Roadmap & Live Progress
+# Engineering roadmap and historical measurements
 
-Phased plan to bring **PS5_Mariachii** from an empty repository to **locked native 60 fps (≤ 16.7 ms)** and **100% graphics accuracy** on PS5 Pro, verifying every milestone on real console hardware (`192.168.50.115`).
+Mariachii aims to render accurately and meet the 16.67 ms frame budget for 60 FPS on PS5 Pro. The figures below describe specific builds, scenes and test windows. Performance across an entire session can vary. See the [performance audit](performance-audit.md) for the limits of earlier measurements.
 
 ---
 
-## Live Progress Tracker (Verified on PS5 Pro `192.168.50.115`)
+## Milestones and PS5 Pro observations
 
 | Stage | Status | Measured on PS5 Pro |
 |---|---|---|
@@ -19,8 +19,8 @@ Phased plan to bring **PS5_Mariachii** from an empty repository to **locked nati
 | **Phase 8a–8e** — Full-RGB 3D Rendering, 6-Core Kernel, HDR RTs, 3D/Cube/Array TICs, SSBOs, DualSense | **DONE** (`650be27`..`5268f71`) | Full 6-core interactive flow (Title → Menus → Selection → Live 3D Scene), 18 cbufs, depth pool, blend, primitive restart |
 | **Phase 8f** — Break 16.67 ms (60 FPS) Live 3D Barrier on PS5 Pro | **DONE** (`5db84e3`) | Dropped live 3D frame time from **`65.40 ms` → `16.64 ms`** via O(1) caches, VLIW MME64 JIT, and GPU compute ASTC→BC3 |
 | **Path B + 4-Pillar Tegra Graphics Accuracy** — Exact Maxwell3D State, Native Sparse 2D-Arrays, `RenderArea` Push Constants, UNORM WSI, `RenderEnable` | **DONE** (`0038b1a`, `b9bb2fc`) | Visually verified across all 118 1-FPS captures (`Boot` → `Background Map` → `Title` → `Menus` → `Selection Screens` → `Stage Preview` → `Live 3D Scene`); clean 165.2s / **6,210-present** run: **`avg30 = 13.15–15.73 ms`** (`gpu = 4.72–4.91 ms`), **0 crashes / 0 faults / 0 overflows / 0 fallbacks** |
-| **Phase 9–13** — **Zero-Flicker & 100% Graphics Accuracy** | **DONE** (`c26b60c`, `502622c`) | Deferred GPU semaphore flushing, guest snapshot barrier, WSI `TRANSFER_BIT` + per-image semaphores, and 7-window consecutive-frame live-gameplay burst verification (`f2701..f7210`): **`0/70` flickers**, **`0.00000` cyan**, pixel-perfect 1080p60 |
-| **Phase 14–15b** — **Locked 60 FPS Steady-State Engineering + PGO + Cold Packer** | **DONE** (`c26b60c`, `502622c`, `fc8e884`) | Horizon LIFO `CoreSched` + `STXR` fix (0 64-frame stalls), CPU-5 WSI flip thread (`0.0 ms` acquire stalls), DualSense `scePadReadState` + A/B/X/Y mapping + input recorder, single-submit `{upload_cb_, primary_cb_}`, prio-384 Stage 2 workers, 2-bank zero-`WaitIdle()` static VB ring, early post-snapshot guest wakeup, basic-block MME64 JIT, lazy-committed 512 MiB JIT cache, hole-skipping zstd-1 cold packer (85s boot/active cutoff), refreshed full-session PGO. Verified 165s / **8,285–8,400 presents**: **`16.69 ms` median (60.0 FPS)**, **`11.63–11.89 ms` CPU**, **`5.10–5.32 ms` GPU**, **`21+` consecutive `0/30` drop windows**, **0 crashes / 0 OOM / 0 resets / `swap=0`** |
+| **Phase 9–13** — **Frame synchronization and visual checks** | **DONE** (`c26b60c`, `502622c`) | Deferred GPU semaphore flushing, guest snapshot barrier, WSI `TRANSFER_BIT` + per-image semaphores, and 7-window consecutive-frame live-gameplay burst verification (`f2701..f7210`): **`0/70` flickers**, **`0.00000` cyan**, pixel-perfect 1080p60 |
+| **Phase 14–15b** — **Steady-state frame pacing, PGO and cold packer** | **DONE** (`c26b60c`, `502622c`, `fc8e884`) | Horizon LIFO `CoreSched` + `STXR` fix (0 64-frame stalls), CPU-5 WSI flip thread (`0.0 ms` acquire stalls), DualSense `scePadReadState` + A/B/X/Y mapping + input recorder, single-submit `{upload_cb_, primary_cb_}`, prio-384 Stage 2 workers, 2-bank zero-`WaitIdle()` static VB ring, early post-snapshot guest wakeup, basic-block MME64 JIT, lazy-committed 512 MiB JIT cache, hole-skipping zstd-1 cold packer (85s boot/active cutoff), refreshed full-session PGO. Verified 165s / **8,285–8,400 presents**: **`16.69 ms` median (60.0 FPS)**, **`11.63–11.89 ms` CPU**, **`5.10–5.32 ms` GPU**, **`21+` consecutive `0/30` drop windows**, **0 crashes / 0 OOM / 0 resets / `swap=0`** |
 | **Phase 16** — Native 60 FPS RADV Frontend, Library Manager, Settings & Live HUD | **DONE** (`6800ad9`) | Ground-up GPU-accelerated 2D SDF Vulkan frontend (`ui/`), Library Manager, persistent `config.ini`, System Info, Animated Loader, `< 0.08 ms` live HUD |
 | **Milestone 3** — Tier-2 Accuracy Fixes, Hardware GPU-Indirect BaseVertex/BaseInstance & Multi-Workload Bring-Up | **DONE** (`c6a4c0f`) | Scene-specific voxel and geometry fixes, hardware `vkCmdDrawIndexedIndirect` + SPIR-V `BaseVertex`/`BaseInstance` |
 | **Milestone 4** — Multi-workload performance and developer tools | **OPEN** | Earlier Workload B measurements used the alternate mode. Main Game and Workload C Town still miss the frame budget. See the [hardware audit](performance-audit.md). |

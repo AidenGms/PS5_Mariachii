@@ -1,6 +1,6 @@
 # System Architecture
 
-**Mariachii was built from the ground up for PS5 and PS5 Pro.** It is not a fork of Lichii. The projects share selected graphics code, including the shader recompiler. Mariachii implements its own execution engine, kernel, memory manager and renderer.
+**Mariachii’s runtime was designed for PS5 and PS5 Pro.** The project implements its own execution engine, kernel, memory manager and renderer. It integrates code from PS5_Lichii, including shader translation and texture work by Eden, the yuzu Emulator Project and earlier contributors. See the [component notices](../NOTICE.md) and [file credits](../LICENSES/Lichii-history.txt).
 
 ![Mariachii’s game loader, CPU and kernel, guest memory, parallel renderer and three-stage graphics pipeline](artwork/architecture.svg)
 
@@ -9,6 +9,8 @@ The [CPU translator](cpu-jit.md) shares compiled code across six emulated cores.
 The [graphics pipeline](gpu-architecture.md#frame-ownership-and-overlap) decodes commands in order and groups them into batches. The renderer and three helpers record commands in parallel. The renderer combines their work into one ordered submission. When the active frame’s data is protected, the producer can parse commands for the next frame during recording.
 
 ## Measured Frame Budget (60 fps = 16.7 ms, Workload A on PS5 Pro)
+
+The table records a historical development run. Its timings apply to the sampled scenes and build. They do not establish sustained performance on other software, releases or hardware.
 
 | Scene / Subsystem | `PS5_Lichii` (Workload A @ 60 mode) | `PS5_Mariachii` (Verified `fc8e884`, 165s / 8,285–8,400 presents) | Primary Mechanism |
 |---|---:|---:|---|

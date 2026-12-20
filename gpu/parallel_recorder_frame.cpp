@@ -180,6 +180,8 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
         s_shot_seq = 0;
         s_bruneton_done = false;
     }
+#ifndef MARIACHII_PUBLIC_BUILD
+    // A release can share its data directory with an earlier development build.
     if (s_cap_flag < 0) {
         FILE* cf = std::fopen("/data/mariachii/capture.flag", "r");
         s_cap_flag = cf ? 1 : 0;
@@ -205,6 +207,7 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
             std::fclose(df);
         }
     }
+#endif
     bool match_dump_frame = false;
     if (s_dump_flag == 1) {
         for (uint32_t di = 0; di < s_dump_frame_cnt; ++di) {
@@ -6170,6 +6173,7 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                 }
             };
             const uint8_t* rb = readback_buf_.MappedBase();
+#ifndef MARIACHII_PUBLIC_BUILD
             for (const auto& cr : pass_crops) {
                 char cpath[128];
                 std::snprintf(cpath, sizeof(cpath), "/data/mariachii/crop_f%llu_p%u.ppm",
@@ -6198,6 +6202,7 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                     platform::Log("gpu_scan: saved %s (va=0x%llx)", cpath, static_cast<unsigned long long>(cr.surface_va));
                 }
             }
+#endif
             uint32_t nan_producers = 0, inf_producers = 0, detail_logged = 0;
             platform::Log("gpu_scan: === FULL FRAME SCAN f%llu (%zu records, %u passes, %zu computes, %zu gpu_copies, %u copies_exec) ===",
                           static_cast<unsigned long long>(wsi_frames_presented_), full_scans.size(),
@@ -6881,6 +6886,7 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
             }
             dbg_state_->DeliverScreenshot(shot_request, wsi_frames_presented_, std::move(ppm));
         }
+#ifndef MARIACHII_PUBLIC_BUILD
         if (do_file_shot) {
             ++s_shot_seq;
             char path[128];
@@ -6908,6 +6914,7 @@ FrameTimings ParallelRecorder::RenderFrameParallel(const std::vector<PassBatch>&
                 platform::Log("gpu_dbg: saved %s (%ux%u)", path, sw, sh);
             }
         }
+#endif
     }
     if (live_pass_dump && dbg_state_ && !pass_dump_delivered) {
         platform::Log("gpu_scan: === nothing to scan this frame (ok=%d passes=%u scans=%zu) ===",

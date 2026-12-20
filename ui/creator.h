@@ -8,6 +8,7 @@ namespace mariachii::ui {
 inline constexpr char kGitHubProfile[] = "github.com/mihawk-99";
 inline constexpr char kXHandle[] = "@Mihawk9_9";
 inline constexpr char kXMark[] = "x-mark.png";
+inline constexpr char kFFmpegCredit[] = "© 2000–2026 the FFmpeg developers";
 
 inline float XCreditWidth(const UiRenderer& renderer, float size) {
     return size * 2.f + renderer.MeasureText(kXHandle, size, true);

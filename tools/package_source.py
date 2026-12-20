@@ -13,6 +13,9 @@ import subprocess
 import tarfile
 import tempfile
 
+from runtime_sources import ARCHIVES, runtime_sources
+from source_notices import OMIT, SourceNotices, restore
+
 ROOT = Path(__file__).resolve().parents[1]
 TOP = "PS5_Mariachii"
 LICHII = "e1965a896c635da36e8e59dc4b2bb1f863859ba5"
@@ -131,10 +134,12 @@ class SourceTar:
         self.paths = set()
         self.digests = []
         self.links = {}
+        self.notices = SourceNotices()
 
     def add(self, path, data, mode=0o644):
         if not valid_path(path) or path in self.paths:
             raise ValueError(f"Unexpected or duplicate path {path!r}")
+        self.notices.check(path, data)
         self.paths.add(path)
         info = tarfile.TarInfo(f"{TOP}/{path}")
         if isinstance(data, str):
@@ -160,11 +165,14 @@ class SourceTar:
     def finish(self):
         if any(target not in self.paths or target in self.links for target in self.links.values()):
             raise ValueError("Missing symlink target in source distribution")
-        for required in ("LICENSE", "NOTICE.md", "docs/releasing.md", "tools/prepare-source.sh",
+        for required in ("LICENSE", "NOTICE.md", "DOWNLOADS.md", "docs/releasing.md", "tools/prepare-source.sh",
                          "tools/build-ports.sh", "tools/build-media.sh", "tools/package_source.py",
-                         "tools/package_release.py", "ui/sources/glyphs.svg", "ui/sources/launcher-logo.png"):
+                         "tools/package_release.py", "tools/source_notices.py", "tools/runtime_sources.py",
+                         "tools/build-runtimes.sh", "sources/PS5_PayloadSDK-base/libcxx.sh", "ui/sources/glyphs.svg",
+                         "ui/sources/launcher-logo.png"):
             if required not in self.paths:
                 raise ValueError(f"Missing {required}. Check the selected revision.")
+        self.notices.finish(self.paths)
         self.add("SOURCE.sha256", "".join(sorted(self.digests)).encode())
 
 
@@ -176,7 +184,20 @@ def dependencies(out, root, siblings, downloads):
                 continue
             if name == "PS5_Lichii" and ("/backend/glsl/" in path or "/backend/glasm/" in path):
                 continue
-            out.add(f"sources/{name}/{path}", data, mode)
+            destination = f"sources/{name}/{path}"
+            if destination.startswith(OMIT):
+                continue
+            if destination in out.notices.lines:
+                data = restore(destination, data, out.notices.lines[destination])
+            out.add(destination, data, mode)
+
+    # The toolchain and the overlay have different Git revisions.
+    recipe = ["LICENSE", "libcxx.sh", "host/toolchain/prospero.sh", "host/toolchain/prospero.cmake",
+              "host/bin/prospero-cmake", "host/bin/prospero-clang", "host/bin/prospero-clang++",
+              "host/bin/prospero-lld"]
+    for path, data, mode in git_tree(siblings / "PS5_PayloadSDK", BASE_SDK, recipe):
+        out.add(f"sources/PS5_PayloadSDK-base/{path}", data, mode)
+    runtime_sources(out, downloads)
 
     cpm = siblings / "PS5_Lichii/.cache/cpm"
     for package, patterns in SNAPSHOTS.items():
@@ -232,6 +253,12 @@ def write_source(destination, root, project, revision, siblings, downloads):
                 versions.extend(f"{name} {ref}" for name, ref, _ in TREES)
                 versions.extend(SNAPSHOTS)
                 versions.append("Mariachii exporter (2026-12-19) generalizes example host addresses and local paths.")
+                versions.append("Mariachii exporter (2026-12-20) restores PS5_Lichii credits listed in LICENSES/Lichii-history.txt.")
+                versions.append("Unused VPE22 ASIC, RKNPU and RPC service headers are excluded.")
+                versions.extend(f"LLVM runtime subset from llvm-project-{v}.src.tar.xz (SHA-256 {h})"
+                                for v, h in ARCHIVES.items())
+                versions.append("ZBIC subset includes only src/zstd.c, src/zstd.h and src/zstd_errors.h.")
+                versions.append("See NOTICE.md for credits, file-specific terms and relinking.")
                 out.add("SOURCE-INPUTS.txt", ("\n".join(versions) + "\n").encode())
                 out.finish()
         os.link(path, destination)

@@ -1,11 +1,14 @@
 # PS5_Mariachii Documentation
 
-Engineering blueprints, hardware measurements, and contributor rules for **PS5_Mariachii**, a PS5-native NX2 (Switch 2) emulator targeting **locked 60 fps (≤ 16.7 ms)** and **100% graphics accuracy** on PS5 Pro.
+Engineering guides and historical hardware measurements for **PS5_Mariachii**, an NX2 emulator for PS5 and PS5 Pro. A consistent 60 FPS and accurate rendering are engineering goals. Check the build, hardware, workload and duration before using any recorded figure.
 
 ## Document Map
 
 | Document | Contents |
 |---|---|
+| [Component credits](../NOTICE.md) | Code lineage, asset credits, licenses and source access |
+| [Download and storage guide](../DOWNLOADS.md) | Default connections, offline controls and local copies in English and French |
+| [Release guide](releasing.md) | Source selection, matching ZIPs, checksums and relinking |
 | [../AGENTS.md](../AGENTS.md) | **Start here for contributors & agents:** golden rules, "never do" list, build/deploy/capture workflows, debugging flags, and architectural boundaries |
 | [platform-facts.md](platform-facts.md) | Measured PS5 / PS5 Pro hardware, kernel, RADV, and toolchain realities that every subsystem must obey |
 | [architecture.md](architecture.md) | Live system architecture, actual directory layout, measured 60 fps frame budget, thread topology, and Lichii semantic reuse boundary |

@@ -1466,7 +1466,11 @@ bool UiRenderer::PresentStandaloneFrame(const char* capture_ppm_path) {
     RecordMenu(cb, swap_view, slot);
 
     gpu::DeviceBumpBuffer rb_buf;
+#ifdef MARIACHII_PUBLIC_BUILD
+    constexpr bool do_cap = false;
+#else
     const bool do_cap = (capture_ppm_path != nullptr && capture_ppm_path[0] != '\0');
+#endif
     if (do_cap && rb_buf.Init(ctx_, static_cast<size_t>(W) * H * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT)) {
         VkImageMemoryBarrier to_src{}; to_src.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
         to_src.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;

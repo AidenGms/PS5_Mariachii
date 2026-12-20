@@ -1088,7 +1088,8 @@ void MenuPainter::AboutPanel() {
     r.DrawImage(m.qr_, 855, 538, 210, 210, 0);
     Text(960, 804, words.scan_code, 21, muted, false, Center, 814);
     r.DrawRect(553, 852, 814, 1, 0, stroke);
-    Text(553, 901, "© 2026 Mihawk  ·  GNU GPL v3", 21, ink, true, Left, 440);
+    Text(553, 885, "© 2026 Mihawk  ·  GNU GPL v3", 21, ink, true, Left, 440);
+    Text(553, 920, kFFmpegCredit, 19, muted, false, Left, 440);
     Hint(1367, 901, UiIcon::Square, words.licenses);
 }
 
@@ -1098,8 +1099,9 @@ void MenuPainter::LicensesPanel() {
     Text(960, 408, words.license_summary, 22, ink, false, Center, 814);
     Text(960, 452, "GNU GPL v3  ·  ui/LICENSE-Mariachii.txt", 20, muted, false, Center, 814);
     r.DrawRect(553, 501, 814, 1, 0, stroke);
-    Text(960, 554, "FFmpeg  ·  GNU LGPL v2.1+", 24, ink, true, Center, 814);
-    Text(960, 595, "LICENSES/LGPL-2.1.txt", 20, muted, false, Center, 814);
+    Text(960, 541, "FFmpeg  ·  GNU LGPL v2.1+", 24, ink, true, Center, 814);
+    Text(960, 578, kFFmpegCredit, 21, ink, false, Center, 814);
+    Text(960, 613, "LICENSES/LGPL-2.1.txt", 20, muted, false, Center, 814);
     Text(960, 682, "PS5 Controller  ·  Taohid Animation", 24, ink, true, Center, 814);
     Text(960, 723, "CC BY 4.0  ·  ui/Controllers.txt", 20, muted, false, Center, 814);
     r.DrawRect(553, 779, 814, 1, 0, stroke);

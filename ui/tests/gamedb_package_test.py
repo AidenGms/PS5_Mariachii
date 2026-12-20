@@ -119,12 +119,38 @@ class GameDBPackaging(unittest.TestCase):
             release.package(root, out)
             with zipfile.ZipFile(out) as z:
                 credit = z.read(release.TITLE + "/NOTICE.md").decode()
+                downloads = z.read(release.TITLE + "/DOWNLOADS.md").decode()
+                for phrase in ("/data/mariachii/offline.mode", "Offline mode", "Mode hors ligne",
+                               "switchbrew.org", "gamesdb.launchbox-app.com", "images.launchbox-app.com"):
+                    self.assertIn(phrase, downloads)
+                english, french = downloads.split("## Français\n")
+                for version in (english, french):
+                    for path in ("cold_swap.bin", "nup_cache/", "sdmc/", "config.ini", "play-diary.txt",
+                                 "spirv_cache/", "mesa_cache_v2/", "save/", "backups/"):
+                        self.assertIn(f"`{path}`", version)
                 for entry in expected:
                     key = str(entry.relative_to(release.ROOT))
                     self.assertIn(key, credit)
                     self.assertEqual(z.read(release.TITLE + "/" + key), entry.read_bytes())
-                for name in ("FFmpeg", "Taohid Animation", "Eden Emulator Project", "BlackBearReloaded"):
+                for name in ("© 2000–2026 the FFmpeg developers", "Taohid Animation", "yuzu Emulator Project",
+                             "Eden Emulator Project", "BlackBearReloaded", "Chris Provenzano",
+                             "HD Associates, Inc and Jukka Antero Ukkonen"):
                     self.assertIn(name, credit)
+                for component, names in (
+                        ("LLVM-runtimes", ("libcxxabi", "Free Standards Group", "Ulf Adams",
+                                           "Microsoft Corporation", "Howard Hinnant", "LLVM Exceptions")),
+                        ("Media-components", ("Two Orioles, LLC", "rav1e contributors", "Niklas Haas",
+                                              "VideoLabs", "x264 project", "Matthias Dressel", "Nathan Egge",
+                                              "MingXiang WeiZhou MinPeng YanWang", "Baptiste Coudurier",
+                                              "Ganesh Ajjanagadde", "Independent JPEG Group", "Thomas G. Lane")),
+                        ("Library-components", ("Snild Dolkow", "Internet Software Consortium", "The Open Group",
+                                                "New Mexico State University", "Francesco Zappa Nardelli",
+                                                "Unicode, Inc.", "WIDE Project", "Adobe Systems Incorporated",
+                                                "Red Hat, Inc.", "Google, Inc.", "Boost 1.92.0 header credits",
+                                                "ArmMotionEngine.100.h", "2022-2025 Arm Ltd."))):
+                    text = z.read(f"{release.TITLE}/LICENSES/{component}.txt").decode()
+                    for name in names:
+                        self.assertIn(name, text)
             valid = out.read_bytes()
             missing = root / "LICENSES/LGPL-2.1.txt"
             missing.unlink()

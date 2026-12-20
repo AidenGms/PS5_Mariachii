@@ -13,6 +13,8 @@ import tempfile
 
 from package_homebrew import ARCHIVE, TITLE
 from package_source import TOP
+from runtime_sources import BUILTIN_FILES, check_runtime_sources
+from source_notices import check_source_tree
 
 # Review the source path and binary notices when the linker starts using a new library.
 LIBRARIES = set("""avcodec avutil bz2 c++ c++abi clang_rt.builtins-x86_64 curl dav1d expat
@@ -20,6 +22,15 @@ fmt freetype mbedcrypto mbedtls mbedx509 minizip opus png16 ps5platform shader_r
 sirit swscale unwind vulkan_radeon.ps5 zstd""".split())
 BINARY = f"{TITLE}.zip"
 SOURCE = "Mariachii-Source.tar.gz"
+MEDIA = {"avcodec", "avutil", "swscale", "dav1d"}
+# These hashes apply to the reference pair builder only. Private relinks may
+# substitute the SDK and compiler objects as documented in docs/releasing.md.
+RUNTIME_LIBS = {
+    "libc++.a": "b8737e6bd1be50dcd8a79efe1747c63171cd6c93a9d1d93f4aafe23d1335e2c4",
+    "libc++abi.a": "74eab105ded284d755d2ec16aeedfcc55e1956c39f8906ad52bb1533b5c2757c",
+    "libunwind.a": "0e7f2f52b269889a520325cccfe0f04191dc78217c5f8a1f39765aeac2dc12f9",
+    "libclang_rt.builtins-x86_64.a": "6c59653355e9daef762cf379559c04d4487c9c7498d1135423a80c3f3f201a53",
+}
 
 
 def check_link_map(text):
@@ -29,22 +40,61 @@ def check_link_map(text):
                          f"missing {sorted(LIBRARIES - found)}")
 
 
+def check_media(root, settings, link_map):
+    # The pair must be built from the libraries whose sources and config we review.
+    # A developer can still use a separate prefix for a private relink.
+    prefix = root / "build/media/install"
+    if f"MARIACHII_FFMPEG_PREFIX:PATH={prefix}" not in settings:
+        raise ValueError("Unexpected media prefix for a release pair")
+    pattern = r"(?<!\S)(\S*lib(?:avcodec|avutil|swscale|dav1d)\.a)\("
+    linked = {Path(path) for path in re.findall(pattern, link_map)}
+    expected = {prefix / f"lib/lib{name}.a" for name in MEDIA}
+    if linked != expected:
+        raise ValueError("Release media archives differ from the reviewed prefix")
+    config = (root / "build/media/ffmpeg-build/config.h").read_text().splitlines()
+    for option in ("GPL", "VERSION3", "NONFREE"):
+        if f"#define CONFIG_{option} 0" not in config:
+            raise ValueError(f"Review the FFmpeg configuration and license for {option}")
+
+
+def check_runtime_link(link_map):
+    names = "|".join(map(re.escape, RUNTIME_LIBS))
+    matches = re.findall(rf"(?<!\S)(\S*/(?:{names}))\(([^)]+)\)", link_map)
+    archives = {Path(filename) for filename, _ in matches}
+    if len(archives) != len(RUNTIME_LIBS) or {p.name for p in archives} != RUNTIME_LIBS.keys():
+        raise ValueError("Missing or mixed runtime libraries in release link")
+    builtins = {unit for filename, unit in matches if filename.endswith("/libclang_rt.builtins-x86_64.a")}
+    if builtins != {Path(src).name + ".o" for src in BUILTIN_FILES}:
+        raise ValueError(f"Review the compiler-rt source selection for {sorted(builtins)}")
+    for path in archives:
+        if hashlib.sha256(path.read_bytes()).hexdigest() != RUNTIME_LIBS[path.name]:
+            raise ValueError(f"Review the runtime sources and notices for {path.name} before release")
+
+
+def check_recording_paths(executable):
+    for name in (b"record_inputs.flag", b"recorded_script.txt", b"capture.flag", b"burst.flag", b"pass_dump.flag",
+                 b"crop_f%", b"shot_%", b"ui_check_%", b"ui_preview.ppm", b"ui_export_", b"ui_05_loader.ppm"):
+        if b"/data/mariachii/" + name in executable:
+            raise ValueError(f"Developer recording path in public executable: {name.decode()}")
+
+
 def check_public_build(root):
     build = root / "build/ps5-public"
     settings = (build / "CMakeCache.txt").read_text().splitlines()
     if "MARIACHII_PUBLIC_BUILD:BOOL=1" not in settings or "MARIACHII_PGO_MODE:STRING=off" not in settings:
         raise ValueError("Expected a standalone public build without a private profile")
-    config = (root / "build/media/ffmpeg-build/config.h").read_text().splitlines()
-    for option in ("GPL", "VERSION3", "NONFREE"):
-        if f"#define CONFIG_{option} 0" not in config:
-            raise ValueError(f"Review the FFmpeg configuration and license for {option}")
-    check_link_map((build / "bin/link/llvm-pie.map").read_text())
+    link_map = (build / "bin/link/llvm-pie.map").read_text()
+    check_link_map(link_map)
+    check_media(root, settings, link_map)
+    check_runtime_link(link_map)
     binary = build / "bin/mariachii-ps5"
     symbols = subprocess.check_output(["llvm-nm", "-C", binary])
     if b"DebugServer::Start(" in symbols:
         raise ValueError("The developer listener is still linked")
     stamp = (root / "dist" / TITLE / ".mariachii_sha").read_text().strip()
-    if stamp != hashlib.sha256(binary.read_bytes()).hexdigest():
+    executable = binary.read_bytes()
+    check_recording_paths(executable)
+    if stamp != hashlib.sha256(executable).hexdigest():
         raise ValueError("The staged build does not match the public executable")
 
 
@@ -70,6 +120,8 @@ def package(source, dest, sdk_archive, jobs):
             subprocess.run(argv, cwd=root, env=env, check=True)
 
         run("sha256sum", "--check", "--quiet", "SOURCE.sha256")
+        check_source_tree(root)
+        check_runtime_sources(root)
         if sdk_archive:
             shutil.copyfile(sdk_archive, root / "sources/ps5-payload-sdk.zip")
         run("./tools/prepare-source.sh")

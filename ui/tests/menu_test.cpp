@@ -1,5 +1,6 @@
 #include "ui/ui_renderer.h"
 #include "ui/menu.h"
+#include "ui/creator.h"
 #include "ui/tests/home_preview.h"
 #include "ui/menu_audio.h"
 #include "ui/perf_overlay.h"
@@ -1031,6 +1032,9 @@ void TestInterfaceLanguages(Surface& surface, ui::UiRenderer& renderer) {
             }
         };
         check(locale.native);
+        check(kFFmpegCredit);
+        Require(renderer.MeasureText(kFFmpegCredit, 19) <= 440 &&
+                    renderer.MeasureText(kFFmpegCredit, 21) <= 814, "FFmpeg credit fits both panels");
         EachLabel(i, check);
         if (i) Require(std::strcmp(Words(i).language_hint, Words(0).language_hint) != 0 &&
                        std::strcmp(Words(i).place_games, Words(0).place_games) != 0, "localized first run");

@@ -405,16 +405,24 @@ void TestArtworkService() {
           "bad response cannot replace local art");
     source.bad = false;
     source.stall = true;
-    worker.Update(library, cfg, &entry);
-    for (int i = 0; !source.waiting.load() && i < 2500; ++i) std::this_thread::sleep_for(1ms);
-    Check(source.waiting.load(), "simulated transfer in flight");
-    Check(worker.Progress().stage == ArtStage::Images && worker.Progress().total == 1, "pending image count");
-    cfg.download_artwork = false;
-    worker.Update(library, cfg, &entry);
-    Check(!worker.Busy() && !fs::exists(cached_bg), "stop before gameplay");
-    for (const auto& file : fs::directory_iterator(dir))
-        Check(file.path().extension() != ".part", "no incomplete files left behind");
-    cfg.download_artwork = true;
+    for (bool global : {false, true}) {
+        source.waiting.store(false);
+        worker.Update(library, cfg, &entry);
+        for (int i = 0; !source.waiting.load() && i < 2500; ++i) std::this_thread::sleep_for(1ms);
+        Check(source.waiting.load(), "simulated transfer in flight");
+        Check(worker.Progress().stage == ArtStage::Images && worker.Progress().total == 1, "pending image count");
+        if (global) cfg.offline = true;
+        else cfg.download_artwork = false;
+        worker.Update(library, cfg, &entry, global);
+        Check(!worker.Busy() && !fs::exists(cached_bg), "cancel active download on either privacy switch");
+        for (const auto& file : fs::directory_iterator(dir))
+            Check(file.path().extension() != ".part", "no incomplete files left behind");
+        const auto count = source.backgrounds;
+        Finish(worker, library, cfg, false);
+        Check(count == source.backgrounds && fs::exists(cached_logo), "no retry or cache deletion while offline");
+        cfg.download_artwork = true;
+        cfg.offline = false;
+    }
     source.stall = false;
     Finish(worker, library, cfg, true);
     Check(entry.logo_path == "my-image" && entry.background_path == cached_bg && source.archives == 1,

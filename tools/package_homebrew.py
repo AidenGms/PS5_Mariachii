@@ -17,7 +17,8 @@ ARCHIVE = ROOT / "dist/Mariachii-PS5.zip"
 # Explicit list, so a stray file in LICENSES cannot enter a public release.
 LICENSES = (
     "Apache-2.0", "BSD-3-Clause", "BSL-1.0", "CC-BY-4.0", "CC0-1.0", "FreeBSD",
-    "LGPL-2.1", "LLVM", "MIT", "MPL-2.0", "Mesa", "Mesa-components", "Opus",
+    "LGPL-2.1", "LLVM", "LLVM-runtimes", "Library-components", "Lichii-history", "MIT", "MPL-2.0",
+    "Media-components", "Mesa", "Mesa-components", "Opus",
     "SDK-platform", "SPIRV-Headers", "Zstandard", "dav1d", "fmt", "stb",
 )
 STATIC_UI = (
@@ -36,6 +37,7 @@ RUNTIME = (
 # The PS5 reads these before Mariachii starts. Stage them even on builds
 # where the executable hasn't changed and the linker doesn't run.
 SOURCES = {
+    "DOWNLOADS.md": "DOWNLOADS.md",
     "NOTICE.md": "NOTICE.md",
     **{f"LICENSES/{name}.txt": f"LICENSES/{name}.txt" for name in LICENSES},
     "sce_sys/param.json": "platform/ps5/sce_sys/param.json",

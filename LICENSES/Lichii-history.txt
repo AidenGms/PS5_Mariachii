@@ -1,0 +1,227 @@
+PS5_Lichii and shader contributions
+===================================
+
+These credits accompany the files listed under each notice. Paths refer to
+the matching Mariachii source distribution. The source files carry the
+individual grants and the other contributors' notices.
+
+Origin of the listed credits
+    PS5_Lichii ab42e090287c04db6c27b6e3c33a5ed6ec4580c5
+    gpu/shaders/astc_decoder.comp derives from src/video_core/host_shaders/astc_decoder.comp.
+    For other paths remove the sources/PS5_Lichii/ prefix.
+
+Mariachii, 2026-12-20. Restored the following original copyright lines.
+Existing project modifications and upstream grants are retained.
+
+# SPDX-FileCopyrightText: 2018 yuzu Emulator Project
+    sources/PS5_Lichii/src/shader_recompiler/CMakeLists.txt
+
+// SPDX-FileCopyrightText: 2022 yuzu Emulator Project
+    sources/PS5_Lichii/src/common/polyfill_thread.h
+
+// SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
+    sources/PS5_Lichii/src/shader_recompiler/program_header.h
+    sources/PS5_Lichii/src/video_core/textures/astc.h
+
+// SPDX-FileCopyrightText: Copyright 2019 yuzu Emulator Project
+    sources/PS5_Lichii/src/common/common_funcs.h
+
+// SPDX-FileCopyrightText: Copyright 2020 yuzu Emulator Project
+    sources/PS5_Lichii/src/common/div_ceil.h
+    sources/PS5_Lichii/src/common/thread_worker.h
+
+// SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
+    gpu/shaders/astc_decoder.comp
+    sources/PS5_Lichii/src/common/unique_function.h
+    sources/PS5_Lichii/src/shader_recompiler/backend/bindings.h
+    sources/PS5_Lichii/src/shader_recompiler/backend/spirv/emit_spirv.cpp
+    sources/PS5_Lichii/src/shader_recompiler/backend/spirv/emit_spirv.h
+    sources/PS5_Lichii/src/shader_recompiler/backend/spirv/emit_spirv_atomic.cpp
+    sources/PS5_Lichii/src/shader_recompiler/backend/spirv/emit_spirv_barriers.cpp
+    sources/PS5_Lichii/src/shader_recompiler/backend/spirv/emit_spirv_bitwise_conversion.cpp
+    sources/PS5_Lichii/src/shader_recompiler/backend/spirv/emit_spirv_composite.cpp
+    sources/PS5_Lichii/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp
+    sources/PS5_Lichii/src/shader_recompiler/backend/spirv/emit_spirv_control_flow.cpp
+    sources/PS5_Lichii/src/shader_recompiler/backend/spirv/emit_spirv_convert.cpp
+    sources/PS5_Lichii/src/shader_recompiler/backend/spirv/emit_spirv_floating_point.cpp
+    sources/PS5_Lichii/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp
+    sources/PS5_Lichii/src/shader_recompiler/backend/spirv/emit_spirv_image_atomic.cpp
+    sources/PS5_Lichii/src/shader_recompiler/backend/spirv/emit_spirv_instructions.h
+    sources/PS5_Lichii/src/shader_recompiler/backend/spirv/emit_spirv_integer.cpp
+    sources/PS5_Lichii/src/shader_recompiler/backend/spirv/emit_spirv_logical.cpp
+    sources/PS5_Lichii/src/shader_recompiler/backend/spirv/emit_spirv_memory.cpp
+    sources/PS5_Lichii/src/shader_recompiler/backend/spirv/emit_spirv_select.cpp
+    sources/PS5_Lichii/src/shader_recompiler/backend/spirv/emit_spirv_shared_memory.cpp
+    sources/PS5_Lichii/src/shader_recompiler/backend/spirv/emit_spirv_special.cpp
+    sources/PS5_Lichii/src/shader_recompiler/backend/spirv/emit_spirv_undefined.cpp
+    sources/PS5_Lichii/src/shader_recompiler/backend/spirv/emit_spirv_warp.cpp
+    sources/PS5_Lichii/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+    sources/PS5_Lichii/src/shader_recompiler/backend/spirv/spirv_emit_context.h
+    sources/PS5_Lichii/src/shader_recompiler/environment.h
+    sources/PS5_Lichii/src/shader_recompiler/exception.h
+    sources/PS5_Lichii/src/shader_recompiler/frontend/ir/abstract_syntax_list.h
+    sources/PS5_Lichii/src/shader_recompiler/frontend/ir/attribute.h
+    sources/PS5_Lichii/src/shader_recompiler/frontend/ir/basic_block.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/ir/basic_block.h
+    sources/PS5_Lichii/src/shader_recompiler/frontend/ir/breadth_first_search.h
+    sources/PS5_Lichii/src/shader_recompiler/frontend/ir/condition.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/ir/condition.h
+    sources/PS5_Lichii/src/shader_recompiler/frontend/ir/flow_test.h
+    sources/PS5_Lichii/src/shader_recompiler/frontend/ir/ir_emitter.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/ir/ir_emitter.h
+    sources/PS5_Lichii/src/shader_recompiler/frontend/ir/microinstruction.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/ir/modifiers.h
+    sources/PS5_Lichii/src/shader_recompiler/frontend/ir/opcodes.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/ir/opcodes.h
+    sources/PS5_Lichii/src/shader_recompiler/frontend/ir/opcodes.inc
+    sources/PS5_Lichii/src/shader_recompiler/frontend/ir/patch.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/ir/patch.h
+    sources/PS5_Lichii/src/shader_recompiler/frontend/ir/post_order.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/ir/post_order.h
+    sources/PS5_Lichii/src/shader_recompiler/frontend/ir/pred.h
+    sources/PS5_Lichii/src/shader_recompiler/frontend/ir/program.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/ir/program.h
+    sources/PS5_Lichii/src/shader_recompiler/frontend/ir/reg.h
+    sources/PS5_Lichii/src/shader_recompiler/frontend/ir/type.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/ir/type.h
+    sources/PS5_Lichii/src/shader_recompiler/frontend/ir/value.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/ir/value.h
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/control_flow.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/control_flow.h
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/decode.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/decode.h
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/indirect_branch_table_track.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/indirect_branch_table_track.h
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/instruction.h
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/location.h
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/maxwell.inc
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/opcodes.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/opcodes.h
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/structured_control_flow.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/structured_control_flow.h
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/atomic_operations_global_memory.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/atomic_operations_shared_memory.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/attribute_memory_to_physical.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/barrier_operations.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/bitfield_extract.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/bitfield_insert.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/branch_indirect.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/common_encoding.h
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/common_funcs.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/common_funcs.h
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/condition_code_set.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/double_add.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/double_compare_and_set.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/double_fused_multiply_add.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/double_min_max.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/double_multiply.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/double_set_predicate.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/exit_program.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/find_leading_one.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/floating_point_add.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/floating_point_compare.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/floating_point_compare_and_set.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/floating_point_conversion_floating_point.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/floating_point_conversion_integer.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/floating_point_fused_multiply_add.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/floating_point_min_max.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/floating_point_multi_function.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/floating_point_multiply.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/floating_point_range_reduction.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/floating_point_set_predicate.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/floating_point_swizzled_add.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/half_floating_point_add.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/half_floating_point_fused_multiply_add.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/half_floating_point_helper.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/half_floating_point_helper.h
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/half_floating_point_multiply.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/half_floating_point_set.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/half_floating_point_set_predicate.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/impl.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/impl.h
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/integer_add.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/integer_add_three_input.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/integer_compare.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/integer_compare_and_set.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/integer_floating_point_conversion.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/integer_funnel_shift.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/integer_minimum_maximum.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/integer_popcount.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/integer_scaled_add.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/integer_set_predicate.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/integer_shift_left.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/integer_shift_right.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/integer_short_multiply_add.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/integer_to_integer_conversion.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/internal_stage_buffer_entry_read.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/load_constant.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/load_constant.h
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/load_effective_address.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/load_store_attribute.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/load_store_local_shared.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/load_store_memory.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/logic_operation.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/logic_operation_three_input.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/move_predicate_to_register.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/move_register.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/move_register_to_predicate.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/move_special_register.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/not_implemented.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/output_geometry.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/pixel_load.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/predicate_set_predicate.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/predicate_set_register.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/select_source_with_predicate.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/surface_atomic_operations.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/surface_load_store.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/texture_fetch.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/texture_fetch_swizzled.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/texture_gather.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/texture_gather_swizzled.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/texture_gradient.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/texture_load.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/texture_load_swizzled.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/texture_mipmap_level.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/texture_query.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/video_helper.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/video_helper.h
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/video_minimum_maximum.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/video_multiply_add.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/video_set_predicate.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/vote.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/impl/warp_shuffle.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/translate.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate/translate.h
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate_program.cpp
+    sources/PS5_Lichii/src/shader_recompiler/frontend/maxwell/translate_program.h
+    sources/PS5_Lichii/src/shader_recompiler/host_translate_info.h
+    sources/PS5_Lichii/src/shader_recompiler/ir_opt/collect_shader_info_pass.cpp
+    sources/PS5_Lichii/src/shader_recompiler/ir_opt/constant_propagation_pass.cpp
+    sources/PS5_Lichii/src/shader_recompiler/ir_opt/dead_code_elimination_pass.cpp
+    sources/PS5_Lichii/src/shader_recompiler/ir_opt/dual_vertex_pass.cpp
+    sources/PS5_Lichii/src/shader_recompiler/ir_opt/global_memory_to_storage_buffer_pass.cpp
+    sources/PS5_Lichii/src/shader_recompiler/ir_opt/identity_removal_pass.cpp
+    sources/PS5_Lichii/src/shader_recompiler/ir_opt/lower_fp16_to_fp32.cpp
+    sources/PS5_Lichii/src/shader_recompiler/ir_opt/lower_int64_to_int32.cpp
+    sources/PS5_Lichii/src/shader_recompiler/ir_opt/passes.h
+    sources/PS5_Lichii/src/shader_recompiler/ir_opt/position_pass.cpp
+    sources/PS5_Lichii/src/shader_recompiler/ir_opt/rescaling_pass.cpp
+    sources/PS5_Lichii/src/shader_recompiler/ir_opt/ssa_rewrite_pass.cpp
+    sources/PS5_Lichii/src/shader_recompiler/ir_opt/texture_pass.cpp
+    sources/PS5_Lichii/src/shader_recompiler/ir_opt/verification_pass.cpp
+    sources/PS5_Lichii/src/shader_recompiler/object_pool.h
+    sources/PS5_Lichii/src/shader_recompiler/profile.h
+    sources/PS5_Lichii/src/shader_recompiler/runtime_info.h
+    sources/PS5_Lichii/src/shader_recompiler/shader_info.h
+    sources/PS5_Lichii/src/shader_recompiler/stage.h
+    sources/PS5_Lichii/src/shader_recompiler/varying_state.h
+
+// SPDX-FileCopyrightText: Copyright 2022 yuzu Emulator Project
+    sources/PS5_Lichii/src/shader_recompiler/ir_opt/layer_pass.cpp
+
+// SPDX-FileCopyrightText: Copyright 2023 yuzu Emulator Project
+    sources/PS5_Lichii/src/shader_recompiler/ir_opt/conditional_barrier_pass.cpp
+    sources/PS5_Lichii/src/shader_recompiler/ir_opt/lower_fp64_to_fp32.cpp
+    sources/PS5_Lichii/src/shader_recompiler/ir_opt/vendor_workaround_pass.cpp
+    sources/PS5_Lichii/src/video_core/textures/workers.cpp
+    sources/PS5_Lichii/src/video_core/textures/workers.h

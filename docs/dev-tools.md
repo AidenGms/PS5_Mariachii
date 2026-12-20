@@ -8,6 +8,8 @@
 
 For the public PS5 package, use the [standalone source build and release checks](releasing.md). The steps below build a local developer copy with debug services and development library paths. Keep developer builds private.
 
+Use only authorized test material. Developer recordings may contain user input, on-screen information, application resources or shader code. Keep recordings outside Git and release packages. Inspect logs for private paths and identifiers before sharing. The standalone build ignores developer screen, input and pass recording flags, and omits menu test captures. The one-time Home shortcut still works. The build does not delete any existing files on your console.
+
 Start with the [contributor guide](../AGENTS.md). The Linux build uses the open PS5 Payload SDK, the PS5_Mesa RADV archive and the PS5_Vulkan tools. The default paths are in [build.sh](../tools/build.sh) and [CMakeLists.txt](../CMakeLists.txt). Run these commands from the repository root with the [homebrew test applications](#building-all-open-source-nro-targets-toolsbuild_ounce_romssh) available.
 
 ```bash

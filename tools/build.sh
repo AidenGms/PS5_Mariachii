@@ -81,6 +81,7 @@ cmake -S "$root" -B "$BUILD_DIR" -G Ninja \
     -DMARIACHII_RADV_DIR="$RADV_DIR" \
     -DMARIACHII_PUBLIC_BUILD="$public_build" \
     -DMARIACHII_FFMPEG_PREFIX="$media_prefix" \
+    -DMARIACHII_RUNTIME_PREFIX="${MARIACHII_RUNTIME_PREFIX:-}" \
     -DCMAKE_BUILD_TYPE=Release \
     "${PGO_CMAKE_ARGS[@]}"
 

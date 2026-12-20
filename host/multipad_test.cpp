@@ -477,3 +477,62 @@ int RunMultiPadSelfTest() {
     if (TestIpcHleEightPlayerHidAndControllerSupport() != 0) return 1;
     return 0;
 }
+
+// Exercise the same IPC transport and response readers without a guest package or account.
+int RunLocalContentSelfTest() {
+    constexpr uint32_t unsupported = (1u << 9) | 11u;
+    constexpr uint32_t no_purchase = (400u << 9) | 164u;
+    constexpr uint32_t tls_va = 0x1000;
+    std::vector<uint8_t> ram(0x10000);
+    auto* tls = reinterpret_cast<uint32_t*>(ram.data() + tls_va);
+    auto ipc = std::make_unique<kernel::IpcHle>();
+    ipc->Init(ram.data(), nullptr, nullptr, nullptr, nullptr);
+    uint32_t sm = 0;
+    std::memcpy(ram.data() + 0x2000, "sm:", 4);
+    bool ok = ipc->ConnectToNamedPort(&sm, 0x2000) == 0 && sm != 0;
+    auto request = [&](uint32_t handle, uint32_t object, uint32_t cmd, uint32_t result) {
+        const uint32_t args[] = {0, 1};
+        if (object) BuildDomainReq(tls, object, cmd, args, 2);
+        else BuildCmifReq(tls, cmd, args, 2);
+        if (ipc->SendSyncRequest(handle, tls_va) || ReadSfcoWord(tls, 2) != result) {
+            std::fprintf(stderr, "Unexpected local content reply for object %u command %u\n", object, cmd);
+            ok = false;
+        }
+        if (result && (ReadCopyHandle(tls) || ReadMoveHandle(tls) || (object && tls[4]))) ok = false;
+    };
+    for (uint32_t root : {0u, 1u}) {
+        uint32_t name[2]{};
+        std::memcpy(name, "aoc:u", 5);
+        BuildCmifReq(tls, 1, name, 2);
+        ok &= !ipc->SendSyncRequest(sm, tls_va) && ReadSfcoWord(tls, 2) == 0;
+        const uint32_t manager = ReadMoveHandle(tls);
+        ok &= manager != 0;
+        if (root) {
+            BuildCmifReq(tls, 0, nullptr, 0);
+            tls[0] = 5;
+            ok &= !ipc->SendSyncRequest(manager, tls_va) && ReadSfcoWord(tls, 4) == root;
+        }
+        for (uint32_t cmd : {2u, 3u}) {
+            request(manager, root, cmd, 0);
+            ok &= ReadSfcoWord(tls, 4) == 0 && !ReadCopyHandle(tls);
+        }
+        for (uint32_t cmd : {7u, 11u, 12u, 50u, 110u, 999u}) request(manager, root, cmd, unsupported);
+        for (uint32_t create : {100u, 101u}) {
+            request(manager, root, create, 0);
+            const uint32_t child = root ? ReadSfcoWord(tls, 4) : 0;
+            const uint32_t session = root ? manager : ReadMoveHandle(tls);
+            ok &= root ? (tls[4] == 1 && child > 1) : session != 0;
+            request(session, child, 2, 0);
+            ok &= ReadCopyHandle(tls) != 0;
+            for (uint32_t cmd : {3u, 4u}) request(session, child, cmd, no_purchase);
+            for (uint32_t cmd : {5u, 7u, 100u, 999u}) request(session, child, cmd, unsupported);
+        }
+        if (root) request(manager, 999999u, 2, 0xE401);
+        std::memset(tls, 0, 256);
+        tls[0] = 16u + 7u;
+        ok &= !ipc->SendSyncRequest(manager, tls_va) && tls[2] == unsupported;
+    }
+    ipc->Shutdown();
+    if (!ok) std::fprintf(stderr, "FAIL: local inventory and purchase event state\n");
+    return ok ? 0 : 1;
+}

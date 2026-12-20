@@ -98,7 +98,7 @@ int main() {
     const auto local = root + "/backups/000000000000002A/";
     auto aged = [&](const std::string& folder, Kind kind, int days) {
         const auto stamp = std::time(nullptr) - days * 86400;
-        char name[32]{};
+        char name[40]{};
         std::snprintf(name, sizeof(name), "m-%012lld%06u.zip", static_cast<long long>(stamp), unsigned(kind));
         Fixture(folder + name, "save/slot", kind, stamp);
         return folder + name;

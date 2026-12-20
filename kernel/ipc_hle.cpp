@@ -117,6 +117,7 @@ constexpr uint64_t kResultSuccess = 0;
 constexpr uint64_t kResultInvalidHandle = 0xE401;
 constexpr uint64_t kResultNotFound = 0xE801;
 constexpr uint64_t kResultSessionClosed = 0xF601;
+constexpr uint32_t kResultHipcNotSupported = (1u << 9) | 11u;
 
 constexpr uint32_t kSfciMagic = 0x49434653u; // "SFCI"
 constexpr uint32_t kSfcoMagic = 0x4F434653u; // "SFCO"
@@ -1337,6 +1338,7 @@ void IpcHle::UpdateHidSharedMemory(uint64_t guest_va) {
         }
     }
 
+#ifndef MARIACHII_PUBLIC_BUILD
     // Optional DualSense input recorder (/data/mariachii/record_inputs.flag -> /data/mariachii/recorded_script.txt)
     // Writes exact script.txt spans (<start_present> <end_present> <btn_hex> <lx> <ly>) on every state change.
     static bool s_rec_checked = false;
@@ -1393,6 +1395,7 @@ void IpcHle::UpdateHidSharedMemory(uint64_t guest_va) {
         }
         s_rec_last_present = cur_p;
     }
+#endif
 
     struct timespec ts {};
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -2159,6 +2162,7 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
     const uint32_t svc_idx = static_cast<uint32_t>(svc);
     if (svc_idx < 32u) ++svc_counts_[svc_idx];
     const uint32_t slot = session_handle - 0x10000u;
+    const bool is_aoc = svc == ServiceKind::Aoc || svc == ServiceKind::AocPurchaseEvent;
     const bool is_domain = handle_is_domain_[slot];
 
     auto* tls = reinterpret_cast<uint32_t*>(fastmem_base_ + tls_guest_va);
@@ -2170,6 +2174,10 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
         return kResultSessionClosed;
     }
     if (msg_type >= 16u) {
+        if (is_aoc) {
+            WriteTipcResponse(tls, msg_type, kResultHipcNotSupported, 0, nullptr, 0);
+            return kResultSuccess;
+        }
         const uint32_t tipc_cmd = msg_type - 16u;
         const uint32_t num_ss = (tls[0] >> 16) & 0xFu;
         const uint32_t num_sb = (tls[0] >> 20) & 0xFu;
@@ -3952,7 +3960,6 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 return kResultSuccess;
             }
             if (tipc_cmd == 11) { // QueryApplicationGpuTimeSpan -> ResultNotSupported (HIPC=11, desc=1)
-                constexpr uint32_t kResultHipcNotSupported = (1u << 9) | 11u;
                 WriteTipcResponse(tls, msg_type, kResultHipcNotSupported, 0, nullptr, 0);
                 return kResultSuccess;
             }
@@ -4063,7 +4070,7 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
             platform::Log("ipc: [RAW] svc=%s(0x%x) type=%u hdr=[%08x %08x %08x %08x]",
                           handle_name_[slot], session_handle, msg_type, tls[0], tls[1], tls[2], tls[3]);
         }
-        WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, is_domain);
+        WriteCmifResponse(tls, is_aoc ? kResultHipcNotSupported : kResultSuccess, 0, nullptr, 0, is_domain);
         return kResultSuccess;
     }
 
@@ -4093,7 +4100,7 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
             WriteCmifResponse(tls, kResultSuccess, 0, out, 2, false);
             return kResultSuccess;
         }
-        WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, false);
+        WriteCmifResponse(tls, is_aoc ? kResultHipcNotSupported : kResultSuccess, 0, nullptr, 0, false);
         return kResultSuccess;
     }
 
@@ -8750,7 +8757,51 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
         const uint32_t zero[2] = {0u, 0u};
         WriteCmifResponse(tls, kResultSuccess, 0, zero, 2, is_domain);
         return kResultSuccess;
-    } else if (svc == ServiceKind::Aoc) {
+    } else if (is_aoc) {
+        // A local inventory cannot establish purchase, preparation or mount status.
+        // Dispatch child objects before the root. Their command numbers overlap.
+        const bool purchase_child = svc == ServiceKind::Aoc && is_domain &&
+                                    dom_kind == DomainObjKind::AocPurchaseEvent;
+        if (is_domain && in_dom_obj_id != 1 && !purchase_child) {
+            WriteCmifResponse(tls, kResultInvalidHandle, 0, nullptr, 0, true);
+            return kResultSuccess;
+        }
+        if (purchase_child || svc == ServiceKind::AocPurchaseEvent) {
+            constexpr uint64_t kResultNoPurchasedProductInfo = (400ull << 9) | 164ull;
+            if (cmd_id == 2) { // GetPurchasedEvent. No purchase is signaled.
+                if (aoc_purchased_ev_ == 0u) aoc_purchased_ev_ = next_event_handle_++;
+                WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, is_domain, 0, aoc_purchased_ev_);
+            } else if (cmd_id == 3 || cmd_id == 4) {
+                WriteCmifResponse(tls, kResultNoPurchasedProductInfo, 0, nullptr, 0, is_domain);
+            } else {
+                WriteCmifResponse(tls, kResultHipcNotSupported, 0, nullptr, 0, is_domain);
+            }
+            return kResultSuccess;
+        }
+        if (cmd_id == 8 || cmd_id == 10) { // GetAddOnContentListChangedEvent{,WithProcessId}
+            if (aoc_changed_ev_ == 0u) aoc_changed_ev_ = next_event_handle_++;
+            WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, is_domain, 0, aoc_changed_ev_);
+            return kResultSuccess;
+        }
+        if (cmd_id == 100 || cmd_id == 101) { // Create{,Permanent}EcPurchasedEventManager -> IPurchaseEventManager
+            if (is_domain) {
+                const uint32_t dom_id = alloc_dom_obj(DomainObjKind::AocPurchaseEvent);
+                WriteCmifResponse(tls, dom_id ? kResultSuccess : kResultInvalidHandle, 0, nullptr, 0, true, dom_id);
+            } else {
+                const uint32_t sub_h = AllocHandle(ServiceKind::AocPurchaseEvent);
+                if (sub_h != 0) {
+                    handle_is_domain_[sub_h - 0x10000u] = false;
+                    std::snprintf(handle_name_[sub_h - 0x10000u], 16, "aoc:ev");
+                }
+                WriteCmifResponse(tls, sub_h ? kResultSuccess : kResultInvalidHandle, sub_h, nullptr, 0, false);
+            }
+            return kResultSuccess;
+        }
+        if (cmd_id != 2 && cmd_id != 3 && cmd_id != 5) {
+            // No preparation, mount, contents manager or other rights service.
+            WriteCmifResponse(tls, kResultHipcNotSupported, 0, nullptr, 0, is_domain);
+            return kResultSuccess;
+        }
         // Horizon aoc:u (IAddOnContentManager): enumerate addon packages in active NUP container.
         auto get_base_tid = [](uint64_t tid) -> uint64_t { return tid & ~0x1FFFull; };
         auto get_sw1_tid = [](uint64_t tid) -> uint64_t {
@@ -8811,81 +8862,12 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
             WriteCmifResponse(tls, kResultSuccess, 0, out, 1, is_domain);
             return kResultSuccess;
         }
-        if (cmd_id == 5) { // GetAddOnContentBaseId -> u64
+        { // GetAddOnContentBaseId -> u64
             const uint32_t out[2] = {static_cast<uint32_t>(aoc_base_id & 0xFFFFFFFFu),
                                      static_cast<uint32_t>(aoc_base_id >> 32)};
             WriteCmifResponse(tls, kResultSuccess, 0, out, 2, is_domain);
             return kResultSuccess;
         }
-        if (cmd_id == 7 || cmd_id == 11 || cmd_id == 12 || cmd_id == 50) {
-            // PrepareAddOnContent / NotifyMount / NotifyUnmount / CheckAddOnContentMountStatus
-            WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, is_domain);
-            return kResultSuccess;
-        }
-        if (cmd_id == 8 || cmd_id == 10) { // GetAddOnContentListChangedEvent{,WithProcessId}
-            if (aoc_changed_ev_ == 0u) aoc_changed_ev_ = next_event_handle_++;
-            WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, is_domain, 0, aoc_changed_ev_);
-            return kResultSuccess;
-        }
-        if (dom_kind == DomainObjKind::AocPurchaseEvent) {
-            constexpr uint64_t kResultNoPurchasedProductInfo = (400ull << 9) | 164ull;
-            if (cmd_id == 2) { // GetPurchasedEvent -> OutCopyHandle<KReadableEvent>
-                if (aoc_purchased_ev_ == 0u) aoc_purchased_ev_ = next_event_handle_++;
-                WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, true, 0, aoc_purchased_ev_);
-                return kResultSuccess;
-            }
-            if (cmd_id == 3 || cmd_id == 4) { // PopPurchasedProductInfo{,WithUid}
-                WriteCmifResponse(tls, kResultNoPurchasedProductInfo, 0, nullptr, 0, true);
-                return kResultSuccess;
-            }
-            WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, true);
-            return kResultSuccess;
-        }
-        if (cmd_id == 100 || cmd_id == 101) { // Create{,Permanent}EcPurchasedEventManager -> IPurchaseEventManager
-            if (is_domain) {
-                const uint32_t dom_id = alloc_dom_obj(DomainObjKind::AocPurchaseEvent);
-                WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, true, dom_id);
-            } else {
-                const uint32_t sub_h = AllocHandle(ServiceKind::AocPurchaseEvent);
-                if (sub_h != 0) {
-                    handle_is_domain_[sub_h - 0x10000u] = false;
-                    std::snprintf(handle_name_[sub_h - 0x10000u], 16, "aoc:ev");
-                }
-                WriteCmifResponse(tls, kResultSuccess, sub_h, nullptr, 0, false);
-            }
-            return kResultSuccess;
-        }
-        if (cmd_id == 110) { // CreateContentsServiceManager
-            if (is_domain) {
-                const uint32_t dom_id = alloc_dom_obj(DomainObjKind::Generic);
-                WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, true, dom_id);
-            } else {
-                const uint32_t sub_h = AllocHandle(ServiceKind::GenericStub);
-                if (sub_h != 0) {
-                    handle_is_domain_[sub_h - 0x10000u] = false;
-                    std::snprintf(handle_name_[sub_h - 0x10000u], 16, "aoc:sub");
-                }
-                WriteCmifResponse(tls, kResultSuccess, sub_h, nullptr, 0, false);
-            }
-            return kResultSuccess;
-        }
-        const uint32_t zero[2] = {0u, 0u};
-        WriteCmifResponse(tls, kResultSuccess, 0, zero, 2, is_domain);
-        return kResultSuccess;
-    } else if (svc == ServiceKind::AocPurchaseEvent) {
-        // Horizon aoc::IPurchaseEventManager (non-domain session).
-        constexpr uint64_t kResultNoPurchasedProductInfo = (400ull << 9) | 164ull;
-        if (cmd_id == 2) { // GetPurchasedEvent -> OutCopyHandle<KReadableEvent>
-            if (aoc_purchased_ev_ == 0u) aoc_purchased_ev_ = next_event_handle_++;
-            WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, is_domain, 0, aoc_purchased_ev_);
-            return kResultSuccess;
-        }
-        if (cmd_id == 3 || cmd_id == 4) { // PopPurchasedProductInfo{,WithUid}
-            WriteCmifResponse(tls, kResultNoPurchasedProductInfo, 0, nullptr, 0, is_domain);
-            return kResultSuccess;
-        }
-        WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, is_domain);
-        return kResultSuccess;
     } else if (svc == ServiceKind::Friend) {
         // Horizon friend:{u,a,m,v,s} (IServiceCreator -> IFriendService / INotificationService).
         // Critical: INotificationService::Pop (cmd 2) must return Account::ResultNoNotifications

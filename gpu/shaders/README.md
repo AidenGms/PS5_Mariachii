@@ -19,6 +19,6 @@ The check recompiles and validates the eight renderer modules and seven interfac
 | [mesh_dist_atomic.comp](mesh_dist_atomic.comp) | `kMeshDistAtomicSpv` | Assign mesh output space across draws |
 | [test.vert](test.vert) and [test.frag](test.frag) | `kTestVertSpv` and `kTestFragSpv` | Draw the diagnostic triangle |
 
-The texture shaders adapt the identically named files in `PS5_Lichii/src/video_core/host_shaders` at revision `9b50adb7b4dc23d575434709ed9fff7ecae50131`. The original notices are preserved. Mariachii’s atlas and batched layer changes are marked in both files. All six sources were reconstructed on 19 December 2026 and verified against the previously embedded SPIR-V.
+The texture shaders adapt the identically named files in `PS5_Lichii/src/video_core/host_shaders` at revision `9b50adb7b4dc23d575434709ed9fff7ecae50131`. Mariachii’s atlas and batched layer changes are marked in both files. All six sources were reconstructed on 19 December 2026 and verified against the previously embedded SPIR-V. The ASTC shader also carries the yuzu Emulator Project notice from the [earlier source](../../LICENSES/Lichii-history.txt), restored on 20 December 2026.
 
 The other two compute sources live [one directory up](../). The interface sources live under [ui/shaders](../../ui/shaders/). These are Mariachii’s own render and display modules. No captured application shaders are needed.

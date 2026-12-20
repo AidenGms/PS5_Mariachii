@@ -1,0 +1,836 @@
+Supplemental library and header notices
+======================================
+These credits accompany the license texts in this directory and the
+PS5 package's ui/LICENSE-artwork-tools.txt. Source paths are relative
+to the named component. Shared permission terms follow each group.
+
+Expat 2.11.0
+------------
+
+lib/ascii.h, lib/asciitab.h, lib/entities.h, lib/expat.h, lib/expat_external.h,
+lib/fallthrough.h, lib/hash_table.h, lib/iasciitab.h, lib/internal.h, lib/latin1tab.h,
+lib/memory_sanitizer.h, lib/nametab.h, lib/random_arc4random.h,
+lib/random_arc4random_buf.c, lib/random_arc4random_buf.h, lib/utf8tab.h, lib/xcs.c,
+lib/xcs.h, lib/xmlparse.c, lib/xmlrole.c, lib/xmlrole.h, lib/xmltok.c, lib/xmltok.h,
+lib/xmltok_impl.c, lib/xmltok_impl.h, lib/xmltok_ns.c
+
+Copyright (c) 1997-2000 Thai Open Source Software Center Ltd
+Copyright (c) 1999-2000 Thai Open Source Software Center Ltd
+Copyright (c) 2000      Clark Cooper <coopercc@users.sourceforge.net>
+Copyright (c) 2000-2004 Fred L. Drake, Jr. <fdrake@users.sourceforge.net>
+Copyright (c) 2000-2005 Fred L. Drake, Jr. <fdrake@users.sourceforge.net>
+Copyright (c) 2000-2006 Fred L. Drake, Jr. <fdrake@users.sourceforge.net>
+Copyright (c) 2001-2002 Greg Stein <gstein@users.sourceforge.net>
+Copyright (c) 2001-2003 Fred L. Drake, Jr. <fdrake@users.sourceforge.net>
+Copyright (c) 2002      Fred L. Drake, Jr. <fdrake@users.sourceforge.net>
+Copyright (c) 2002      Greg Stein <gstein@users.sourceforge.net>
+Copyright (c) 2002      Karl Waclawek <karl@waclawek.net>
+Copyright (c) 2002-2003 Fred L. Drake, Jr. <fdrake@users.sourceforge.net>
+Copyright (c) 2002-2005 Karl Waclawek <karl@waclawek.net>
+Copyright (c) 2002-2006 Karl Waclawek <karl@waclawek.net>
+Copyright (c) 2002-2016 Karl Waclawek <karl@waclawek.net>
+Copyright (c) 2003      Greg Stein <gstein@users.sourceforge.net>
+Copyright (c) 2005-2009 Steven Solie <steven@solie.ca>
+Copyright (c) 2007      Karl Waclawek <karl@waclawek.net>
+Copyright (c) 2016      Cristian Rodríguez <crrodriguez@opensuse.org>
+Copyright (c) 2016      Don Lewis <truckman@apache.org>
+Copyright (c) 2016      Ed Schouten <ed@nuxi.nl>
+Copyright (c) 2016      Eric Rahm <erahm@mozilla.com>
+Copyright (c) 2016      Gaurav <g.gupta@samsung.com>
+Copyright (c) 2016      Gustavo Grieco <gustavo.grieco@imag.fr>
+Copyright (c) 2016      Pascal Cuoq <cuoq@trust-in-soft.com>
+Copyright (c) 2016      Thomas Beutlich <tc@tbeu.de>
+Copyright (c) 2016-2026 Sebastian Pipping <sebastian@pipping.org>
+Copyright (c) 2017      Alexander Bluhm <alexander.bluhm@gmx.net>
+Copyright (c) 2017      Benbuck Nason <bnason@netflix.com>
+Copyright (c) 2017      Chanho Park <chanho61.park@samsung.com>
+Copyright (c) 2017      Hans Wennborg <hans@chromium.org>
+Copyright (c) 2017      José Gutiérrez de la Concha <jose@zeroc.com>
+Copyright (c) 2017      Rhodri James <rhodri@wildebeest.org.uk>
+Copyright (c) 2017      Rolf Eike Beer <eike@sf-mail.de>
+Copyright (c) 2017      Sebastian Pipping <sebastian@pipping.org>
+Copyright (c) 2017      Viktor Szakats <commit@vsz.me>
+Copyright (c) 2017      Václav Slavík <vaclav@slavik.io>
+Copyright (c) 2017-2019 Sebastian Pipping <sebastian@pipping.org>
+Copyright (c) 2017-2022 Rhodri James <rhodri@wildebeest.org.uk>
+Copyright (c) 2017-2026 Sebastian Pipping <sebastian@pipping.org>
+Copyright (c) 2018      Anton Maklakov <antmak.pub@gmail.com>
+Copyright (c) 2018      Benjamin Peterson <benjamin@python.org>
+Copyright (c) 2018      Marco Maggi <marco.maggi-ipsu@poste.it>
+Copyright (c) 2018      Mariusz Zaborski <oshogbo@vexillium.org>
+Copyright (c) 2018      Yury Gribov <tetra2005@gmail.com>
+Copyright (c) 2019      David Loffredo <loffredo@steptools.com>
+Copyright (c) 2019      Vadim Zeitlin <vadim@zeitlins.org>
+Copyright (c) 2019-2020 Ben Wagner <bungeman@chromium.org>
+Copyright (c) 2020      Boris Kolpackov <boris@codesynthesis.com>
+Copyright (c) 2021      Donghee Na <donghee.na@python.org>
+Copyright (c) 2022      Jann Horn <jannh@google.com>
+Copyright (c) 2022      Jeffrey Walton <noloader@gmail.com>
+Copyright (c) 2022      Martin Ettl <ettl.martin78@googlemail.com>
+Copyright (c) 2022      Samanta Navarro <ferivoz@riseup.net>
+Copyright (c) 2022      Sean McBride <sean@rogue-research.com>
+Copyright (c) 2022      Thijs Schreijer <thijs@thijsschreijer.nl>
+Copyright (c) 2022-2026 Sebastian Pipping <sebastian@pipping.org>
+Copyright (c) 2023      Hanno Böck <hanno@gentoo.org>
+Copyright (c) 2023      Owain Davies <owaind@bath.edu>
+Copyright (c) 2023      Sony Corporation / Snild Dolkow <snild@sony.com>
+Copyright (c) 2023-2024 Sony Corporation / Snild Dolkow <snild@sony.com>
+Copyright (c) 2024      Hanno Böck <hanno@gentoo.org>
+Copyright (c) 2024      Taichi Haradaguchi <20001722@ymail.ne.jp>
+Copyright (c) 2024-2025 Berkay Eren Ürün <berkay.ueruen@siemens.com>
+Copyright (c) 2025      Alfonso Gregory <gfunni234@gmail.com>
+Copyright (c) 2025      Atrem Borovik <polzovatellllk@gmail.com>
+Copyright (c) 2025      Matthew Fernandez <matthew.fernandez@gmail.com>
+Copyright (c) 2025-2026 Matthew Fernandez <matthew.fernandez@gmail.com>
+Copyright (c) 2026      Afonso Januário <afonso-januario@hotmail.com>
+Copyright (c) 2026      Alberto Maschietto <albertomaschietto9@gmail.com>
+Copyright (c) 2026      Braian Plaku <braianplaku@gmail.com>
+Copyright (c) 2026      Brooks Davis <brooks@one-eyed-alien.net>
+Copyright (c) 2026      Christian Ng <christianrng@berkeley.edu>
+Copyright (c) 2026      Darren Carreras <carrerasdarren@gmail.com>
+Copyright (c) 2026      Evgeny Kotkov <kotkov@apache.org>
+Copyright (c) 2026      Filippo Tedeschi <filippotedeschi98@gmail.com>
+Copyright (c) 2026      Florian Schmaus <florian.schmaus@codasip.com>
+Copyright (c) 2026      Francesco Bertolaccini
+Copyright (c) 2026      Haris Hussain <hextheshadow0x@gmail.com>
+Copyright (c) 2026      Junki Lee <junkilee80@gmail.com>
+Copyright (c) 2026      Kartik Kenchi <netliomax25@gmail.com>
+Copyright (c) 2026      Matthew Fernandez <matthew.fernandez@gmail.com>
+Copyright (c) 2026      Matthew Wozniczka <mattheww@simba.com>
+Copyright (c) 2026      Nick Begg <nick@stunttruck.net>
+Copyright (c) 2026      Pu Cheng <geekshampoo@qq.com>
+Copyright (c) 2026      Rosen Penev <rosenp@gmail.com>
+Copyright (c) 2026      Shani Yosef <shani.yosef@echo.ai>
+Copyright (c) 2026      Stan Ulbrych <stan@python.org>
+Copyright (c) 2026      Xisco Fauli <xiscofauli@libreoffice.org>
+Copyright (c) 2026      Zeyou Liu <zeyouliu@tencent.com>
+Copyright (c) 2026 Matthew Fernandez <matthew.fernandez@gmail.com>
+Copyright (c) 2026 Nick Begg <nick@stunttruck.net>
+Copyright (c) 2026 Sebastian Pipping <sebastian@pipping.org>
+
+Licensed under the MIT license:
+
+Permission is  hereby granted,  free of charge,  to any  person obtaining
+a  copy  of  this  software   and  associated  documentation  files  (the
+"Software"),  to  deal in  the  Software  without restriction,  including
+without  limitation the  rights  to use,  copy,  modify, merge,  publish,
+distribute, sublicense, and/or sell copies of the Software, and to permit
+persons  to whom  the Software  is  furnished to  do so,  subject to  the
+following conditions:
+
+The above copyright  notice and this permission notice  shall be included
+in all copies or substantial portions of the Software.
+
+THE  SOFTWARE  IS  PROVIDED  "AS  IS",  WITHOUT  WARRANTY  OF  ANY  KIND,
+EXPRESS  OR IMPLIED,  INCLUDING  BUT  NOT LIMITED  TO  THE WARRANTIES  OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
+NO EVENT SHALL THE AUTHORS OR  COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+DAMAGES OR  OTHER LIABILITY, WHETHER  IN AN  ACTION OF CONTRACT,  TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+SPDX-License-Identifier: MIT
+
+Expat lib/siphash.h is dedicated under CC0-1.0. See CC0-1.0.txt.
+
+FreeType 2.14.3
+---------------
+
+  include/freetype/internal/fthash.h, src/base/fthash.c
+Copyright 2000 Computing Research Labs, New Mexico State University
+Copyright 2001-2015
+  Francesco Zappa Nardelli
+
+  src/bdf/bdf.h
+Copyright 2000 Computing Research Labs, New Mexico State University
+Copyright 2001-2004, 2011 Francesco Zappa Nardelli
+
+  src/bdf/bdferror.h
+Copyright 2001, 2002, 2012 Francesco Zappa Nardelli
+
+  src/bdf/bdflib.c
+Copyright 2000 Computing Research Labs, New Mexico State University
+Copyright 2001-2014
+  Francesco Zappa Nardelli
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the "Software"),
+to deal in the Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, sublicense,
+and/or sell copies of the Software, and to permit persons to whom the
+Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+THE COMPUTING RESEARCH LAB OR NEW MEXICO STATE UNIVERSITY BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT
+OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR
+THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  src/pcf/pcfutil.c
+Copyright 1990, 1994, 1998  The Open Group
+
+Permission to use, copy, modify, distribute, and sell this software and its
+documentation for any purpose is hereby granted without fee, provided that
+the above copyright notice appear in all copies and that both that
+copyright notice and this permission notice appear in supporting
+documentation.
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+OPEN GROUP BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN
+AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+Except as contained in this notice, the name of The Open Group shall not be
+used in advertising or otherwise to promote the sale, use or other dealings
+in this Software without prior written authorization from The Open Group.
+Author of the original bitmap utility code in pcfutil.c: Keith Packard, MIT X Consortium.
+
+curl 8.22.0
+-----------
+
+lib/curlx/inet_ntop.c
+
+Copyright (C) 1996-2022  Internet Software Consortium.
+
+Permission to use, copy, modify, and distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND INTERNET SOFTWARE CONSORTIUM
+DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL
+INTERNET SOFTWARE CONSORTIUM BE LIABLE FOR ANY SPECIAL, DIRECT,
+INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING
+FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT,
+NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION
+WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+SPDX-License-Identifier: ISC
+
+lib/curlx/inet_pton.c
+
+Copyright (c) Internet Software Consortium.
+
+Permission to use, copy, modify, and distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND INTERNET SOFTWARE CONSORTIUM DISCLAIMS
+ALL WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES
+OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL INTERNET SOFTWARE
+CONSORTIUM BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL
+DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR
+PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS
+ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS
+SOFTWARE.
+
+SPDX-License-Identifier: ISC
+
+Boost 1.92.0
+------------
+
+The Boost Software License is reproduced in BSL-1.0.txt.
+
+boost/intrusive/detail/function_detector.hpp
+
+(C) Copyright Ion Gaztanaga  2009-2013.
+
+Distributed under the Boost Software License, Version 1.0.
+(See accompanying file LICENSE_1_0.txt or copy at
+http://www.boost.org/LICENSE_1_0.txt)
+
+See http://www.boost.org/libs/intrusive for documentation.
+
+This code was modified from the code posted by Alexandre Courpron in his
+article "Interface Detection" in The Code Project:
+http://www.codeproject.com/KB/architecture/Detector.aspx
+Copyright 2007 Alexandre Courpron
+
+Permission to use, copy, modify, redistribute and sell this software,
+provided that this copyright notice appears on all copies of the software.
+
+boost/move/algo/detail/pdqsort.hpp
+
+(C) Copyright Orson Peters  2017.
+(C) Copyright Ion Gaztanaga 2017-2018.
+Distributed under the Boost Software License, Version 1.0.
+(See accompanying file LICENSE_1_0.txt or copy at
+http://www.boost.org/LICENSE_1_0.txt)
+
+See http://www.boost.org/libs/move for documentation.
+
+This implementation of Pattern-defeating quicksort (pdqsort) was written
+by Orson Peters, and discussed in the Boost mailing list:
+http://boost.2283326.n4.nabble.com/sort-pdqsort-td4691031.html
+
+This implementation is the adaptation by Ion Gaztanaga of code originally in GitHub
+with permission from the author to relicense it under the Boost Software License
+(see the Boost mailing list for details).
+
+The original copyright statement is pasted here for completeness:
+
+pdqsort.h - Pattern-defeating quicksort.
+Copyright (c) 2015 Orson Peters
+This software is provided 'as-is', without any express or implied warranty. In no event will the
+authors be held liable for any damages arising from the use of this software.
+Permission is granted to anyone to use this software for any purpose, including commercial
+applications, and to alter it and redistribute it freely, subject to the following restrictions:
+1. The origin of this software must not be misrepresented; you must not claim that you wrote the
+original software. If you use this software in a product, an acknowledgment in the product
+documentation would be appreciated but is not required.
+2. Altered source versions must be plainly marked as such, and must not be misrepresented as
+being the original software.
+3. This notice may not be removed or altered from any source distribution.
+
+SPIR-V and generated interface headers
+--------------------------------------
+
+See SPIRV-Headers.txt and MIT.txt for the terms on the respective files.
+
+SPIRV-Headers / AMD_gcn_shader.h
+SPDX-FileCopyrightText: 2020-2024 The Khronos Group Inc.
+
+SPIRV-Headers / AMD_shader_explicit_vertex_parameter.h
+SPDX-FileCopyrightText: 2020-2024 The Khronos Group Inc.
+
+SPIRV-Headers / AMD_shader_trinary_minmax.h
+SPDX-FileCopyrightText: 2020-2024 The Khronos Group Inc.
+
+SPIRV-Headers / GLSL.std.450.h
+SPDX-FileCopyrightText: 2014-2024 The Khronos Group Inc.
+
+SPIRV-Headers / NonSemanticDebugPrintf.h
+SPDX-FileCopyrightText: 2020-2024 The Khronos Group Inc.
+
+Mesa / GLSL.std.450.h
+SPDX-FileCopyrightText: 2014-2024 The Khronos Group Inc.
+
+Mesa / NonSemanticShaderDebugInfo100.h
+SPDX-FileCopyrightText: 2018-2024 The Khronos Group Inc.
+
+Mesa / OpenCL.std.h
+SPDX-FileCopyrightText: 2015-2024 The Khronos Group Inc.
+
+Unicode data embedded in libc++ headers
+---------------------------------------
+
+escaped_output_table.h, extended_grapheme_cluster_table.h, width_estimation_table.h
+
+UNICODE, INC. LICENSE AGREEMENT - DATA FILES AND SOFTWARE
+
+See Terms of Use <https://www.unicode.org/copyright.html>
+for definitions of Unicode Inc.'s Data Files and Software.
+
+NOTICE TO USER: Carefully read the following legal agreement.
+BY DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING UNICODE INC.'S
+DATA FILES ("DATA FILES"), AND/OR SOFTWARE ("SOFTWARE"),
+YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+TERMS AND CONDITIONS OF THIS AGREEMENT.
+IF YOU DO NOT AGREE, DO NOT DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE
+THE DATA FILES OR SOFTWARE.
+
+COPYRIGHT AND PERMISSION NOTICE
+
+Copyright (c) 1991-2022 Unicode, Inc. All rights reserved.
+Distributed under the Terms of Use in https://www.unicode.org/copyright.html.
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of the Unicode data files and any associated documentation
+(the "Data Files") or Unicode software and any associated documentation
+(the "Software") to deal in the Data Files or Software
+without restriction, including without limitation the rights to use,
+copy, modify, merge, publish, distribute, and/or sell copies of
+the Data Files or Software, and to permit persons to whom the Data Files
+or Software are furnished to do so, provided that either
+(a) this copyright and permission notice appear with all copies
+of the Data Files or Software, or
+(b) this copyright and permission notice appear in associated
+Documentation.
+
+THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT OF THIRD PARTY RIGHTS.
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS
+NOTICE BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL
+DAMAGES, OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE,
+DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
+TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+PERFORMANCE OF THE DATA FILES OR SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder
+shall not be used in advertising or otherwise to promote the sale,
+use or other dealings in these Data Files or Software without prior
+written authorization of the copyright holder.
+
+FreeBSD netinet6/in6.h
+----------------------
+
+Copyright (C) 1995, 1996, 1997, and 1998 WIDE Project.
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. Neither the name of the project nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE PROJECT AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE PROJECT OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+ *	$KAME: in6.h,v 1.89 2001/05/27 13:28:35 itojun Exp $
+
+Additional source and header credits
+------------------------------------
+
+These notices cover additional source files and headers in the standalone
+build. A reference to a header or conditional compilation unit does not
+mean all of its code is active. The source package retains individual terms.
+
+PS5_Lichii and referenced projects
+----------------------------------
+
+See the individual source headers, Lichii-history.txt, BSL-1.0.txt,
+CC0-1.0.txt and the terms listed in NOTICE.md.
+
+Encoding reference: Mesa NAK sm70_encode.rs (MIT), Copyright 2022 Collabora, Ltd.
+SPDX-FileCopyrightText: 2005-2014 Daniel James
+SPDX-FileCopyrightText: 2012 Dolphin Emulator Project
+SPDX-FileCopyrightText: 2013 Dolphin Emulator Project
+SPDX-FileCopyrightText: 2014 Citra Emulator Project
+SPDX-FileCopyrightText: 2014 Jannik Vogel <email@jannikvogel.de>
+SPDX-FileCopyrightText: 2016 Austin Appleby
+SPDX-FileCopyrightText: Copyright 2025 Eden Emulator Project
+SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+
+Vulkan and GLES headers
+-----------------------
+
+See Apache-2.0.txt.
+
+Copyright 2014-2026 The Khronos Group Inc.
+Copyright 2015 The Android Open Source Project
+Copyright 2015-2023 LunarG, Inc.
+Copyright 2015-2023 The Khronos Group Inc.
+Copyright 2015-2023 Valve Corporation
+Copyright 2017-2020 The Khronos Group Inc.
+
+Fuchsia radix sort headers
+--------------------------
+
+See the BSD conditions in Mesa-components.txt.
+
+Copyright 2019 The Fuchsia Authors. All rights reserved.
+
+FreeType 2.14.3 modules
+-----------------------
+
+See the FreeType Project License in LICENSE-GameDB.txt.
+
+Copyright 2003 Huw D M Davies for Codeweavers
+Copyright 2007 Dmitry Timoshkov for Codeweavers
+Copyright 2013 by Google, Inc.
+
+Adobe contributions in src/psaux
+
+Copyright 2006-2013 Adobe Systems Incorporated.
+Copyright 2007-2013 Adobe Systems Incorporated.
+Copyright 2007-2014 Adobe Systems Incorporated.
+Copyright 2009-2013 Adobe Systems Incorporated.
+Copyright 2009-2014 Adobe Systems Incorporated.
+Copyright 2011-2013 Adobe Systems Incorporated.
+Copyright 2013 Adobe Systems Incorporated.
+Copyright 2013-2014 Adobe Systems Incorporated.
+
+This software, and all works of authorship, whether in source or
+object code form as indicated by the copyright notice(s) included
+herein (collectively, the "Work") is made available, and may only be
+used, modified, and distributed under the FreeType Project License,
+LICENSE.TXT.  Additionally, subject to the terms and conditions of the
+FreeType Project License, each contributor to the Work hereby grants
+to any individual or legal entity exercising permissions granted by
+the FreeType Project License and this section (hereafter, "You" or
+"Your") a perpetual, worldwide, non-exclusive, no-charge,
+royalty-free, irrevocable (except as stated in this section) patent
+license to make, have made, use, offer to sell, sell, import, and
+otherwise transfer the Work, where such license applies only to those
+patent claims licensable by such contributor that are necessarily
+infringed by their contribution(s) alone or by combination of their
+contribution(s) with the Work to which such contribution(s) was
+submitted.  If You institute patent litigation against any entity
+(including a cross-claim or counterclaim in a lawsuit) alleging that
+the Work or a contribution incorporated within the Work constitutes
+direct or contributory patent infringement, then any patent licenses
+granted to You under this License for that Work shall terminate as of
+the date such litigation is filed.
+
+By using, modifying, or distributing the Work you indicate that you
+have read and understood the terms and conditions of the
+FreeType Project License as well as those provided in this section,
+and you accept them fully.
+
+src/autofit/ft-hb-ft.c (HarfBuzz support disabled in this build)
+
+Copyright © 2009, 2023  Red Hat, Inc.
+Copyright © 2015  Google, Inc.
+
+Permission is hereby granted, without written agreement and without
+license or royalty fees, to use, copy, modify, and distribute this
+software and its documentation for any purpose, provided that the
+above copyright notice and the following two paragraphs appear in
+all copies of this software.
+
+IN NO EVENT SHALL THE COPYRIGHT HOLDER BE LIABLE TO ANY PARTY FOR
+DIRECT, INDIRECT, SPECIAL, INCIDENTAL, OR CONSEQUENTIAL DAMAGES
+ARISING OUT OF THE USE OF THIS SOFTWARE AND ITS DOCUMENTATION, EVEN
+IF THE COPYRIGHT HOLDER HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH
+DAMAGE.
+
+THE COPYRIGHT HOLDER SPECIFICALLY DISCLAIMS ANY WARRANTIES, INCLUDING,
+BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND
+FITNESS FOR A PARTICULAR PURPOSE.  THE SOFTWARE PROVIDED HEREUNDER IS
+ON AN "AS IS" BASIS, AND THE COPYRIGHT HOLDER HAS NO OBLIGATION TO
+PROVIDE MAINTENANCE, SUPPORT, UPDATES, ENHANCEMENTS, OR MODIFICATIONS.
+
+Red Hat Author(s): Behdad Esfahbod, Matthias Clasen
+Google Author(s): Behdad Esfahbod
+
+bzip2 1.0.8
+-----------
+
+See the bzip2 terms in LICENSE-GameDB.txt.
+
+Copyright (C) 1996-2019 Julian Seward <jseward@acm.org>
+
+libpng 1.6.59
+-------------
+
+See the libpng notice in LICENSE-artwork-tools.txt.
+
+Copyright (c) 1998-2002,2004,2006-2013 Glenn Randers-Pehrson
+Copyright (c) 1998-2002,2004,2006-2013,2018 Glenn Randers-Pehrson
+Copyright (c) 1998-2002,2004,2006-2014,2016 Glenn Randers-Pehrson
+Copyright (c) 1998-2002,2004,2006-2016,2018 Glenn Randers-Pehrson
+Copyright (c) 1998-2002,2004,2006-2017 Glenn Randers-Pehrson
+Copyright (c) 1998-2002,2004,2006-2018 Glenn Randers-Pehrson
+Copyright (c) 1998-2018 Glenn Randers-Pehrson
+Copyright (c) 2016-2017 Glenn Randers-Pehrson
+Copyright (c) 2018 Cosmin Truta
+Copyright (c) 2018-2025 Cosmin Truta
+
+zlib 1.3.1
+----------
+
+Individual headers and source files
+
+Copyright (C) 1995-2003, 2010 Mark Adler
+Copyright (C) 1995-2003, 2010, 2014, 2016 Jean-loup Gailly, Mark Adler
+Copyright (C) 1995-2005, 2010 Mark Adler
+Copyright (C) 1995-2005, 2014, 2016 Jean-loup Gailly, Mark Adler
+Copyright (C) 1995-2011, 2016 Mark Adler
+Copyright (C) 1995-2017 Jean-loup Gailly
+Copyright (C) 1995-2017 Mark Adler
+Copyright (C) 1995-2019 Mark Adler
+Copyright (C) 1995-2022 Mark Adler
+Copyright (C) 1995-2024 Jean-loup Gailly
+Copyright (C) 1995-2024 Jean-loup Gailly and Mark Adler
+Copyright (C) 1995-2024 Jean-loup Gailly, Mark Adler
+Copyright (C) 1995-2024 Mark Adler
+Copyright (C) 2004, 2010 Mark Adler
+Copyright (C) 2004-2017 Mark Adler
+Copyright (C) 2004-2019 Mark Adler
+Copyright (C) 2004-2024 Mark Adler
+
+Copyright notice:
+
+ (C) 1995-2022 Jean-loup Gailly and Mark Adler
+
+  This software is provided 'as-is', without any express or implied
+  warranty.  In no event will the authors be held liable for any damages
+  arising from the use of this software.
+
+  Permission is granted to anyone to use this software for any purpose,
+  including commercial applications, and to alter it and redistribute it
+  freely, subject to the following restrictions:
+
+  1. The origin of this software must not be misrepresented; you must not
+     claim that you wrote the original software. If you use this software
+     in a product, an acknowledgment in the product documentation would be
+     appreciated but is not required.
+  2. Altered source versions must be plainly marked as such, and must not be
+     misrepresented as being the original software.
+  3. This notice may not be removed or altered from any source distribution.
+
+  Jean-loup Gailly        Mark Adler
+  jloup@gzip.org          madler@alumni.caltech.edu
+
+zlib 1.3.2
+----------
+
+Individual headers and source files
+
+Copyright (C) 1995-2026 Jean-loup Gailly and Mark Adler
+Copyright (C) 1995-2026 Jean-loup Gailly, Mark Adler
+Copyright (C) 2024 Mark Adler
+
+Copyright notice:
+
+ (C) 1995-2026 Jean-loup Gailly and Mark Adler
+
+  This software is provided 'as-is', without any express or implied
+  warranty.  In no event will the authors be held liable for any damages
+  arising from the use of this software.
+
+  Permission is granted to anyone to use this software for any purpose,
+  including commercial applications, and to alter it and redistribute it
+  freely, subject to the following restrictions:
+
+  1. The origin of this software must not be misrepresented; you must not
+     claim that you wrote the original software. If you use this software
+     in a product, an acknowledgment in the product documentation would be
+     appreciated but is not required.
+  2. Altered source versions must be plainly marked as such, and must not be
+     misrepresented as being the original software.
+  3. This notice may not be removed or altered from any source distribution.
+
+  Jean-loup Gailly        Mark Adler
+  jloup@gzip.org          madler@alumni.caltech.edu
+
+fmt 12.1.0
+----------
+
+Additional header credit under the terms in fmt.txt.
+
+Copyright (c) 2012 - 2016, Victor Zverovich
+
+Boost 1.92.0 header credits
+---------------------------
+
+See the Boost Software License in BSL-1.0.txt. Dates refer to individual
+files and contributions.
+
+(C) Copyright 2004 Pavel Vozenilek.
+(C) Copyright 2007, 2008 Steven Watanabe, Joseph Gauterin, Niels Dekker
+(C) Copyright Beman Dawes 1999-2003. Distributed under the Boost Software License, Version 1.0.
+(C) Copyright Beman Dawes 1999.
+(C) Copyright Christopher Jefferson 2011.
+(C) Copyright Daniel Steck 2021
+(C) Copyright Darin Adler 2001.
+(C) Copyright Douglas Gregor 2002.
+(C) Copyright Douglas Gregor 2010
+(C) Copyright Gennaro Prota 2003 - 2004.
+(C) Copyright Guillaume Melquiond 2003.
+(C) Copyright Ion Gaztanaga 2005-2013.
+(C) Copyright Ion Gaztanaga 2005-2013. Distributed under the Boost Software License, Version 1.0.
+(C) Copyright Ion Gaztanaga 2005-2014. Distributed under the Boost Software License, Version 1.0.
+(C) Copyright Ion Gaztanaga 2005-2015.
+(C) Copyright Ion Gaztanaga 2005-2015. Distributed under the Boost Software License, Version 1.0.
+(C) Copyright Ion Gaztanaga 2006-2013
+(C) Copyright Ion Gaztanaga 2006-2013.
+(C) Copyright Ion Gaztanaga 2006-2014
+(C) Copyright Ion Gaztanaga 2006-2014.
+(C) Copyright Ion Gaztanaga 2007-2013
+(C) Copyright Ion Gaztanaga 2007-2014
+(C) Copyright Ion Gaztanaga 2007-2021
+(C) Copyright Ion Gaztanaga 2008-2013. Distributed under the Boost Software License, Version 1.0.
+(C) Copyright Ion Gaztanaga 2009-2012.
+(C) Copyright Ion Gaztanaga 2010-2013
+(C) Copyright Ion Gaztanaga 2010-2016.
+(C) Copyright Ion Gaztanaga 2011-2013. Distributed under the Boost Software License, Version 1.0.
+(C) Copyright Ion Gaztanaga 2011-2014. Distributed under the Boost Software License, Version 1.0.
+(C) Copyright Ion Gaztanaga 2012-2012.
+(C) Copyright Ion Gaztanaga 2012-2012. Distributed under the Boost Software License, Version 1.0.
+(C) Copyright Ion Gaztanaga 2012-2013. Distributed under the Boost Software License, Version 1.0.
+(C) Copyright Ion Gaztanaga 2012-2015.
+(C) Copyright Ion Gaztanaga 2012-2016.
+(C) Copyright Ion Gaztanaga 2013-2013
+(C) Copyright Ion Gaztanaga 2013-2014
+(C) Copyright Ion Gaztanaga 2014-2014
+(C) Copyright Ion Gaztanaga 2014-2014.
+(C) Copyright Ion Gaztanaga 2014-2014. Distributed under the Boost Software License, Version 1.0.
+(C) Copyright Ion Gaztanaga 2014-2015
+(C) Copyright Ion Gaztanaga 2014-2015. Distributed under the Boost Software License, Version 1.0.
+(C) Copyright Ion Gaztanaga 2014-2017. Distributed under the Boost Software License, Version 1.0.
+(C) Copyright Ion Gaztanaga 2015-2015.
+(C) Copyright Ion Gaztanaga 2015-2015. Distributed under the Boost Software License, Version 1.0.
+(C) Copyright Ion Gaztanaga 2015-2016.
+(C) Copyright Ion Gaztanaga 2016-2016. Distributed under the Boost Software License, Version 1.0.
+(C) Copyright Ion Gaztanaga 2017-2017
+(C) Copyright Ion Gaztanaga 2017-2017.
+(C) Copyright Ion Gaztanaga 2017-2017. Distributed under the Boost Software License, Version 1.0.
+(C) Copyright Ion Gaztanaga 2017-2021. Distributed under the Boost Software License, Version 1.0.
+(C) Copyright Ion Gaztanaga 2022-2022.
+(C) Copyright Ion Gaztanaga 2025-2025. Distributed under the Boost Software License, Version 1.0.
+(C) Copyright Jens Mauer 2001
+(C) Copyright Jens Maurer 2001 - 2002.
+(C) Copyright Jens Maurer 2001.
+(C) Copyright Joaquin M Lopez Munoz 2006-2013
+(C) Copyright John Maddock 2000.
+(C) Copyright John Maddock 2001
+(C) Copyright John Maddock 2001 - 2002.
+(C) Copyright John Maddock 2001 - 2003.
+(C) Copyright John Maddock 2001.
+(C) Copyright John Maddock 2002.
+(C) Copyright Martin Wille 2003.
+(C) Copyright Microsoft Corporation 2014
+(C) Copyright Olaf Krzikalla 2004-2006.
+(C) Copyright Pablo Halpern 2009. Distributed under the Boost Software License, Version 1.0.
+Copyright (C) 2002 Brad King (brad.king@kitware.com)
+Copyright (C) 2002, 2008, 2013 Peter Dimov
+Copyright (C) 2017 Glen Joseph Fernandes (glenjofe@gmail.com)
+Copyright (C) 2017 James E. King III
+Copyright (C) 2022 Christian Mazakas
+Copyright (C) 2022-2023 Christian Mazakas
+Copyright (C) 2023 Braden Ganetsky
+Copyright (C) 2023 Christian Mazakas
+Copyright (C) 2024 Braden Ganetsky
+Copyright (C) 2024-2026 Joaquin M Lopez Munoz
+Copyright (C) 2026 Braden Ganetsky
+Copyright (C) 2026 Joaquin M Lopez Munoz
+Copyright (c) 2001 Darin Adler
+Copyright (c) 2001 Peter Dimov
+Copyright (c) 2001, 2002 Peter Dimov and Multi Media Ltd.
+Copyright (c) 2001-2003 John Maddock
+Copyright (c) 2002 Bill Kempf
+Copyright (c) 2002 Jens Maurer
+Copyright (c) 2002, 2018-2022 Peter Dimov
+Copyright (c) 2002-2003 David Abrahams
+Copyright (c) 2003 Eric Friedman
+Copyright (c) 2003 Gennaro Prota
+Copyright (c) 2006-2009 Emil Dotchevski and Reverge Studios, Inc.
+Copyright (c) 2007, 2014 Peter Dimov
+Copyright (c) 2008-2009 Emil Dotchevski and Reverge Studios, Inc.
+Copyright (c) 2010 Eric Jourdanneau, Joel Falcou
+Copyright (c) 2011-2013 Andrew Hundt.
+Copyright (c) 2012-2013 Adam Wulkiewicz, Lodz, Poland.
+Copyright (c) 2013-2014 Ion Gaztanaga
+Copyright (c) 2015 Ion Gaztanaga
+Copyright (c) Beman Dawes 2011
+Copyright (c) Microsoft Corporation 2014
+Copyright 2001 John Maddock.
+Copyright 2005-2009 Daniel James.
+Copyright 2005-2014 Daniel James.
+Copyright 2015 Peter Dimov.
+Copyright 2015, 2016 Peter Dimov.
+Copyright 2015, 2017, 2019 Peter Dimov.
+Copyright 2015, 2019, 2024 Peter Dimov.
+Copyright 2015-2017 Peter Dimov.
+Copyright 2015-2019 Peter Dimov
+Copyright 2015-2019 Peter Dimov.
+Copyright 2015-2020 Peter Dimov.
+Copyright 2015-2020, 2023 Peter Dimov
+Copyright 2015-2023 Peter Dimov.
+Copyright 2016, 2018, 2019 Peter Dimov.
+Copyright 2017 James E. King, III
+Copyright 2017 Peter Dimov.
+Copyright 2017, 2018 Peter Dimov.
+Copyright 2017, 2022 Peter Dimov.
+Copyright 2017-2021 Glen Joseph Fernandes
+Copyright 2018 Glen Joseph Fernandes
+Copyright 2019 Glen Joseph Fernandes
+Copyright 2019 Peter Dimov
+Copyright 2019, 2021 Peter Dimov
+Copyright 2020 Peter Dimov
+Copyright 2020, 2021 Peter Dimov
+Copyright 2020-2022 Glen Joseph Fernandes
+Copyright 2021 Glen Joseph Fernandes
+Copyright 2021 Peter Dimov
+Copyright 2021 Peter Dimov.
+Copyright 2021, 2022, 2025 Peter Dimov.
+Copyright 2021-2023 Peter Dimov
+Copyright 2022 Joaquin M Lopez Munoz.
+Copyright 2022 Peter Dimov
+Copyright 2022 Peter Dimov.
+Copyright 2022, 2023 Peter Dimov
+Copyright 2022-2026 Joaquin M Lopez Munoz.
+Copyright 2023 Christian Mazakas
+Copyright 2023 Christian Mazakas.
+Copyright 2023 Joaquin M Lopez Munoz.
+Copyright 2023 Peter Dimov
+Copyright 2024 Braden Ganetsky.
+Copyright 2024-2026 Braden Ganetsky
+Copyright 2025 Joaquin M Lopez Munoz.
+Copyright 2025 Peter Dimov
+Copyright 2026 Joaquin M Lopez Munoz.
+Copyright Andreas Schwab 2019
+Copyright Benjamin Worpitz 2018
+Copyright Charly Chevalier 2015
+Copyright David Abrahams 2002.
+Copyright Franz Detro 2014
+Copyright Henrik S. Gaßmann 2023
+Copyright James E. King III, 2017
+Copyright Jessica Hamilton 2014
+Copyright Joel Falcou 2015
+Copyright John Maddock 2002-21.
+Copyright Konstantin Ivlev 2021
+Copyright Rene Ferdinand Rivera Morell 2013-2020
+Copyright Rene Ferdinand Rivera Morell 2020-2021
+Copyright Rene Rivera 2005-2016
+Copyright Rene Rivera 2008-2013
+Copyright Rene Rivera 2008-2015
+Copyright Rene Rivera 2008-2017
+Copyright Rene Rivera 2008-2019
+Copyright Rene Rivera 2008-2021
+Copyright Rene Rivera 2011-2012
+Copyright Rene Rivera 2011-2015
+Copyright Rene Rivera 2012-2015
+Copyright Rene Rivera 2013
+Copyright Rene Rivera 2013-2015
+Copyright Rene Rivera 2014
+Copyright Rene Rivera 2014-2015
+Copyright Rene Rivera 2015
+Copyright Rene Rivera 2015-2016
+Copyright Rene Rivera 2015-2019
+Copyright Rene Rivera 2017
+Copyright Ruslan Baratov 2017
+Copyright Zhang Na 2022
+
+Arm SPIR-V extension headers
+----------------------------
+
+The SPIRV-Headers source subset includes ArmMotionEngine.100.h and
+TOSA.001000.1.h under the following terms.
+
+MIT License
+
+Copyright (c) 2022-2025 Arm Ltd.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+associated documentation files (the "Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the
+following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial
+portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT
+LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO
+EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+USE OR OTHER DEALINGS IN THE SOFTWARE.
