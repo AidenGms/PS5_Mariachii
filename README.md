@@ -3,11 +3,19 @@
 </h1>
 
 <p align="center">
-  <strong>Open-source Switch 2 emulation for PlayStation 5 and PS5 Pro</strong><br>
+  <a href="#getting-started"><img src="docs/artwork/badges/platform.svg" alt="Platform — PS5 and PS5 Pro"></a>
+  <a href="docs/gpu-architecture.md"><img src="docs/artwork/badges/graphics.svg" alt="Graphics — Vulkan 1.3"></a>
+  <a href="docs/kernel-and-threading.md"><img src="docs/artwork/badges/emulation.svg" alt="High-level emulation (HLE)"></a>
+  <a href="LICENSE"><img src="docs/artwork/badges/license.svg" alt="License — GNU GPL v3"></a>
+</p>
+
+<p align="center">
+  <strong>Open-source Switch 2 emulation for PlayStation 5 and PS5&nbsp;Pro</strong><br>
   Created by <a href="https://github.com/mihawk-99">mihawk-99</a> &nbsp;·&nbsp; <a href="https://x.com/Mihawk9_9">@Mihawk9_9 on X</a>
 </p>
 
 <p align="center">
+  <a href="docs/releases/alpha-1.md">Alpha 1 notes</a> &nbsp;·&nbsp;
   <a href="#architecture">Architecture</a> &nbsp;·&nbsp;
   <a href="#compatibility">Compatibility</a> &nbsp;·&nbsp;
   <a href="#getting-started">Getting started</a> &nbsp;·&nbsp;
@@ -26,13 +34,13 @@
 - **Use only software you’re legally authorized to run.** Mariachii supports unencrypted software, including `.nro` homebrew and unencrypted `.nup` packages.
 - **No commercial games or guest system files are bundled.** Mariachii uses high-level emulation (HLE) to provide the system services that software calls. You don’t need a guest console firmware dump, guest BIOS or game decryption keys.
 - **No game decryption.** Mariachii does not import game decryption keys, decrypt encrypted game packages or provide tools to bypass their copy protection.
-- **Keep unauthorized copies and links out of this project.** Don’t request or share proprietary games, firmware, keys or instructions for bypassing access controls in issues, pull requests or discussions.
+- **Keep unauthorized copies and links out of this project.** Don’t request or share proprietary games, firmware, keys or instructions for bypassing access controls anywhere in this project.
 
 ---
 
-Mariachii is **built from the ground up for PS5 and PS5 Pro**. It runs unencrypted Switch 2 software directly on the console, with DualSense controls, audio and per-game saves. Once installed, you can play offline.
+Mariachii is an independent NX2 emulator **built from the ground up for PS5 and PS5 Pro**. It runs unencrypted Switch 2 software directly on the console, with DualSense controls, audio and per-game saves. Once installed, you can play offline.
 
-**Mariachii is not a fork of Lichii.** It has its own CPU translator, kernel, memory manager and parallel renderer. It builds on open-source work by Lichii, Eden and other contributors, including the shader compiler, texture helpers and parts of the graphics command definitions. See the [component credits](NOTICE.md).
+**Mariachii is not a fork of Lichii, Yuzu or any Yuzu-derived project.** It has its own CPU translator, kernel, memory manager and parallel renderer. It builds on open-source work by Lichii, Eden and other contributors, including the shader compiler, texture helpers and parts of the graphics command definitions. See the [component credits](NOTICE.md).
 
 ## Architecture
 
@@ -68,7 +76,7 @@ You’ll need a PS5 or PS5 Pro configured to run homebrew and unencrypted softwa
 
 - **Mariachii GameDB.** The library reads each game’s internal information and uses its application ID to look up missing titles. Choose from 20 languages under **Settings → Language**. Menus and available title translations follow your choice without changing the in-game language.
 - **DualSense.** Inspect the controller in 3D, test sticks and triggers, and remap buttons under **Settings → Controllers**. Remapping changes gameplay controls while menu navigation stays the same.
-- **Display.** Adjust VSync under **Graphics & Display** or enable the **Performance Overlay** to monitor frame rate during play.
+- **Display.** Adjust VSync under **Graphics & Display**. The **Performance Overlay** shows frame rate and live shader compilation in Full mode. You can simplify it or turn it off in Settings.
 
 ### Downloads and offline play
 
@@ -81,9 +89,9 @@ These services can see your IP address and which files you request. An image req
 
 ## Contributing
 
-Contributions are welcome. The [developer guide](docs/README.md) covers the architecture, test suite and performance measurements.
+Mariachii accepts contributions through [pull requests](https://github.com/mihawk-99/PS5_Mariachii/pulls) only. GitHub Issues are disabled.
 
-When [reporting a problem](https://github.com/mihawk-99/PS5_Mariachii/issues), include your console model, Mariachii version and the steps that reproduce it. For a slowdown, describe the area, camera movement and whether the issue returns on a second visit. Keep game files and private saves out of public reports.
+Describe what changed and how you tested it. For performance improvements, include your console model and before-and-after measurements. Keep game files and private saves out of pull requests. The [developer guide](docs/README.md) covers the architecture, test suite and performance measurements.
 
 ## License and third-party terms
 
