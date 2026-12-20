@@ -18,15 +18,15 @@ ctest --test-dir build-host --output-on-failure
 python3 -B tools/package_homebrew.py --check
 ```
 
-The build stages the complete title in `dist/PPSA99020/` and writes `dist/Mariachii-PS5.zip`. The [launcher guide](../ui/README.md#build-and-validation) describes which resources ship. The console reads the tile from `sce_sys/icon0.png`, the selection background from `sce_sys/pic0.dds` and the launch screen from `sce_sys/pic1.dds`. The packager refreshes all three from `platform/ps5/sce_sys/` even when the executable is unchanged.
+The build stages the complete title in `dist/PPSA99021/` and writes `dist/Mariachii-PS5.zip`. The [launcher guide](../ui/README.md#build-and-validation) describes which resources ship. The console reads the tile from `sce_sys/icon0.png`, the selection background from `sce_sys/pic0.dds` and the launch screen from `sce_sys/pic1.dds`. The packager refreshes all three from `platform/ps5/sce_sys/` even when the executable is unchanged.
 
-Run `bash ../PS5_Vulkan/tools/validate-assets.sh dist/PPSA99020/sce_sys` to check the 512 × 512 icon and both 3840 × 2160 BC7 images. When replacing artwork, pass `--always sce_sys/icon0.png --always sce_sys/pic0.dds --always sce_sys/pic1.dds` to the companion `deploy-title-folder.py` tool. Its default size check can miss artwork changes when the file size stays the same.
+Run `bash ../PS5_Vulkan/tools/validate-assets.sh dist/PPSA99021/sce_sys` to check the 512 × 512 icon and both 3840 × 2160 BC7 images. When replacing artwork, pass `--always sce_sys/icon0.png --always sce_sys/pic0.dds --always sce_sys/pic1.dds` to the companion `deploy-title-folder.py` tool. Its default size check can miss artwork changes when the file size stays the same.
 
 For a timed hardware run, set `PS5_HOST` to the idle console and run `./tools/run.sh my_run 135`. Logs go to `build/runs/my_run.log` and `build/runs/my_run.out`. If a capture was requested, use `python3 tools/pull_shots.py build/runs/my_run.log /tmp/mariachii_shots`. Keep captures out of Git.
 
 ## 1. Live TCP Debug Server (`:6546`) & `tools/debug_client.py`
 
-The standalone release build does not start this listener. In a developer build with Offline mode off, a lightweight POSIX TCP server (`gpu/debug_server.{h,cpp}`) runs inside `PPSA99020` on port **`6546`** at idle priority (`720`, pinned to background cores `0x0550`, `0%` CPU when idle). Use `tools/debug_client.py` from Linux while a title is running on PS5 Pro—no rebuild, reboot, or FTP flag upload needed.
+The standalone release build does not start this listener. In a developer build with Offline mode off, a lightweight POSIX TCP server (`gpu/debug_server.{h,cpp}`) runs inside `PPSA99021` on port **`6546`** at idle priority (`720`, pinned to background cores `0x0550`, `0%` CPU when idle). Use `tools/debug_client.py` from Linux while a title is running on PS5 Pro—no rebuild, reboot, or FTP flag upload needed.
 
 ```bash
 # Override console IP once via env var (default: 192.168.50.115)

@@ -38,7 +38,7 @@ export MARIACHII_RUN_DIR="$HOME/.local/state/mariachii/runs"
 R="$MARIACHII_RUN_DIR"; C="$HOME/.local/state/mariachii/captures"
 mkdir -p "$R" "$C"
 name="sample_$(date +%s)"
-sha256sum dist/PPSA99020/eboot.bin > "$R/$name.sha"
+sha256sum dist/PPSA99021/eboot.bin > "$R/$name.sha"
 python3 -u tools/debug_client.py motion --cycles 16 --route sweep > "$R/$name.motion"
 sleep 1
 python3 tools/debug_client.py timeline --out "$R/$name.bin"
@@ -135,7 +135,7 @@ python3 -u tools/debug_client.py motion --cycles 24 --route arcs > "$R/town.moti
 python3 tools/debug_client.py timeline --out "$R/town.bin"
 python3 tools/debug_client.py burst 16 --out "$R/town-burst"
 python3 tools/frame_metrics.py "$R/town.bin" --motion "$R/town.motion" --min-draws 4000 \
-  --build dist/PPSA99020/eboot.bin --workload C --scene 'Town direct load' \
+  --build dist/PPSA99021/eboot.bin --workload C --scene 'Town direct load' \
   --input 'motion --cycles 24 --route arcs' --json > "$R/town.json"
 python3 tools/compare_burst.py "$R/town-burst" --exclude 0 0 170 95
 ```
@@ -227,7 +227,7 @@ Reproduce after loading the same scene. Set `RUN` to an unused prefix in a priva
 ```bash
 python3 tools/debug_client.py motion --route arcs --cycles 16 > "$RUN.motion"
 python3 tools/debug_client.py timeline --out "$RUN.bin"
-python3 tools/frame_metrics.py "$RUN.bin" --motion "$RUN.motion" --build dist/PPSA99020/eboot.bin --workload C --scene 'Town direct load' --input 'movement and camera arcs' --json > "$RUN.json"
+python3 tools/frame_metrics.py "$RUN.bin" --motion "$RUN.motion" --build dist/PPSA99021/eboot.bin --workload C --scene 'Town direct load' --input 'movement and camera arcs' --json > "$RUN.json"
 python3 tools/gameplay_report.py "$RUN.json"
 python3 tools/debug_client.py burst 16 --out "$RUN-burst"
 python3 tools/compare_burst.py "$RUN-burst" --exclude 0 0 170 95

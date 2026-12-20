@@ -31,7 +31,7 @@ inline bool ReadAsset(const char* name, std::vector<uint8_t>& bytes) {
     return ReadBytes((std::string("ui/assets/") + name).c_str(), bytes);
 #else
     return ReadBytes((std::string("/app0/ui/") + name).c_str(), bytes) ||
-           ReadBytes((std::string("/data/homebrew/PPSA99020/ui/") + name).c_str(), bytes);
+           ReadBytes((std::string("/data/homebrew/PPSA99021/ui/") + name).c_str(), bytes);
 #endif
 }
 } // namespace mariachii::ui

@@ -66,7 +66,7 @@ Sustained 60 FPS remains a goal. Current priorities include loading textures on 
 
 You’ll need a PS5 or PS5 Pro configured to run homebrew and unencrypted software you’re authorized to use.
 
-1. **Install Mariachii.** Extract `Mariachii-PS5.zip` and copy the entire `PPSA99020` folder to `/data/homebrew/` on your console. To build the same version yourself, use the accompanying `Mariachii-Source.tar.gz` and [source build guide](docs/releasing.md).
+1. **Install Mariachii.** Extract `PPSA99021.zip` and copy the entire `PPSA99021` folder to `/data/homebrew/` on your console. To build the same version yourself, use the accompanying `Mariachii-Source.tar.gz` and [source build guide](docs/releasing.md).
 2. **Add your software.** Place unencrypted `.nup` packages (recommended) or `.nro` homebrew applications in `/data/mariachii/roms/` on the console or in `mariachii/roms/` at the root of a USB drive. Neither format requires separate system files.
 3. **Launch a title.** Open Mariachii from your homebrew launcher. If the library is empty, choose **Refresh library**. Select a title with **Cross**. The default shortcut to return to the library is **Touchpad + L1**.
 

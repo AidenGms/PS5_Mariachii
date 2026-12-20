@@ -2,7 +2,9 @@
 """Stage reviewed launcher and PS5 artwork and produce a reproducible homebrew ZIP."""
 import argparse
 import hashlib
+import json
 import os
+import re
 import sys
 import tempfile
 import zipfile
@@ -10,7 +12,7 @@ from pathlib import Path
 
 from gamedb_seed import ROOT, SEED, check
 
-TITLE = "PPSA99020"
+TITLE = "PPSA99021"
 ARCHIVE = ROOT / "dist/Mariachii-PS5.zip"
 # Explicit list, so a stray file in LICENSES cannot enter a public release.
 LICENSES = (
@@ -28,7 +30,7 @@ STATIC_UI = (
     "titles-latin.zst", "titles-cjk.zst", "titles-thai.zst",
 )
 RUNTIME = (
-    "eboot.bin", "sce_module/libc.prx", "sce_sys/param.json",
+    "eboot.bin", "sce_module/libc.prx",
     "ui/ca-bundle.crt", "ui/LICENSE-artwork-tools.txt",
 )
 # The PS5 reads these before Mariachii starts. Stage them even on builds
@@ -36,6 +38,7 @@ RUNTIME = (
 SOURCES = {
     "NOTICE.md": "NOTICE.md",
     **{f"LICENSES/{name}.txt": f"LICENSES/{name}.txt" for name in LICENSES},
+    "sce_sys/param.json": "platform/ps5/sce_sys/param.json",
     "sce_sys/icon0.png": "platform/ps5/sce_sys/icon0.png",
     "sce_sys/pic0.dds": "platform/ps5/sce_sys/pic0.dds",
     "sce_sys/pic1.dds": "platform/ps5/sce_sys/pic1.dds",
@@ -43,6 +46,16 @@ SOURCES = {
     **{"ui/" + name: "ui/assets/" + name for name in STATIC_UI},
 }
 MEMBERS = tuple(sorted((*RUNTIME, *SOURCES)))
+
+
+def check_title(data):
+    param = json.loads(data)
+    if not isinstance(param, dict) or param.get("titleId") != TITLE or \
+            param.get("contentId") != f"IV0000-{TITLE}_00-PS5MARIACHII0000":
+        raise ValueError(f"Expected the Mariachii title and content IDs for {TITLE}")
+    version = param.get("contentVersion")
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9]{2}\.[0-9]{3}\.[0-9]{3}", version):
+        raise ValueError("Expected a PS5 contentVersion in NN.NNN.NNN format")
 
 
 def read(root, relative):
@@ -54,6 +67,8 @@ def read(root, relative):
         raise ValueError(f"Empty release file {relative}")
     if relative == "ui/gamedb.cc0":
         check(data)
+    if relative == "sce_sys/param.json":
+        check_title(data)
     return data
 
 
@@ -111,8 +126,14 @@ def package(root, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", action="store_true", help="verify the existing archive without writing")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--check", action="store_true", help="verify the existing archive without writing")
+    modes.add_argument("--title-id", action="store_true", help="print the validated install folder name")
     args = parser.parse_args()
+    check_title(read(ROOT, SOURCES["sce_sys/param.json"]))
+    if args.title_id:
+        print(TITLE)
+        return
     root = ARCHIVE.parent / TITLE
     if args.check:
         verify(ARCHIVE, root)

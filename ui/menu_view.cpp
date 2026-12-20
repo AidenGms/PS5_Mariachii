@@ -1103,7 +1103,7 @@ void MenuPainter::LicensesPanel() {
     Text(960, 682, "PS5 Controller  ·  Taohid Animation", 24, ink, true, Center, 814);
     Text(960, 723, "CC BY 4.0  ·  ui/Controllers.txt", 20, muted, false, Center, 814);
     r.DrawRect(553, 779, 814, 1, 0, stroke);
-    Text(960, 831, "PPSA99020/NOTICE.md", 20, ink, true, Center, 814);
+    Text(960, 831, "PPSA99021/NOTICE.md", 20, ink, true, Center, 814);
 }
 
 void MenuPainter::MappingPanel() {

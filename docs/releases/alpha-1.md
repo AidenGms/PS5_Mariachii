@@ -4,7 +4,7 @@
 
 **PS5 · PS5 Pro** &nbsp; · &nbsp; [Releases](https://github.com/mihawk-99/PS5_Mariachii/releases) &nbsp; · &nbsp; [Build from source](../releasing.md)
 
-Welcome to **Mariachii Alpha 1**, the first public release of my independent, open-source NX2 (Switch 2) emulator for PS5 and PS5 Pro.
+Welcome to **Mariachii Alpha 1**, the first preview of my independent, open-source NX2 (Switch 2) emulator for PS5 and PS5 Pro.
 
 I built Mariachii from the ground up with its own CPU recompiler, kernel, memory manager and parallel Vulkan renderer. **High-level emulation (HLE)** lets Mariachii handle controller input, audio and saves without guest firmware, a BIOS or decryption keys.
 
@@ -22,7 +22,7 @@ The **Performance Overlay** starts in Full mode. Watch the **SHADERS** row to se
 
 ## First launch
 
-1. Extract `Mariachii-PS5.zip` and copy the entire `PPSA99020` folder to `/data/homebrew/` on a PS5 set up for homebrew.
+1. Extract `PPSA99021.zip` and copy the entire `PPSA99021` folder to `/data/homebrew/` on a PS5 set up for homebrew.
 2. Place your unencrypted `.nup` packages or `.nro` homebrew in `/data/mariachii/roms/` or in `mariachii/roms/` at the root of a USB drive.
 3. Launch Mariachii, choose a title and press **Cross**. Use **Touchpad + L1** to return Home.
 

@@ -6,7 +6,7 @@ Files marked `SPDX-License-Identifier: MIT` carry the [MIT notice](LICENSES/MIT.
 
 ## Source and relinking
 
-For a distributed PS5 build, obtain the matching **Mariachii-Source.tar.gz** alongside **Mariachii-PS5.zip** from the same distributor, free of charge. Compare the pair against the distributor’s `SHA256SUMS`. The source package includes build instructions in `docs/releasing.md`. From About Mariachii, press Square for Licenses. Keep the matching source available when redistributing binaries.
+For a distributed PS5 build, obtain the matching **Mariachii-Source.tar.gz** alongside **PPSA99021.zip** from the same distributor, free of charge. Compare the pair against the distributor’s `SHA256SUMS`. The source package includes build instructions in `docs/releasing.md`. From About Mariachii, press Square for Licenses. Keep the matching source available when redistributing binaries.
 
 **Mariachii uses code from [FFmpeg](https://ffmpeg.org/), licensed under the [GNU LGPL version 2.1 or later](LICENSES/LGPL-2.1.txt).** The standalone build statically links libavcodec, libavutil and libswscale from FFmpeg 9.0.2, together with [dav1d](LICENSES/dav1d.txt) 1.5.4. It uses the LGPL configuration with GPL, version 3 and nonfree options disabled. You can modify the libraries and relink Mariachii. You may reverse engineer the linked work to debug those changes.
 

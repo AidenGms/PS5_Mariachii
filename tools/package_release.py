@@ -11,13 +11,14 @@ import subprocess
 import tarfile
 import tempfile
 
+from package_homebrew import ARCHIVE, TITLE
 from package_source import TOP
 
 # Review the source path and binary notices when the linker starts using a new library.
 LIBRARIES = set("""avcodec avutil bz2 c++ c++abi clang_rt.builtins-x86_64 curl dav1d expat
 fmt freetype mbedcrypto mbedtls mbedx509 minizip opus png16 ps5platform shader_recompiler
 sirit swscale unwind vulkan_radeon.ps5 zstd""".split())
-BINARY = "Mariachii-PS5.zip"
+BINARY = f"{TITLE}.zip"
 SOURCE = "Mariachii-Source.tar.gz"
 
 
@@ -42,7 +43,7 @@ def check_public_build(root):
     symbols = subprocess.check_output(["llvm-nm", "-C", binary])
     if b"DebugServer::Start(" in symbols:
         raise ValueError("The developer listener is still linked")
-    stamp = (root / "dist/PPSA99020/.mariachii_sha").read_text().strip()
+    stamp = (root / "dist" / TITLE / ".mariachii_sha").read_text().strip()
     if stamp != hashlib.sha256(binary.read_bytes()).hexdigest():
         raise ValueError("The staged build does not match the public executable")
 
@@ -78,7 +79,7 @@ def package(source, dest, sdk_archive, jobs):
         run("python3", "-B", "tools/package_homebrew.py", "--check")
         check_public_build(root)
         run("sha256sum", "--check", "--quiet", "SOURCE.sha256")
-        shutil.copyfile(root / "dist" / BINARY, pair / BINARY)
+        shutil.copyfile(root / "dist" / ARCHIVE.name, pair / BINARY)
         sums = subprocess.check_output(["sha256sum", BINARY, SOURCE], cwd=pair)
         (pair / "SHA256SUMS").write_bytes(sums)
         subprocess.run(["sha256sum", "--check", "SHA256SUMS"], cwd=pair, check=True)

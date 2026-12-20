@@ -33,7 +33,7 @@ Build and deploy from the worktree with `PS5_PGO=off` for fast iteration:
 cd /tmp/bisect_work/wt
 PS5_PGO=off ./tools/build.sh
 PS5_HOST=192.168.50.115 python3 /home/cachyos/Desktop/PS5_Homebrews/PS5_Vulkan/tools/deploy-title-folder.py \
-    --always eboot.bin dist/PPSA99020
+    --always eboot.bin dist/PPSA99021
 ```
 
 When finished, always clean up both the worktree and `/tmp/bisect_work`:

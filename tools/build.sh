@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+title_id=$(python3 -B "$root/tools/package_homebrew.py" --title-id)
+app="$root/dist/$title_id"
 
 libs="$root/.."
 public_build=${MARIACHII_PUBLIC_BUILD:-0}
@@ -82,27 +84,23 @@ cmake -S "$root" -B "$BUILD_DIR" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     "${PGO_CMAKE_ARGS[@]}"
 
-before_bin=$(sha256sum "$root/dist/PPSA99020/eboot.bin" 2>/dev/null | awk '{print $1}' || true)
+before_bin=$(sha256sum "$app/eboot.bin" 2>/dev/null | awk '{print $1}' || true)
 ninja -C "$BUILD_DIR" "$@"
-after_bin=$(sha256sum "$root/dist/PPSA99020/eboot.bin" 2>/dev/null | awk '{print $1}' || true)
+after_bin=$(sha256sum "$app/eboot.bin" 2>/dev/null | awk '{print $1}' || true)
 if [[ "$before_bin" == "$after_bin" && -f "$BUILD_DIR/bin/mariachii-ps5" ]]; then
     want_sha=$(sha256sum "$BUILD_DIR/bin/mariachii-ps5" | awk '{print $1}')
-    cur_sha=$(cat "$root/dist/PPSA99020/.mariachii_sha" 2>/dev/null || true)
+    cur_sha=$(cat "$app/.mariachii_sha" 2>/dev/null || true)
     if [[ "$want_sha" != "$cur_sha" ]]; then
         rm -f "$BUILD_DIR/bin/mariachii-ps5"
         ninja -C "$BUILD_DIR" "$@"
     fi
 fi
 if [[ -f "$BUILD_DIR/bin/mariachii-ps5" ]]; then
-    sha256sum "$BUILD_DIR/bin/mariachii-ps5" | awk '{print $1}' > "$root/dist/PPSA99020/.mariachii_sha"
-fi
-if [[ -f "$root/platform/ps5/sce_sys/param.json" && -d "$root/dist/PPSA99020/sce_sys" ]]; then
-    cmp -s "$root/platform/ps5/sce_sys/param.json" "$root/dist/PPSA99020/sce_sys/param.json" || \
-        cp "$root/platform/ps5/sce_sys/param.json" "$root/dist/PPSA99020/sce_sys/param.json"
+    sha256sum "$BUILD_DIR/bin/mariachii-ps5" | awk '{print $1}' > "$app/.mariachii_sha"
 fi
 
 # Keep menu assets outside the executable. They are loaded only by the launcher.
-app_ui="$root/dist/PPSA99020/ui"
+app_ui="$app/ui"
 mkdir -p "$app_ui"
 # The packager adds only reviewed resources and the immutable CC0 snapshot.
 cmp -s "$ca_bundle" "$app_ui/ca-bundle.crt" || cp "$ca_bundle" "$app_ui/ca-bundle.crt"

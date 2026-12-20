@@ -85,7 +85,7 @@ CMake builds in `build/ps5` (not `build/`). Always build through `./tools/build.
 cd /home/cachyos/Desktop/PS5_Homebrews/PS5_Mariachii
 ./tools/build.sh
 ```
-Output: `dist/PPSA99020/eboot.bin` (must compile with **0 warnings**).
+Output: `dist/PPSA99021/eboot.bin` (must compile with **0 warnings**).
 
 ### Running on PS5 Pro (`192.168.50.115`)
 ```bash

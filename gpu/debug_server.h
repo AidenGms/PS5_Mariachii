@@ -520,7 +520,7 @@ struct DebugControlState {
     }
 };
 
-// Lightweight POSIX TCP debug server running at idle priority (720) inside PPSA99020.
+// Lightweight POSIX TCP debug server running at idle priority (720) inside PPSA99021.
 // Supports instant live queries (status, screenshot, pass_dump, pass_draws, reject_shader,
 // runtime A/B flags, log_tail, and single-frame .mframe capture) with 0% CPU cost when idle.
 class DebugServer {

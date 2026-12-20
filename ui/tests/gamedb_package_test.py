@@ -1,4 +1,5 @@
 """Offline checks for release provenance and cache isolation."""
+import json
 import struct
 import sys
 import tempfile
@@ -9,6 +10,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 import gamedb_seed as seed
 import package_homebrew as release
+import package_release
 
 
 def label(owner, tag, text):
@@ -45,6 +47,25 @@ class GameDBPackaging(unittest.TestCase):
             self.assertIn(name, release.STATIC_UI)
             self.assertTrue((release.ROOT / "ui/assets" / name).is_file())
 
+    def test_ps5_release_identity(self):
+        self.assertEqual(release.TITLE, "PPSA99021")
+        self.assertEqual(package_release.BINARY, release.TITLE + ".zip")
+        source = (release.ROOT / release.SOURCES["sce_sys/param.json"]).read_bytes()
+        release.check_title(source)
+        meta = json.loads(source)
+        self.assertGreaterEqual(meta["contentVersion"], "01.000.001")
+        for key, value in (("contentId", "unrelated"), ("titleId", "PPSA00000"),
+                           ("contentVersion", "1.0.1"), ("contentVersion", None)):
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                release.check_title(json.dumps({**meta, key: value}))
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / release.TITLE
+            param = root / "sce_sys/param.json"
+            param.parent.mkdir(parents=True)
+            param.write_bytes(source.replace(meta["contentVersion"].encode(), b"00.000.000"))
+            release.stage(root)
+            self.assertEqual(param.read_bytes(), source)
+
     def test_ps5_icon_refresh_without_relink(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d) / release.TITLE
@@ -53,6 +74,7 @@ class GameDBPackaging(unittest.TestCase):
             src = (release.ROOT / "platform/ps5/sce_sys/icon0.png").read_bytes()
             self.assertEqual(src[:8], b"\x89PNG\r\n\x1a\n")
             self.assertEqual(struct.unpack_from(">II", src, 16), (512, 512))
+            self.assertLessEqual(len(src), 2 * 1024 * 1024)
             icon.write_bytes(bytes(len(src)))
             release.stage(root)
             self.assertEqual(icon.read_bytes(), src)

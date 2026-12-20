@@ -68,7 +68,7 @@ public:
         if (!curl_ || !pool_)
             platform::Log("ui_art: HTTPS init failed easy=%d multi=%d", curl_ != nullptr, pool_ != nullptr);
 #ifndef MARIACHII_HOST_BUILD
-        for (const char* path : {"/app0/ui/ca-bundle.crt", "/data/homebrew/PPSA99020/ui/ca-bundle.crt"}) {
+        for (const char* path : {"/app0/ui/ca-bundle.crt", "/data/homebrew/PPSA99021/ui/ca-bundle.crt"}) {
             if (FILE* file = std::fopen(path, "rb")) {
                 std::fclose(file);
                 certs_ = path;
