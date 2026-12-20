@@ -242,7 +242,7 @@ private:
     void ExecuteMacroSlow(uint32_t method, const uint32_t* params, size_t count, uint32_t subch,
                           uint64_t param1_gva, bool param1_indirect);
     void ExecuteMacroCall(uint32_t method, const uint32_t* params, size_t param_count, uint32_t subch = 0, uint64_t param1_gva = 0, bool param1_indirect = false);
-    void EnqueueComputeQmd(const uint32_t qmd[64]);
+    void EnqueueComputeQmd(const uint32_t qmd[64], bool force_barrier = false);
     void SignalComputeQmd(uint64_t qmd_addr, uint32_t arg);
     void EmitDrawPacket(uint32_t vertex_count, uint32_t instance_count, bool indexed = false, uint64_t indirect_gva = 0);
     void StartNewPass(bool clear_color, bool clear_depth = false);
@@ -645,6 +645,7 @@ private:
         gp.copy_bytes = static_cast<uint32_t>(len);
         inline_copy_data_.insert(inline_copy_data_.end(), bytes, bytes + len);
         gpu_copies_.push_back(gp);
+        MarkComputeBarrier(7u);
         return true;
     }
     Stage1FrameStats stats_{};
@@ -871,7 +872,15 @@ private:
         bool loaded = false;
         bool scheduled = false;
         bool completed = false;
+        bool waited_on_dep = false;
     };
+    bool compute_barrier_pending_ = true;
+    uint8_t compute_barrier_reason_ = 0u; // 0=frame/ch, 1=wfi, 2=inv_sh, 3=inv_tex, 4=sem, 5=puller, 6=draw/clr, 7=copy, 8=qmd_dep
+    uint32_t prof_csbar_cnt_[10]{};
+    void MarkComputeBarrier(uint8_t reason) {
+        if (!compute_barrier_pending_) compute_barrier_reason_ = reason;
+        compute_barrier_pending_ = true;
+    }
     QmdSchedEntry qmd_sched_[4096]{};
     uint32_t qmd_sched_used_ = 0;
     // In-order SetObject, Puller semaphores, MaxwellDMA (subch 4 / class 0xB5), and per-subchannel I2M uploads (0x60..0x6D)

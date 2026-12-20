@@ -8,7 +8,28 @@
 
 namespace mariachii::ui {
 
+namespace {
+struct ScopedPthreadLock {
+    pthread_mutex_t* m;
+    explicit ScopedPthreadLock(pthread_mutex_t* mu) : m(mu) { pthread_mutex_lock(m); }
+    ~ScopedPthreadLock() { pthread_mutex_unlock(m); }
+};
+} // namespace
+
+PerfOverlay::PerfOverlay() {
+    pthread_mutexattr_t ma;
+    pthread_mutexattr_init(&ma);
+    pthread_mutexattr_setprotocol(&ma, PTHREAD_PRIO_INHERIT);
+    pthread_mutex_init(&mtx_, &ma);
+    pthread_mutexattr_destroy(&ma);
+}
+
+PerfOverlay::~PerfOverlay() {
+    pthread_mutex_destroy(&mtx_);
+}
+
 void PerfOverlay::Configure(UiRenderer* renderer, const MariachiiConfig& cfg, const char* title_name) {
+    ScopedPthreadLock lk(&mtx_);
     renderer_ = renderer;
     mode_.store(static_cast<uint32_t>(cfg.overlay_mode), std::memory_order_release);
     pos_ = cfg.overlay_pos;
@@ -26,6 +47,20 @@ void PerfOverlay::Configure(UiRenderer* renderer, const MariachiiConfig& cfg, co
     shader_active_until_ns_ = 0;
     recent_shader_compiled_ = 0;
     recent_shader_ms_ = 0.0f;
+    fg_mode_.store(0u, std::memory_order_release);
+    fg_base_fps_x10_.store(0u, std::memory_order_release);
+    fg_output_fps_x10_.store(0u, std::memory_order_release);
+    fg_target_fps_.store(cfg.frame_gen_target_fps, std::memory_order_release);
+}
+
+void PerfOverlay::SetFrameGenStatus(FrameGenMode mode, float base_fps, float output_fps,
+                                    uint32_t target_fps) {
+    fg_mode_.store(static_cast<uint32_t>(mode), std::memory_order_release);
+    const uint32_t bx10 = static_cast<uint32_t>(std::clamp(base_fps, 0.0f, 999.9f) * 10.0f + 0.5f);
+    const uint32_t ox10 = static_cast<uint32_t>(std::clamp(output_fps, 0.0f, 999.9f) * 10.0f + 0.5f);
+    fg_base_fps_x10_.store(bx10, std::memory_order_release);
+    fg_output_fps_x10_.store(ox10, std::memory_order_release);
+    fg_target_fps_.store(target_fps, std::memory_order_release);
 }
 
 void PerfOverlay::CycleMode() {
@@ -36,6 +71,7 @@ void PerfOverlay::CycleMode() {
 }
 
 void PerfOverlay::PushFrameSample(const PerfFrameSample& s) {
+    ScopedPthreadLock lk(&mtx_);
     last_ = s;
     const float dt = std::clamp(s.frame_dt_ms, 1.0f, 100.0f);
     dt_history_[hist_head_] = dt;
@@ -69,6 +105,7 @@ void PerfOverlay::PushFrameSample(const PerfFrameSample& s) {
 
 void PerfOverlay::Render(VkCommandBuffer cb, VkImageView target_view,
                          uint32_t w, uint32_t h, uint32_t frame_slot) {
+    ScopedPthreadLock lk(&mtx_);
     const OverlayMode m = Mode();
     if (!renderer_ || !renderer_->IsReady() || m == OverlayMode::Off) return;
 
@@ -84,10 +121,21 @@ void PerfOverlay::Render(VkCommandBuffer cb, VkImageView target_view,
     const Color coral = Color::Hex(0xFF2E5B);
     const Color amber = Color::Hex(0xFF8A2B);
 
+    const auto fg_m = static_cast<FrameGenMode>(fg_mode_.load(std::memory_order_acquire));
+    const float fg_base_raw = static_cast<float>(fg_base_fps_x10_.load(std::memory_order_acquire)) * 0.1f;
+    const float fg_out_raw = static_cast<float>(fg_output_fps_x10_.load(std::memory_order_acquire)) * 0.1f;
+    const uint32_t fg_tgt = fg_target_fps_.load(std::memory_order_acquire);
+    const bool fg_active = (fg_m != FrameGenMode::Off);
+    const float base_fps = (fg_active && fg_base_raw > 1.0f) ? fg_base_raw : fps;
+    const float gen_fps = (fg_active && fg_out_raw > 1.0f) ? fg_out_raw : base_fps;
+    const char* fg_name = MariachiiConfig::FrameGenModeName(fg_m);
+    const Color fg_accent = (fg_m == FrameGenMode::Lsfg4) ? Color::Hex(0x4DABF7) : Color::Hex(0x38D9A9);
+    const Color fg_text = (fg_m == FrameGenMode::Lsfg4) ? Color::Hex(0x74C0FC) : Color::Hex(0x6CE5B8);
+
     // Panel dimensions per mode (1920x1080 virtual pixels)
-    float pw = 178.0f, ph = 52.0f;
-    if (m == OverlayMode::Compact) { pw = 372.0f; ph = 86.0f; }
-    else if (m == OverlayMode::Full) { pw = 468.0f; ph = 274.0f; }
+    float pw = fg_active ? 386.0f : 178.0f, ph = fg_active ? 54.0f : 52.0f;
+    if (m == OverlayMode::Compact) { pw = fg_active ? 470.0f : 372.0f; ph = fg_active ? 92.0f : 86.0f; }
+    else if (m == OverlayMode::Full) { pw = 468.0f; ph = fg_active ? 308.0f : 274.0f; }
 
     constexpr float kMargin = 28.0f;
     float px = kMargin;
@@ -104,29 +152,66 @@ void PerfOverlay::Render(VkCommandBuffer cb, VkImageView target_view,
     renderer_->DrawRect(px, py, pw, ph, 14.0f, panel_bg, border_c, 1.5f);
     renderer_->DrawGradientRect(px + 12.0f, py + 1.0f, pw - 24.0f, 3.0f, 1.5f, coral, amber, 1.0f);
 
+    auto draw_fg_badge = [&](float bx, float by, float bw, float bh, float font_px) {
+        renderer_->DrawRect(bx, by, bw, bh, 7.0f, fg_accent.WithAlpha(0.18f),
+                            fg_accent.WithAlpha(0.55f), 1.0f);
+        const float ty = by + (bh - font_px) * 0.5f - 1.0f;
+        renderer_->DrawText(bx + bw * 0.5f, ty, fg_name, font_px, fg_text, true, TextAlign::Center);
+    };
+
     char buf[128];
     if (m == OverlayMode::Minimal) {
-        // Status dot + bold FPS readout
-        renderer_->DrawRect(px + 16.0f, py + 20.0f, 12.0f, 12.0f, 6.0f, fps_col);
-        std::snprintf(buf, sizeof(buf), "%.1f", fps);
-        renderer_->DrawText(px + 38.0f, py + 9.0f, buf, 30.0f, fps_col, true);
-        renderer_->DrawText(px + 118.0f, py + 15.0f, "FPS", 18.0f, text_sub, true);
+        // Status dot + bold FPS readout (+ base -> generated FPS and engine badge when FrameGen is active)
+        renderer_->DrawRect(px + 16.0f, py + 21.0f, 12.0f, 12.0f, 6.0f, fps_col);
+        if (fg_active) {
+            std::snprintf(buf, sizeof(buf), "%.0f -> %.0f FPS", base_fps, gen_fps);
+            const float room = pw - 166.0f;
+            const float sz = 23.0f * std::min(1.0f, room / std::max(1.0f, renderer_->MeasureText(buf, 23.0f, true)));
+            renderer_->DrawText(px + 36.0f, py + 13.0f, buf, sz, fps_col, true);
+            draw_fg_badge(px + pw - 122.0f, py + 12.0f, 108.0f, 30.0f, 15.0f);
+        } else {
+            std::snprintf(buf, sizeof(buf), "%.1f", fps);
+            renderer_->DrawText(px + 38.0f, py + 9.0f, buf, 30.0f, fps_col, true);
+            renderer_->DrawText(px + 118.0f, py + 15.0f, "FPS", 18.0f, text_sub, true);
+        }
     } else if (m == OverlayMode::Compact) {
         renderer_->DrawRect(px + 16.0f, py + 19.0f, 10.0f, 10.0f, 5.0f, fps_col);
-        std::snprintf(buf, sizeof(buf), "%.1f FPS", fps);
-        renderer_->DrawText(px + 34.0f, py + 10.0f, buf, 26.0f, fps_col, true);
-        std::snprintf(buf, sizeof(buf), "%.2f ms", ema_dt_ms_);
-        renderer_->DrawText(px + pw - 18.0f, py + 12.0f, buf, 22.0f, text_hi, true, TextAlign::Right);
+        if (fg_active) {
+            std::snprintf(buf, sizeof(buf), "Base %.0f -> %.0f FPS", base_fps, gen_fps);
+            const float room = pw - 150.0f;
+            const float sz = 22.5f * std::min(1.0f, room / std::max(1.0f, renderer_->MeasureText(buf, 22.5f, true)));
+            renderer_->DrawText(px + 34.0f, py + 11.0f, buf, sz, fps_col, true);
+            std::snprintf(buf, sizeof(buf), "%.2f ms", ema_dt_ms_);
+            renderer_->DrawText(px + pw - 16.0f, py + 13.0f, buf, 20.0f, text_hi, true, TextAlign::Right);
 
-        std::snprintf(buf, sizeof(buf), "CPU %.1fms  |  GPU %.1fms  |  %u draws",
-                      ema_cpu_ms_, ema_gpu_ms_, last_.draws);
-        renderer_->DrawText(px + 16.0f, py + 50.0f, buf, 18.0f, text_sub, false);
+            draw_fg_badge(px + 16.0f, py + 50.0f, 104.0f, 26.0f, 14.0f);
+            std::snprintf(buf, sizeof(buf), "Tgt %u  |  CPU %.1fms  |  GPU %.1fms",
+                          fg_tgt, ema_cpu_ms_, ema_gpu_ms_);
+            const float r2 = pw - 144.0f;
+            const float s2 = 16.0f * std::min(1.0f, r2 / std::max(1.0f, renderer_->MeasureText(buf, 16.0f)));
+            renderer_->DrawText(px + 130.0f, py + 54.0f, buf, s2, text_sub, false);
+        } else {
+            std::snprintf(buf, sizeof(buf), "%.1f FPS", fps);
+            renderer_->DrawText(px + 34.0f, py + 10.0f, buf, 25.0f, fps_col, true);
+            std::snprintf(buf, sizeof(buf), "%.2f ms", ema_dt_ms_);
+            renderer_->DrawText(px + pw - 18.0f, py + 12.0f, buf, 22.0f, text_hi, true, TextAlign::Right);
+            std::snprintf(buf, sizeof(buf), "CPU %.1fms  |  GPU %.1fms  |  %u draws",
+                          ema_cpu_ms_, ema_gpu_ms_, last_.draws);
+            renderer_->DrawText(px + 16.0f, py + 50.0f, buf, 17.0f, text_sub, false);
+        }
     } else {
-        // Full HUD: Header + FPS + 120-frame live frame-time sparkline + CPU/GPU/VRAM breakdown
+        // Full HUD: Header + FPS + 120-frame live frame-time sparkline + CPU/GPU/VRAM/Shader/FrameGen breakdown
         renderer_->DrawRect(px + 16.0f, py + 20.0f, 10.0f, 10.0f, 5.0f, fps_col);
-        std::snprintf(buf, sizeof(buf), "%.1f", fps);
-        renderer_->DrawText(px + 34.0f, py + 9.0f, buf, 30.0f, fps_col, true);
-        renderer_->DrawText(px + 108.0f, py + 16.0f, "FPS", 17.0f, text_sub, true);
+        if (fg_active) {
+            std::snprintf(buf, sizeof(buf), "%.1f -> %.1f", base_fps, gen_fps);
+            const float w_num = renderer_->MeasureText(buf, 26.0f, true);
+            renderer_->DrawText(px + 34.0f, py + 11.0f, buf, 26.0f, fps_col, true);
+            renderer_->DrawText(px + 41.0f + w_num, py + 17.0f, "FPS", 16.0f, text_sub, true);
+        } else {
+            std::snprintf(buf, sizeof(buf), "%.1f", fps);
+            renderer_->DrawText(px + 34.0f, py + 9.0f, buf, 30.0f, fps_col, true);
+            renderer_->DrawText(px + 108.0f, py + 16.0f, "FPS", 17.0f, text_sub, true);
+        }
 
         std::snprintf(buf, sizeof(buf), "%.2f ms", ema_dt_ms_);
         renderer_->DrawText(px + pw - 18.0f, py + 13.0f, buf, 22.0f, text_hi, true, TextAlign::Right);
@@ -209,12 +294,23 @@ void PerfOverlay::Render(VkCommandBuffer cb, VkImageView target_view,
             renderer_->DrawText(px + 30.0f, py + 209.0f, buf, 16.0f * scale, shd_txt, compiling_now);
         }
 
-        renderer_->DrawRect(px + 16, py + 238, pw - 32, 1, 0, Color::Hex(0x282D3F, .8f));
-        renderer_->DrawText(px + 16, py + 245, "Mariachii", 13.5f, coral, true);
-        DrawXCredit(*renderer_, px + 98, py + 255, 13.5f, text_hi);
+        float foot_y = 238.0f;
+        if (fg_active) {
+            draw_fg_badge(px + 16.0f, py + 235.0f, 104.0f, 26.0f, 14.0f);
+            std::snprintf(buf, sizeof(buf), "Base %.1f  ->  FG %.1f FPS  (Tgt %u)",
+                          base_fps, gen_fps, fg_tgt);
+            const float room = pw - 146.0f;
+            const float scale = std::min(1.0f, room / std::max(1.0f, renderer_->MeasureText(buf, 16.0f, true)));
+            renderer_->DrawText(px + 130.0f, py + 239.0f, buf, 16.0f * scale, fg_text, true);
+            foot_y = 270.0f;
+        }
+
+        renderer_->DrawRect(px + 16, py + foot_y, pw - 32, 1, 0, Color::Hex(0x282D3F, .8f));
+        renderer_->DrawText(px + 16, py + foot_y + 7.0f, "Mariachii", 13.5f, coral, true);
+        DrawXCredit(*renderer_, px + 98, py + foot_y + 17.0f, 13.5f, text_hi);
         if (hotkey_ < 2) {
             std::snprintf(buf, sizeof(buf), "%s   %s", hotkey_ ? words.touchpad : "L3+R3", words.mode);
-            renderer_->DrawText(px + pw - 16, py + 245, buf, 13.5f, text_sub, false, TextAlign::Right, 224);
+            renderer_->DrawText(px + pw - 16, py + foot_y + 7.0f, buf, 13.5f, text_sub, false, TextAlign::Right, 224);
         }
     }
 

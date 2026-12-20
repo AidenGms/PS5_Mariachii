@@ -72,6 +72,9 @@ add_library(mariachii_host_core STATIC
     "${MARIACHII_ROOT}/gpu/tegra_swizzle.cpp"
     "${MARIACHII_ROOT}/gpu/image_registry.cpp"
     "${MARIACHII_ROOT}/gpu/mframe.cpp"
+    "${MARIACHII_ROOT}/gpu/framegen/adaptive_scheduler.cpp"
+    "${MARIACHII_ROOT}/gpu/framegen/lsfg4_loader.cpp"
+    "${MARIACHII_ROOT}/gpu/framegen/dxbc_to_spirv.cpp"
     "${MARIACHII_ROOT}/loader/npdm.cpp"
     "${MARIACHII_ROOT}/loader/nro_loader.cpp"
     "${MARIACHII_ROOT}/loader/pfs0_romfs.cpp"
@@ -134,6 +137,9 @@ add_executable(mariachii-replay
     "${MARIACHII_ROOT}/gpu/parallel_recorder_resolve.cpp"
     "${MARIACHII_ROOT}/gpu/parallel_recorder_draws.cpp"
     "${MARIACHII_ROOT}/gpu/parallel_recorder_frame.cpp"
+    "${MARIACHII_ROOT}/gpu/framegen/mihawkgen_engine.cpp"
+    "${MARIACHII_ROOT}/gpu/framegen/lsfg4_engine.cpp"
+    "${MARIACHII_ROOT}/gpu/framegen/framegen_manager.cpp"
     "${MARIACHII_ROOT}/shader/pipeline_cache.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/mariachii_replay.cpp"
 )
@@ -156,6 +162,8 @@ add_test(NAME mariachii_vk_image_history COMMAND mariachii-replay --history-self
 add_test(NAME mariachii_cpu_dirty_tex COMMAND mariachii-replay --cpu-dirty-tex-self-test)
 add_test(NAME mariachii_fence_ownership COMMAND mariachii-replay --fence-self-test)
 set_tests_properties(mariachii_fence_ownership PROPERTIES TIMEOUT 5)
+add_test(NAME mariachii_vk_framegen COMMAND mariachii-replay --framegen-vk-self-test)
+set_tests_properties(mariachii_vk_framegen PROPERTIES WORKING_DIRECTORY "${MARIACHII_ROOT}" TIMEOUT 30)
 
 # 5. Target (C): Headless Switch 2 (.nro) End-to-End A64Jit + Microkernel + IpcHle + Vulkan Runner
 add_executable(mariachii-run-nro
@@ -176,6 +184,9 @@ add_executable(mariachii-run-nro
     "${MARIACHII_ROOT}/gpu/parallel_recorder_resolve.cpp"
     "${MARIACHII_ROOT}/gpu/parallel_recorder_draws.cpp"
     "${MARIACHII_ROOT}/gpu/parallel_recorder_frame.cpp"
+    "${MARIACHII_ROOT}/gpu/framegen/mihawkgen_engine.cpp"
+    "${MARIACHII_ROOT}/gpu/framegen/lsfg4_engine.cpp"
+    "${MARIACHII_ROOT}/gpu/framegen/framegen_manager.cpp"
     "${MARIACHII_ROOT}/shader/pipeline_cache.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core_sched_test.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/multipad_test.cpp"
@@ -330,7 +341,8 @@ add_test(NAME mariachii_core_sched COMMAND mariachii-run-nro --core-sched-self-t
 set_tests_properties(mariachii_core_sched PROPERTIES TIMEOUT 15)
 add_test(NAME mariachii_multipad_8p COMMAND mariachii-run-nro --multipad-self-test)
 add_test(NAME mariachii_local_content_status COMMAND mariachii-run-nro --local-content-self-test)
-set_tests_properties(mariachii_multipad_8p mariachii_local_content_status PROPERTIES TIMEOUT 15)
+add_test(NAME mariachii_game_language COMMAND mariachii-run-nro --game-language-self-test)
+set_tests_properties(mariachii_multipad_8p mariachii_local_content_status mariachii_game_language PROPERTIES TIMEOUT 15)
 
 # Exercise the native menu and controller pipelines without a WSI surface.
 pkg_check_modules(MENU_OPUS REQUIRED IMPORTED_TARGET opus)

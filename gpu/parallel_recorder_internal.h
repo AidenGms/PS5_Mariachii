@@ -94,6 +94,20 @@ inline TexelBufferInfo DecodeTexelBufferTic(const uint32_t tic[8], uint8_t img_f
     if (vk_fmt == VK_FORMAT_UNDEFINED) {
         vk_fmt = MapImgFormatToVk(img_format);
     }
+    // Lichii SPIR-V always declares non-storage TextureBuffers (OpTypeImage Buffer Sampled=1)
+    // with Sampled Type = F32 and bitcasts integer loads to U32. Binding an integer VkFormat
+    // (e.g. R32_UINT) to an F32 OpTypeImage is Vulkan UB and corrupts loads on NVIDIA/strict GPUs.
+    if (!is_storage) {
+        switch (vk_fmt) {
+        case VK_FORMAT_R32_UINT:
+        case VK_FORMAT_R32_SINT: vk_fmt = VK_FORMAT_R32_SFLOAT; break;
+        case VK_FORMAT_R32G32_UINT:
+        case VK_FORMAT_R32G32_SINT: vk_fmt = VK_FORMAT_R32G32_SFLOAT; break;
+        case VK_FORMAT_R32G32B32A32_UINT:
+        case VK_FORMAT_R32G32B32A32_SINT: vk_fmt = VK_FORMAT_R32G32B32A32_SFLOAT; break;
+        default: break;
+        }
+    }
     const uint32_t bpp = VkFormatTexelBpp(vk_fmt);
     const uint64_t elems = (hdr_ver == 0u)
                                ? (static_cast<uint64_t>(((tic[3] & 0xFFFFu) << 16) | (tic[4] & 0xFFFFu)) + 1ull)

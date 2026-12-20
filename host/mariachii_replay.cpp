@@ -6,6 +6,7 @@
 #include "gpu/mframe.h"
 #include "replay_diagnostics.h"
 #include "cpu_dirty_tex_test.h"
+#include "framegen_vk_test.h"
 #include "replay_history_test.h"
 #include "replay_targets.h"
 #include <sys/wait.h>
@@ -1432,6 +1433,91 @@ int RunVkMultiFrameSelfTest(bool force_sw) {
                     std::printf("vk-self-test: RO->GW promotion split-brain unification PASS\n");
                 }
             }
+
+            // Frame J: >512 KiB (2.75 MiB) GPU-written scene buffer created over non-zero recycled guest RAM
+            // while kDirtyPageCpuBit is still set (stale dp_prev_ / frozen offscreen flush):
+            // 1. PreSyncActiveGpuWrittenSsbos must NOT clobber GPU-written unshadowed pages with stale RAM.
+            // 2. Sub-range RO alias (EnsureLargeShadowRangeSafe + SyncLargeShadowSubRange) must NOT clobber GPU data.
+            // 3. Subsequent genuine CPU write on that same 4 KiB page MUST still propagate to GPU cleanly.
+            // 4. Dormant >16 frames with an untouched dirty-page bit must NOT evict the live GPU buffer.
+            {
+                constexpr uint64_t kSceneVa = 0x3C00000ull;
+                constexpr uint32_t kSceneSz = 2752512u; // 0x2a0000 (4096 * 672 B)
+                constexpr uint32_t kPage100Off = 100u * 4096u;
+                std::vector<uint8_t> dp_storage(4u * cpu::kDirtyPageEntries, 0u);
+                uint8_t* dp_tables[4]{
+                    dp_storage.data() + 0u * cpu::kDirtyPageEntries,
+                    dp_storage.data() + 1u * cpu::kDirtyPageEntries,
+                    dp_storage.data() + 2u * cpu::kDirtyPageEntries,
+                    dp_storage.data() + 3u * cpu::kDirtyPageEntries,
+                };
+                // Fill guest RAM with non-zero stale recycled pattern (simulating freed buffer before GPUScene alloc).
+                for (uint32_t off = 0u; off < kSceneSz; off += 16u) {
+                    const uint32_t pat[4]{0x1f151c99u, off >> 4, 0xffffffffu, 0x00011c99u};
+                    std::memcpy(fastmem + kSceneVa + off, pat, 16u);
+                }
+                rec.SetDirtyPageRing(dp_tables);
+                rec.SetCurrentDirtyTableIndex(0u, /*scrub_retired=*/false);
+                // Mark dirty bit across entire buffer (pre-existing CPU writes in table 0).
+                cpu::MarkGuestDirtyPages(dp_tables[0], kSceneVa, kSceneSz);
+
+                const uint64_t scene_hva = rec.TestEnsureGwSsbo(
+                    fastmem, kSceneVa, kSceneSz, translate_va, nullptr, translate_span, true);
+                if (scene_hva == 0ull) {
+                    std::fprintf(stderr, "vk-self-test FAIL: LargeShadow scene alloc failed\n");
+                    ++errs;
+                } else {
+                    // Frame J0: GPU writes valid primitive word at unshadowed page 100 (+0x64000).
+                    constexpr uint32_t kGpuPrim = 0xCAFE0001u;
+                    std::vector<uint8_t> prim_bytes(4u);
+                    std::memcpy(prim_bytes.data(), &kGpuPrim, 4u);
+                    gpu::GpuCopyPacket cp_prim{};
+                    cp_prim.kind = gpu::GpuCopyKind::InlineBufferWrite;
+                    cp_prim.before_pass_index = 0u;
+                    cp_prim.src_va = 0u;
+                    cp_prim.dst_va = kSceneVa + kPage100Off;
+                    cp_prim.copy_bytes = 4u;
+                    run_ssbo_frame(0u, {cp_prim}, &prim_bytes);
+
+                    // Frame J1: Same frozen dirty table 0 (simulating offscreen flush) + Frame J2 rotated table 1
+                    // (dp_prev_ = table 0 still dirty!). PreSync MUST keep kGpuPrim intact!
+                    rec.SetCurrentDirtyTableIndex(0u, /*scrub_retired=*/false);
+                    run_ssbo_frame(1u, {}, nullptr);
+                    rec.SetCurrentDirtyTableIndex(1u, /*scrub_retired=*/true);
+                    run_ssbo_frame(0u, {}, nullptr);
+                    const uint32_t after_presync = rec.TestReadSsboPoolU32(scene_hva + kPage100Off);
+
+                    // Bind RO sub-range covering page 100 -> EnsureLargeShadowRangeSafe + SyncLargeShadowSubRange
+                    // MUST NOT overwrite kGpuPrim with stale 0x1f151c99 from guest RAM!
+                    const uint64_t ro_sub_hva = rec.TestEnsureRoSsbo(
+                        fastmem, kSceneVa + kPage100Off, 4096u, translate_va, nullptr, translate_span, true);
+                    rec.SetCurrentDirtyTableIndex(2u, /*scrub_retired=*/true);
+                    run_ssbo_frame(1u, {}, nullptr);
+                    const uint32_t after_ro_sub = rec.TestReadSsboPoolU32(scene_hva + kPage100Off);
+
+                    // Now CPU genuinely modifies +0x64004 on page 100 -> MUST propagate while keeping +0x64000!
+                    constexpr uint32_t kNewCpu = 0xBEEF0002u;
+                    std::memcpy(fastmem + kSceneVa + kPage100Off + 4u, &kNewCpu, 4u);
+                    cpu::MarkGuestDirtyPages(dp_tables[3], kSceneVa + kPage100Off, 16u);
+                    rec.SetCurrentDirtyTableIndex(3u, /*scrub_retired=*/true);
+                    run_ssbo_frame(0u, {}, nullptr);
+                    const uint32_t after_cpu_gpu = rec.TestReadSsboPoolU32(scene_hva + kPage100Off);
+                    const uint32_t after_cpu_new = rec.TestReadSsboPoolU32(scene_hva + kPage100Off + 4u);
+
+                    if (ro_sub_hva != scene_hva + kPage100Off || after_presync != kGpuPrim ||
+                        after_ro_sub != kGpuPrim || after_cpu_gpu != kGpuPrim || after_cpu_new != kNewCpu) {
+                        std::fprintf(stderr,
+                                     "vk-self-test FAIL: LargeShadow stale-RAM guard presync=0x%08x ro_sub=0x%08x "
+                                     "after_gpu=0x%08x after_cpu=0x%08x (want 0x%08x / 0x%08x)\n",
+                                     after_presync, after_ro_sub, after_cpu_gpu, after_cpu_new, kGpuPrim, kNewCpu);
+                        ++errs;
+                    } else {
+                        std::printf("vk-self-test: >512 KiB LargeShadow stale-RAM & sub-range guard PASS\n");
+                    }
+                }
+                uint8_t* null_dp[4]{nullptr, nullptr, nullptr, nullptr};
+                rec.SetDirtyPageRing(null_dp);
+            }
         }
         rec.SetForceSsboBlockHash(false);
     }
@@ -2295,11 +2381,14 @@ int main(int argc, char** argv) {
     bool inspect_frame = false;
     std::vector<uint64_t> reject_vas;
     bool vk_self_test = false, history_self_test = false, cpu_dirty_tex_self_test = false;
+    bool framegen_vk_self_test = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--self-test") == 0) {
             return RunStage1SelfTest();
         } else if (std::strcmp(argv[i], "--vk-self-test") == 0) {
             vk_self_test = true;
+        } else if (std::strcmp(argv[i], "--framegen-vk-self-test") == 0) {
+            framegen_vk_self_test = true;
         } else if (std::strcmp(argv[i], "--history-self-test") == 0) {
             history_self_test = true;
         } else if (std::strcmp(argv[i], "--cpu-dirty-tex-self-test") == 0) {
@@ -2375,6 +2464,7 @@ int main(int argc, char** argv) {
     }
     if (cpu_dirty_tex_self_test) return replay::RunCpuDirtyTexSelfTest(sw_llvmpipe);
     if (history_self_test) return replay::RunHistorySelfTest(sw_llvmpipe);
+    if (framegen_vk_self_test) return replay::RunFrameGenVkSelfTest(sw_llvmpipe);
     if (vk_self_test) {
         return RunVkMultiFrameSelfTest(sw_llvmpipe);
     }
@@ -2505,7 +2595,7 @@ int main(int argc, char** argv) {
             js.clear();
             for (uint32_t k = 0; k < pb.draw_count; ++k) {
                 const uint32_t cdi = pb.first_draw + k;
-                if (cdi < mf.draws.size() && mf.draws[cdi].fs_gpu_va == inspect_fs_va) {
+                if (cdi < mf.draws.size() && (inspect_fs_va == 1ull || mf.draws[cdi].fs_gpu_va == inspect_fs_va)) {
                     js.push_back(k);
                 }
             }
@@ -2516,8 +2606,9 @@ int main(int argc, char** argv) {
             const auto& d = mf.draws[di];
             const auto& dr = mf.draw_res[di];
             const auto& st = dr.State();
-            std::printf("  d[%u] di=%u topo=%u vc=%u ic=%u fv=%u idx=%u(fmt=0x%x,first=%u,va=0x%llx) bv=%d bias=%d df=0x%x\n",
-                        j, di, d.topology, d.vertex_count, d.instance_count, d.first_vertex,
+            std::printf("  d[%u] di=%u vs=0x%llx fs=0x%llx topo=%u vc=%u ic=%u fv=%u idx=%u(fmt=0x%x,first=%u,va=0x%llx) bv=%d bias=%d df=0x%x\n",
+                        j, di, (unsigned long long)d.vs_gpu_va, (unsigned long long)d.fs_gpu_va,
+                        d.topology, d.vertex_count, d.instance_count, d.first_vertex,
                         dr.indexed ? 1u : 0u, dr.ib_format, dr.ib_first, (unsigned long long)dr.ib_gpu_va,
                         dr.base_vertex, dr.vb_vertex_bias, d.draw_flags);
             std::printf("    vp=(%.1f,%.1f,%.1f,%.1f z=%.2f..%.2f) sc=(%d,%d,%u,%u) cmask=0x%08x st=0x%x bl0=0x%x\n",
@@ -2534,6 +2625,22 @@ int main(int argc, char** argv) {
                 }
             }
             std::printf("\n");
+            if (dr.vb_gpu_va[1] >= 0x100000ull) {
+                uint64_t s1 = 0;
+                const uint64_t c1 = gmmu.TranslateSpan(dr.vb_gpu_va[1], &s1);
+                uint32_t v1_ram = 0xDEADBEEFu, v1_sl = 0xDEADBEEFu;
+                if (c1 >= 0x100000ull && c1 + 4ull < kArenaSize) std::memcpy(&v1_ram, fastmem + c1, 4);
+                for (const auto& sl : mf.vertex_slices) {
+                    if (dr.host_vb_off[1] != UINT64_MAX && dr.host_vb_off[1] >= sl.gpu_va &&
+                        dr.host_vb_off[1] - sl.gpu_va + 4ull <= sl.data.size()) {
+                        std::memcpy(&v1_sl, sl.data.data() + (dr.host_vb_off[1] - sl.gpu_va), 4);
+                        break;
+                    }
+                }
+                std::printf("    vb1_val: gva=0x%llx ram=0x%08x(%u) vslice=0x%08x(%u) host_off=0x%llx\n",
+                            (unsigned long long)dr.vb_gpu_va[1], v1_ram, v1_ram, v1_sl, v1_sl,
+                            (unsigned long long)dr.host_vb_off[1]);
+            }
             if (dr.vb_gpu_va[0] >= 0x100000ull && st.vb_stride[0] > 0u) {
                 uint64_t vspan = 0;
                 const uint64_t vcpu = gmmu.TranslateSpan(dr.vb_gpu_va[0], &vspan);
@@ -2568,26 +2675,306 @@ int main(int argc, char** argv) {
                 }
             }
             // Also inspect captured vertex_slices if host_vb_off/host_ib_off exist
+            uint32_t ib_imx = 0u;
+            for (const auto& sl : mf.vertex_slices) {
+                if (dr.indexed && dr.host_ib_off != UINT64_MAX && dr.host_ib_off >= sl.gpu_va &&
+                    dr.host_ib_off - sl.gpu_va + 8ull <= sl.data.size()) {
+                    const size_t rel = static_cast<size_t>(dr.host_ib_off - sl.gpu_va);
+                    const size_t avail = sl.data.size() - rel;
+                    const uint8_t* ip = sl.data.data() + rel;
+                    uint32_t imn = UINT32_MAX, imx = 0;
+                    const uint32_t isz_v = (dr.ib_format == 2u) ? 4u : 2u;
+                    const uint32_t cnt = static_cast<uint32_t>(std::min<size_t>(d.vertex_count, avail / isz_v));
+                    for (uint32_t k = 0; k < cnt; ++k) {
+                        uint32_t iv = 0;
+                        if (isz_v == 2u) { uint16_t t; std::memcpy(&t, ip + k * 2u, 2); iv = t; }
+                        else std::memcpy(&iv, ip + k * 4u, 4);
+                        if (iv < imn) imn = iv;
+                        if (iv > imx) imx = iv;
+                    }
+                    ib_imx = imx;
+                    std::printf("    vslice ib(off=0x%llx,fmt=0x%x,avail=%zu,cnt=%u/%u): min=%u max=%u (need_vb=%uB)\n",
+                                (unsigned long long)dr.host_ib_off, dr.ib_format, avail, cnt, d.vertex_count,
+                                imn, imx, (imx + 1u) * st.vb_stride[0]);
+                    for (const auto& sp : mf.ssbo_patches) {
+                        if (dr.ib_gpu_va >= sp.gpu_va && dr.ib_gpu_va + 8u <= sp.gpu_va + sp.data.size()) {
+                            const size_t srel = static_cast<size_t>(dr.ib_gpu_va - sp.gpu_va);
+                            const size_t savail = sp.data.size() - srel;
+                            const uint8_t* sip = sp.data.data() + srel;
+                            uint32_t smn = UINT32_MAX, smx = 0, sdiff = 0;
+                            const uint32_t scnt = static_cast<uint32_t>(std::min<size_t>(cnt, savail / isz_v));
+                            for (uint32_t k = 0; k < scnt; ++k) {
+                                uint32_t siv = 0, viv = 0;
+                                if (isz_v == 2u) {
+                                    uint16_t t1, t2;
+                                    std::memcpy(&t1, sip + k * 2u, 2); siv = t1;
+                                    std::memcpy(&t2, ip + k * 2u, 2); viv = t2;
+                                } else {
+                                    std::memcpy(&siv, sip + k * 4u, 4);
+                                    std::memcpy(&viv, ip + k * 4u, 4);
+                                }
+                                if (siv < smn) smn = siv;
+                                if (siv > smx) smx = siv;
+                                if (siv != viv) ++sdiff;
+                            }
+                            std::printf("      !!! IB OVERLAPPED BY SSBO PATCH gva=0x%llx+0x%zx sz=%zu fl=0x%x: min=%u max=%u DIFF=%u/%u !!!\n",
+                                        (unsigned long long)sp.gpu_va, srel, sp.data.size(), sp.flags, smn, smx, sdiff, scnt);
+                        }
+                    }
+                }
+            }
             for (const auto& sl : mf.vertex_slices) {
                 if (dr.host_vb_off[0] != UINT64_MAX && dr.host_vb_off[0] >= sl.gpu_va &&
                     dr.host_vb_off[0] - sl.gpu_va + 48ull <= sl.data.size()) {
-                    const uint8_t* vp = sl.data.data() + (dr.host_vb_off[0] - sl.gpu_va);
-                    std::printf("    vslice vb0(off=0x%llx):", (unsigned long long)dr.host_vb_off[0]);
+                    const size_t rel = static_cast<size_t>(dr.host_vb_off[0] - sl.gpu_va);
+                    const size_t avail = sl.data.size() - rel;
+                    const uint8_t* vp = sl.data.data() + rel;
+                    std::printf("    vslice vb0(off=0x%llx,avail=%zu,sl_sz=%zu):",
+                                (unsigned long long)dr.host_vb_off[0], avail, sl.data.size());
                     for (uint32_t k = 0; k < 12u; ++k) {
                         float f = 0.f; std::memcpy(&f, vp + k * 4u, 4);
                         std::printf(" %.3f", f);
                     }
-                    std::printf("\n");
+                    float mn[3] = {1e30f, 1e30f, 1e30f}, mx[3] = {-1e30f, -1e30f, -1e30f};
+                    uint32_t nchk = static_cast<uint32_t>(std::min<size_t>(avail / 12u, ib_imx ? (ib_imx + 1u) : 20000u));
+                    uint32_t bad_v = UINT32_MAX, bad_cnt = 0;
+                    for (uint32_t v = 0; v < nchk; ++v) {
+                        float p[3]; std::memcpy(p, vp + v * 12u, 12);
+                        if (!(std::fabs(p[0]) < 1e6f && std::fabs(p[1]) < 1e6f && std::fabs(p[2]) < 1e6f)) {
+                            if (bad_v == UINT32_MAX) bad_v = v;
+                            ++bad_cnt;
+                        }
+                        for (int c = 0; c < 3; ++c) { if (p[c] < mn[c]) mn[c] = p[c]; if (p[c] > mx[c]) mx[c] = p[c]; }
+                    }
+                    std::printf(" | bbox(n=%u)=[%.1f..%.1f, %.1f..%.1f, %.1f..%.1f] bad=%u(first=%u@+0x%x)\n",
+                                nchk, mn[0], mx[0], mn[1], mx[1], mn[2], mx[2], bad_cnt, bad_v, bad_v == UINT32_MAX ? 0u : bad_v * 12u);
+                    // Print GMMU spans across vb0!
+                    uint64_t off_g = 0;
+                    uint32_t nsp = 0;
+                    while (off_g < static_cast<uint64_t>(nchk) * 12ull && nsp < 8u) {
+                        uint64_t sp = 0;
+                        const uint64_t scpu = gmmu.TranslateSpan(dr.vb_gpu_va[0] + off_g, &sp);
+                        std::printf("      gmmu_vb0[+0x%llx]: gva=0x%llx -> cpu=0x%llx span=0x%llx\n",
+                                    (unsigned long long)off_g, (unsigned long long)(dr.vb_gpu_va[0] + off_g),
+                                    (unsigned long long)scpu, (unsigned long long)sp);
+                        if (sp == 0) break;
+                        off_g += sp;
+                        ++nsp;
+                    }
                 }
-                if (dr.indexed && dr.host_ib_off != UINT64_MAX && dr.host_ib_off >= sl.gpu_va &&
-                    dr.host_ib_off - sl.gpu_va + 8ull <= sl.data.size()) {
-                    const uint8_t* ip = sl.data.data() + (dr.host_ib_off - sl.gpu_va);
-                    std::printf("    vslice ib(off=0x%llx,fmt=0x%x):", (unsigned long long)dr.host_ib_off, dr.ib_format);
-                    for (uint32_t k = 0; k < 4u; ++k) {
-                        uint16_t iv = 0; std::memcpy(&iv, ip + k * 2u, 2);
-                        std::printf(" %u", iv);
+            }
+            if (dr.host_vb_off[0] == UINT64_MAX && dr.vb_gpu_va[0] >= 0x100000ull) {
+                std::printf("    NOTE: host_vb_off[0] == UINT64_MAX!\n");
+            }
+            // Dump VS cb[2] and cb[3] raw hex + SSBO descriptors!
+            if (dr.cbufs) {
+                const uint64_t ubo_sb = mf.hdr.orig_ubo_base + mf.hdr.ubo_slot_start;
+                for (uint32_t cbs : {2u, 3u}) {
+                    if ((dr.cbufs->present_mask[0] & (1u << cbs)) == 0u) continue;
+                    const auto& ce3 = dr.cbufs->Entry(0, cbs);
+                    const uint8_t* u3 = nullptr;
+                    size_t u3_sz = 0;
+                    if ((dr.cbufs->valid_mask[0] & (1u << cbs)) && ce3.host_va >= ubo_sb &&
+                        ce3.host_va - ubo_sb < mf.ubo_slice.size()) {
+                        u3 = mf.ubo_slice.data() + (ce3.host_va - ubo_sb);
+                        u3_sz = mf.ubo_slice.size() - (ce3.host_va - ubo_sb);
+                    } else if ((dr.cbufs->guest_mask[0] & (1u << cbs)) && ce3.guest_va >= 0x100000ull) {
+                        uint64_t usp = 0;
+                        const uint64_t ucpu = gmmu.TranslateSpan(ce3.guest_va, &usp);
+                        if (ucpu >= 0x100000ull && usp >= 0x50u) { u3 = fastmem + ucpu; u3_sz = usp; }
+                    }
+                    if (!u3 || u3_sz < 0x50u) continue;
+                    std::printf("    vs_cb%u_hex(gva=0x%llx):", cbs, (unsigned long long)ce3.guest_va);
+                    for (uint32_t k = 0; k < 20u; ++k) {
+                        uint32_t w; std::memcpy(&w, u3 + k * 4u, 4);
+                        std::printf(" %08x", w);
                     }
                     std::printf("\n");
+                    for (uint32_t off : {0x10u, 0x18u, 0x20u, 0x28u, 0x30u, 0x38u}) {
+                        uint64_t sgva = 0; uint32_t ssz = 0;
+                        std::memcpy(&sgva, u3 + off, 8); std::memcpy(&ssz, u3 + off + 8, 4);
+                        if (sgva < 0x100000ull || sgva >= 0x10000000000ull) continue;
+                        int p_idx = -1;
+                        for (size_t pi = 0; pi < mf.ssbo_patches.size(); ++pi) {
+                            const auto& sp = mf.ssbo_patches[pi];
+                            if (sp.flags & gpu::kStorageCpuPatch) continue;
+                            if (sgva >= sp.gpu_va && sgva < sp.gpu_va + sp.data.size()) { p_idx = (int)pi; break; }
+                        }
+                        uint32_t nz_p = 0, nz_r = 0;
+                        uint32_t w0[4]{}, w_mid[4]{};
+                        if (p_idx >= 0) {
+                            const auto& sp = mf.ssbo_patches[p_idx];
+                            const size_t rel = (size_t)(sgva - sp.gpu_va);
+                            for (size_t k = rel; k + 4 <= sp.data.size() && k < rel + 65536; k += 4) {
+                                uint32_t v; std::memcpy(&v, sp.data.data() + k, 4); if (v) ++nz_p;
+                            }
+                            if (rel + 16 <= sp.data.size()) std::memcpy(w0, sp.data.data() + rel, 16);
+                            if (rel + 533 * 4 + 16 <= sp.data.size()) std::memcpy(w_mid, sp.data.data() + rel + 533 * 4, 16);
+                        }
+                        uint64_t rspan = 0; uint64_t rcpu = gmmu.TranslateSpan(sgva, &rspan);
+                        if (rcpu >= 0x100000ull && rcpu + 65536 < kArenaSize) {
+                            for (size_t k = 0; k < 65536 && k < rspan; k += 4) {
+                                uint32_t v; std::memcpy(&v, fastmem + rcpu + k, 4); if (v) ++nz_r;
+                            }
+                        }
+                        std::printf("    vs_cb%u+0x%02x: gva=0x%llx sz=%u patch=%d(fl=0x%x,psz=%zu,nz64k=%u) ram_nz64k=%u w0=[%08x %08x %08x %08x] w533=[%08x %08x %08x %08x]\n",
+                                    cbs, off, (unsigned long long)sgva, ssz, p_idx,
+                                    p_idx >= 0 ? mf.ssbo_patches[p_idx].flags : 0u,
+                                    p_idx >= 0 ? mf.ssbo_patches[p_idx].data.size() : size_t{0},
+                                    nz_p, nz_r, w0[0], w0[1], w0[2], w0[3], w_mid[0], w_mid[1], w_mid[2], w_mid[3]);
+                        if (off == 0x20u && p_idx >= 0 && (dr.cbufs->present_mask[0] & (1u << 5u))) {
+                            const auto& ce5 = dr.cbufs->Entry(0, 5);
+                            const uint8_t* u5 = nullptr; size_t u5_sz = 0;
+                            if ((dr.cbufs->valid_mask[0] & (1u << 5u)) && ce5.host_va >= ubo_sb && ce5.host_va - ubo_sb < mf.ubo_slice.size()) {
+                                u5 = mf.ubo_slice.data() + (ce5.host_va - ubo_sb); u5_sz = mf.ubo_slice.size() - (ce5.host_va - ubo_sb);
+                            } else if ((dr.cbufs->guest_mask[0] & (1u << 5u)) && ce5.guest_va >= 0x100000ull) {
+                                uint64_t sp5 = 0; const uint64_t c5p = gmmu.TranslateSpan(ce5.guest_va, &sp5);
+                                if (c5p >= 0x100000ull && sp5 >= 64u) { u5 = fastmem + c5p; u5_sz = sp5; }
+                            }
+                            std::printf("      [CB5] gva=0x%llx sz=%u valid=%u guest=%u host_va=0x%llx hex:",
+                                        (unsigned long long)ce5.guest_va, ce5.size,
+                                        (dr.cbufs->valid_mask[0] >> 5) & 1u, (dr.cbufs->guest_mask[0] >> 5) & 1u,
+                                        (unsigned long long)ce5.host_va);
+                            if (u5 && u5_sz >= 64u) {
+                                for (uint32_t k = 0; k < 16u; ++k) {
+                                    uint32_t w; std::memcpy(&w, u5 + k * 4u, 4);
+                                    std::printf(" %08x", w);
+                                }
+                            }
+                            std::printf("\n");
+                            for (size_t pi = 0; pi < mf.ssbo_patches.size(); ++pi) {
+                                const auto& sp5 = mf.ssbo_patches[pi];
+                                if (sp5.flags & gpu::kStorageCpuPatch) continue;
+                                if (ce5.guest_va >= sp5.gpu_va && ce5.guest_va < sp5.gpu_va + sp5.data.size()) {
+                                    std::printf("      [CB5 SSBO HIT] pi=%zu gva=0x%llx sz=%zu fl=0x%x\n",
+                                                pi, (unsigned long long)sp5.gpu_va, sp5.data.size(), sp5.flags);
+                                }
+                            }
+                            uint32_t soa_stride = 0;
+                            if (u5 && u5_sz >= 48u) std::memcpy(&soa_stride, u5 + 40u, 4);
+                            const auto& sp = mf.ssbo_patches[p_idx];
+                            const size_t rel = (size_t)(sgva - sp.gpu_va);
+                            std::printf("      [SOA] c5[10]=%u sp_sz=%zu rel=%zu\n", soa_stride, sp.data.size(), rel);
+                            if (soa_stride == 0u) soa_stride = 1024u;
+                            for (uint32_t iid : {0u, 264u, 279u}) {
+                                for (uint32_t pl = 0; pl < 4u; ++pl) {
+                                    const size_t bo = rel + static_cast<size_t>(iid + pl * soa_stride) * 16u;
+                                    if (bo + 16u <= sp.data.size()) {
+                                        uint32_t rw[4]; float rf[4];
+                                        std::memcpy(rw, sp.data.data() + bo, 16);
+                                        std::memcpy(rf, sp.data.data() + bo, 16);
+                                        std::printf("      [SOA iid=%u pl=%u @+0x%zx] hex=[%08x %08x %08x %08x] flt=[%.3f %.3f %.3f %.3f]\n",
+                                                    iid, pl, bo, rw[0], rw[1], rw[2], rw[3], rf[0], rf[1], rf[2], rf[3]);
+                                    }
+                                }
+                            }
+                        }
+                        if (off == 0x30u && p_idx >= 0) {
+                            const auto& sp2 = mf.ssbo_patches[p_idx];
+                            const size_t rel2 = (size_t)(sgva - sp2.gpu_va);
+                            // Also find ssbo0 and ssbo1 patches + c4 view matrix + c0[401] + vb1
+                            uint64_t g0 = 0, g1 = 0;
+                            std::memcpy(&g0, u3 + 0x10u, 8); std::memcpy(&g1, u3 + 0x20u, 8);
+                            const gpu::MframeData::SsboPatch* p0 = nullptr; const gpu::MframeData::SsboPatch* p1 = nullptr;
+                            for (const auto& sp : mf.ssbo_patches) {
+                                if (sp.flags & gpu::kStorageCpuPatch) continue;
+                                if (!p0 && g0 >= sp.gpu_va && g0 < sp.gpu_va + sp.data.size()) p0 = &sp;
+                                if (!p1 && g1 >= sp.gpu_va && g1 < sp.gpu_va + sp.data.size()) p1 = &sp;
+                            }
+                            auto get_cb = [&](uint32_t slot, const uint8_t** out_p, size_t* out_sz) {
+                                *out_p = nullptr; *out_sz = 0;
+                                if ((dr.cbufs->present_mask[0] & (1u << slot)) == 0u) return;
+                                const auto& ce = dr.cbufs->Entry(0, slot);
+                                if ((dr.cbufs->valid_mask[0] & (1u << slot)) && ce.host_va >= ubo_sb && ce.host_va - ubo_sb < mf.ubo_slice.size()) {
+                                    *out_p = mf.ubo_slice.data() + (ce.host_va - ubo_sb); *out_sz = mf.ubo_slice.size() - (ce.host_va - ubo_sb);
+                                } else if ((dr.cbufs->guest_mask[0] & (1u << slot)) && ce.guest_va >= 0x100000ull) {
+                                    uint64_t usp = 0; const uint64_t uc = gmmu.TranslateSpan(ce.guest_va, &usp);
+                                    if (uc >= 0x100000ull) { *out_p = fastmem + uc; *out_sz = usp; }
+                                }
+                            };
+                            const uint8_t *u0 = nullptr, *u4 = nullptr, *u5 = nullptr;
+                            size_t s0 = 0, s4 = 0, s5 = 0;
+                            get_cb(0, &u0, &s0); get_cb(4, &u4, &s4); get_cb(5, &u5, &s5);
+                            uint32_t c0_401 = 0, soa_str = 1024u, vb1_v = 0;
+                            if (u0 && s0 >= 402u * 4u) std::memcpy(&c0_401, u0 + 401u * 4u, 4);
+                            if (u5 && s5 >= 44u) std::memcpy(&soa_str, u5 + 40u, 4);
+                            for (const auto& sl : mf.vertex_slices) {
+                                if (dr.host_vb_off[1] != UINT64_MAX && dr.host_vb_off[1] >= sl.gpu_va &&
+                                    dr.host_vb_off[1] - sl.gpu_va + 4ull <= sl.data.size()) {
+                                    std::memcpy(&vb1_v, sl.data.data() + (dr.host_vb_off[1] - sl.gpu_va), 4); break;
+                                }
+                            }
+                            float pvt_hi[3]{}, pvt_lo[3]{}, vp_m[16]{};
+                            if (u4 && s4 >= 296u * 4u) {
+                                std::memcpy(vp_m, u4, 64);
+                                std::memcpy(pvt_hi, u4 + 288u * 4u, 12);
+                                std::memcpy(pvt_lo, u4 + 292u * 4u, 12);
+                            }
+                            std::printf("      [XFORM] vb1=%u c0[401]=%u soa=%u pvt_hi=(%.1f,%.1f,%.1f) pvt_lo=(%.1f,%.1f,%.1f)\n",
+                                        vb1_v, c0_401, soa_str, pvt_hi[0], pvt_hi[1], pvt_hi[2], pvt_lo[0], pvt_lo[1], pvt_lo[2]);
+                            if (j == 1u) {
+                                std::printf("      [PRIM_MAP sz=%zu]:\n", sp2.data.size());
+                                uint32_t np = static_cast<uint32_t>(sp2.data.size() / 672u);
+                                for (uint32_t pid = 0; pid < np; ++pid) {
+                                    const size_t bo = rel2 + static_cast<size_t>(pid) * 672u;
+                                    if (bo + 672u > sp2.data.size()) break;
+                                    uint32_t nz = 0;
+                                    for (size_t k = 0; k < 672u; k += 4u) {
+                                        uint32_t v; std::memcpy(&v, sp2.data.data() + bo + k, 4);
+                                        if (v) ++nz;
+                                    }
+                                    if (nz == 0u) {
+                                        std::printf("        ZERO pid=0x%x (off=0x%zx..0x%zx)\n", pid, bo, bo + 672u);
+                                    }
+                                }
+                                std::printf("      [PRIM_PAGES]:");
+                                for (size_t pg = 0; pg * 4096u < sp2.data.size(); ++pg) {
+                                    uint32_t nz = 0;
+                                    for (size_t k = pg * 4096u; k < std::min(sp2.data.size(), (pg + 1) * 4096u); k += 4u) {
+                                        uint32_t v; std::memcpy(&v, sp2.data.data() + k, 4);
+                                        if (v) ++nz;
+                                    }
+                                    if (nz == 0u) std::printf(" P%zu(0x%zx)=0", pg, pg * 4096u);
+                                }
+                                std::printf("\n");
+                            }
+                            for (uint32_t inst = 0; inst < d.instance_count && inst < 8u && p0 && p1; ++inst) {
+                                const uint32_t idx0 = vb1_v + c0_401 + inst;
+                                const size_t o0 = (size_t)(g0 - p0->gpu_va) + static_cast<size_t>(idx0) * 4u;
+                                if (o0 + 4u > p0->data.size()) continue;
+                                uint32_t raw_iid = 0; std::memcpy(&raw_iid, p0->data.data() + o0, 4);
+                                const uint32_t iid = raw_iid & 0xFFFFFFu;
+                                const size_t o1 = (size_t)(g1 - p1->gpu_va) + static_cast<size_t>(iid) * 16u;
+                                if (o1 + 16u > p1->data.size()) continue;
+                                uint32_t hdr0 = 0; std::memcpy(&hdr0, p1->data.data() + o1, 4);
+                                const uint32_t pid = hdr0 & 0xFFFFFu;
+                                float r0[4]{}, r1[4]{}, r2[4]{}, ppos[4]{};
+                                auto rd4 = [&](size_t pl, float out[4]) {
+                                    const size_t bo = (size_t)(g1 - p1->gpu_va) + static_cast<size_t>(iid + pl * soa_str) * 16u;
+                                    if (bo + 16u <= p1->data.size()) std::memcpy(out, p1->data.data() + bo, 16);
+                                };
+                                rd4(1, r0); rd4(2, r1); rd4(3, r2);
+                                const size_t po = rel2 + static_cast<size_t>(pid) * 672u + 16u;
+                                if (po + 16u <= sp2.data.size()) std::memcpy(ppos, sp2.data.data() + po, 16);
+                                const float tw[3] = {ppos[0] + pvt_hi[0] + pvt_lo[0] + r0[3],
+                                                     ppos[1] + pvt_hi[1] + pvt_lo[1] + r1[3],
+                                                     ppos[2] + pvt_hi[2] + pvt_lo[2] + r2[3]};
+                                float cp[4]{};
+                                for (int k = 0; k < 4; ++k)
+                                    cp[k] = tw[0] * vp_m[k] + tw[1] * vp_m[4 + k] + tw[2] * vp_m[8 + k] + vp_m[12 + k];
+                                std::printf("      [INST %u] idx0=%u raw=0x%08x iid=%u hdr=0x%08x pid=0x%x ppos=(%.1f,%.1f,%.1f) tw=(%.1f,%.1f,%.1f) ndc=(%.2f,%.2f,%.3f w=%.1f)\n",
+                                            inst, idx0, raw_iid, iid, hdr0, pid, ppos[0], ppos[1], ppos[2],
+                                            tw[0], tw[1], tw[2], cp[3] ? cp[0]/cp[3] : 0.f, cp[3] ? cp[1]/cp[3] : 0.f, cp[3] ? cp[2]/cp[3] : 0.f, cp[3]);
+                            }
+                        }
+                    }
+                }
+            }
+            for (const auto& b : mf.bindings) {
+                if (b.compute == 0u && b.index == di) {
+                    std::printf("    MFRAME_BINDING: b=%u type=%u gva=0x%llx key=0x%llx sz=%u fb=%u src=0x%llx\n",
+                                b.binding, b.type, (unsigned long long)b.gpu_va, (unsigned long long)b.key,
+                                b.size, b.fallback, (unsigned long long)b.source);
                 }
             }
             // Dump TICs referenced in FS tex_cb_slot (slot 2)
@@ -2596,28 +2983,42 @@ int main(int argc, char** argv) {
             const uint64_t tic_cpu = gmmu.TranslateSpan(dr.tic_pool_va, &tic_span);
             const uint64_t ubo_slice_base = mf.hdr.orig_ubo_base + mf.hdr.ubo_slot_start;
             if (dr.cbufs) {
+                for (uint32_t st = 0; st < 2u; ++st) {
                 for (uint32_t cbi = 0; cbi < 8u; ++cbi) {
-                    if ((dr.cbufs->present_mask[0] & (1u << cbi)) == 0u) continue;
-                    const auto& ce = dr.cbufs->Entry(0, cbi);
+                    if ((dr.cbufs->present_mask[st] & (1u << cbi)) == 0u) continue;
+                    const auto& ce = dr.cbufs->Entry(st, cbi);
                     const uint8_t* vp = nullptr;
                     size_t vsz = 0;
-                    if ((dr.cbufs->valid_mask[0] & (1u << cbi)) != 0u &&
+                    if ((dr.cbufs->valid_mask[st] & (1u << cbi)) != 0u &&
                         ce.host_va >= ubo_slice_base && ce.host_va - ubo_slice_base < mf.ubo_slice.size()) {
                         vp = mf.ubo_slice.data() + (ce.host_va - ubo_slice_base);
                         vsz = mf.ubo_slice.size() - (ce.host_va - ubo_slice_base);
-                    } else if ((dr.cbufs->guest_mask[0] & (1u << cbi)) != 0u && ce.guest_va >= 0x100000ull) {
+                    } else if ((dr.cbufs->guest_mask[st] & (1u << cbi)) != 0u && ce.guest_va >= 0x100000ull) {
                         uint64_t vsp = 0;
                         const uint64_t vcpu = gmmu.TranslateSpan(ce.guest_va, &vsp);
                         if (vcpu >= 0x100000ull && vsp >= 16u) { vp = fastmem + vcpu; vsz = vsp; }
                     }
                     if (vp && vsz >= 16u) {
-                        std::printf("    vs_cb[%u]:", cbi);
-                        for (uint32_t k = 0; k < 8u && (k + 1u) * 4u <= vsz; ++k) {
-                            float f = 0.f; std::memcpy(&f, vp + k * 4u, 4);
-                            std::printf(" %.4f", f);
+                        if (st == 1 && cbi == 4 && vsz >= 1200u * 4u) {
+                            const uint32_t idxs[] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,122,123,264,265,266,267,268,269,270,271,276,277,278,556,557,574,609,640,946,1021,1031,1182,1197,1199};
+                            std::printf("    fs_cb[4] all40:");
+                            for (uint32_t idx : idxs) {
+                                float f = 0.f; uint32_t u = 0;
+                                std::memcpy(&f, vp + idx * 4u, 4); std::memcpy(&u, vp + idx * 4u, 4);
+                                std::printf(" [%u]=%.4g(0x%x)", idx, f, u);
+                            }
+                            std::printf("\n");
+                        }
+                        const uint32_t nwords = (st == 1 && cbi == 5) ? 32u : 8u;
+                        std::printf("    %s_cb[%u]:", st == 0 ? "vs" : "fs", cbi);
+                        for (uint32_t k = 0; k < nwords && (k + 1u) * 4u <= vsz; ++k) {
+                            float f = 0.f; uint32_t u = 0; std::memcpy(&f, vp + k * 4u, 4); std::memcpy(&u, vp + k * 4u, 4);
+                            if (st == 1 && cbi == 5) std::printf(" %.3f(0x%x)", f, u);
+                            else std::printf(" %.4f", f);
                         }
                         std::printf("\n");
                     }
+                }
                 }
             }
             std::printf("    tic_pool=0x%llx(cpu=0x%llx) tslot=%u pm1=0x%x vm1=0x%x gm1=0x%x\n",
@@ -2625,24 +3026,27 @@ int main(int argc, char** argv) {
                         dr.cbufs ? dr.cbufs->present_mask[1] : 0u,
                         dr.cbufs ? dr.cbufs->valid_mask[1] : 0u,
                         dr.cbufs ? dr.cbufs->guest_mask[1] : 0u);
+            const uint32_t tslot_eff = (dr.cbufs && (dr.cbufs->present_mask[1] & (1u << tslot)) == 0u &&
+                                        (dr.cbufs->present_mask[1] & (1u << 3u)) != 0u) ? 3u : tslot;
             for (uint32_t st_i = 0u; st_i < 2u; ++st_i) {
-            if (dr.cbufs && (dr.cbufs->present_mask[st_i] & (1u << tslot)) != 0u && tic_cpu >= 0x100000ull) {
-                const auto& ce = dr.cbufs->Entry(st_i, tslot);
+            if (dr.cbufs && (dr.cbufs->present_mask[st_i] & (1u << tslot_eff)) != 0u && tic_cpu >= 0x100000ull) {
+                const auto& ce = dr.cbufs->Entry(st_i, tslot_eff);
                 const uint8_t* cptr = nullptr;
                 size_t csz = 0;
-                if ((dr.cbufs->valid_mask[st_i] & (1u << tslot)) != 0u &&
+                if ((dr.cbufs->valid_mask[st_i] & (1u << tslot_eff)) != 0u &&
                     ce.host_va >= ubo_slice_base &&
                     ce.host_va - ubo_slice_base < mf.ubo_slice.size()) {
                     cptr = mf.ubo_slice.data() + (ce.host_va - ubo_slice_base);
                     csz = mf.ubo_slice.size() - (ce.host_va - ubo_slice_base);
-                } else if ((dr.cbufs->guest_mask[st_i] & (1u << tslot)) != 0u && ce.guest_va >= 0x100000ull) {
+                } else if ((dr.cbufs->guest_mask[st_i] & (1u << tslot_eff)) != 0u && ce.guest_va >= 0x100000ull) {
                     uint64_t csp = 0;
                     const uint64_t ccpu = gmmu.TranslateSpan(ce.guest_va, &csp);
                     if (ccpu >= 0x100000ull && csp >= 64u) { cptr = fastmem + ccpu; csz = csp; }
                 }
                 if (cptr) {
-                    const uint32_t w_end = (st_i == 0u) ? 16u : 28u;
-                    for (uint32_t w = 8u; w < w_end && (w + 1u) * 4u <= csz; w += 2u) {
+                    const uint32_t w_start = (tslot_eff == 3u) ? 0u : 8u;
+                    const uint32_t w_end = (st_i == 0u) ? 16u : 32u;
+                    for (uint32_t w = w_start; w < w_end && (w + 1u) * 4u <= csz; w += 2u) {
                         uint32_t h = 0; std::memcpy(&h, cptr + w * 4u, 4);
                         const uint32_t tidx = h & 0xFFFFFu;
                         if (tidx == 0u || tidx >= 1048576u) continue;
@@ -2705,6 +3109,11 @@ int main(int argc, char** argv) {
                         const uint32_t norm = (tic[5] >> 31) & 1u;
                         std::printf("    cb[%u][%u]+0x%02x h=0x%08x tic=0x%x gva=0x%llx %ux%ux%u tt=%u norm=%u fmt=0x%02x ct=%u srgb=%u hv=%u bh=%u pitch=%u mips=%u swiz=0x%03x nz64k=%u hist=%d(vt=%u,%zuB,nz=%zu) rt=%d(k=%u,sl=%u,%ux%u,vkf=%u,f=%llu,luf=%llu,lrf=%llu,%zuB,nz=%zu)\n",
                                     st_i, tslot, w * 4u, h, tidx, (unsigned long long)tgva, tw, th, td, tt, norm, tf, ct, srgb, hv, bh, pitch, max_mip, sw, nz, hist_match, hist_vtype, hist_bytes, hist_nz, rt_hist, rt_kind, rt_slot, rt_w, rt_h, rt_fmt, (unsigned long long)rt_f, (unsigned long long)rt_luf, (unsigned long long)rt_lrf, rt_bytes, rt_nz);
+                        if (hist_match >= 0 && hist_bytes <= 16 && static_cast<size_t>(hist_match) < mf.textures.size() &&
+                            !mf.textures[hist_match].stripes.empty() && mf.textures[hist_match].stripes[0].data.size() >= 4) {
+                            const auto& td4 = mf.textures[hist_match].stripes[0].data;
+                            std::printf("      tex_bytes[0..3]=%02x %02x %02x %02x\n", td4[0], td4[1], td4[2], td4[3]);
+                        }
                     }
                 }
             }
@@ -2742,6 +3151,70 @@ int main(int argc, char** argv) {
                 }
             }
             std::printf("\n");
+            if (s == 3u && ptr && avail >= 8u && cp.tic_pool_va >= 0x100000ull) {
+                for (uint32_t off = 0; off + 8u <= std::min<size_t>(avail, 128u); off += 8u) {
+                    uint32_t h = 0; std::memcpy(&h, ptr + off, 4);
+                    const uint32_t tidx = h & 0xFFFFFu;
+                    if (tidx == 0u || tidx >= 1048576u) continue;
+                    uint64_t tsp = 0;
+                    const uint64_t tcpu = gmmu.TranslateSpan(cp.tic_pool_va + static_cast<uint64_t>(tidx) * 32ull, &tsp);
+                    if (tcpu < 0x100000ull || tcpu + 32u > kArenaSize) continue;
+                    uint32_t tic[8]{}; std::memcpy(tic, fastmem + tcpu, 32);
+                    const uint64_t tgva = (static_cast<uint64_t>(tic[2] & 0xFFFFu) << 32) | tic[1];
+                    const uint32_t hv = (tic[2] >> 21) & 7u;
+                    const uint32_t tf = tic[0] & 0x7Fu;
+                    const uint32_t ct = (tic[0] >> 7) & 7u;
+                    const uint32_t tt = (tic[4] >> 23) & 0xFu;
+                    const uint32_t elems_1d = (hv == 0u) ? (((tic[3] & 0xFFFFu) << 16) | (tic[4] & 0xFFFFu)) + 1u
+                                                         : (tic[4] & 0xFFFFu) + 1u;
+                    std::printf("    TIC c[3]+0x%02x h=0x%08x tidx=0x%x gva=0x%llx hv=%u tt=%u fmt=0x%02x ct=%u elems=%u raw=[%08x %08x %08x %08x %08x %08x %08x %08x]\n",
+                                off, h, tidx, (unsigned long long)tgva, hv, tt, tf, ct, elems_1d,
+                                tic[0], tic[1], tic[2], tic[3], tic[4], tic[5], tic[6], tic[7]);
+                    if (hv == 0u && tgva >= 0x100000ull) {
+                        uint64_t bsp = 0;
+                        const uint64_t bcpu = gmmu.TranslateSpan(tgva, &bsp);
+                        if (bcpu >= 0x100000ull && bsp >= 32u) {
+                            std::printf("      fastmem[0..7]:");
+                            for (uint32_t k = 0; k < 8u; ++k) {
+                                uint32_t u = 0; float f = 0.f;
+                                std::memcpy(&u, fastmem + bcpu + k * 4u, 4);
+                                std::memcpy(&f, fastmem + bcpu + k * 4u, 4);
+                                std::printf(" %08x(%.2f)", u, f);
+                            }
+                            std::printf("\n");
+                        }
+                        for (const auto& sp : mf.ssbo_patches) {
+                            if (tgva >= sp.gpu_va && tgva + 32u <= sp.gpu_va + sp.data.size()) {
+                                const size_t rel = static_cast<size_t>(tgva - sp.gpu_va);
+                                std::printf("      patch(0x%llx+0x%zx sz=%zu fl=0x%x)[0..7]:",
+                                            (unsigned long long)sp.gpu_va, rel, sp.data.size(), sp.flags);
+                                for (uint32_t k = 0; k < 8u; ++k) {
+                                    uint32_t u = 0; float f = 0.f;
+                                    std::memcpy(&u, sp.data.data() + rel + k * 4u, 4);
+                                    std::memcpy(&f, sp.data.data() + rel + k * 4u, 4);
+                                    std::printf(" %08x(%.2f)", u, f);
+                                }
+                                std::printf("\n");
+                                if (off == 0x08u || off == 0x28u) {
+                                    uint32_t v0 = 0;
+                                    if (cp.cbuf_gpu_va[4] >= ubo_slice_base && cp.cbuf_gpu_va[4] - ubo_slice_base + 4u <= mf.ubo_slice.size())
+                                        std::memcpy(&v0, mf.ubo_slice.data() + (cp.cbuf_gpu_va[4] - ubo_slice_base), 4);
+                                    const size_t vo = rel + static_cast<size_t>(v0) * 12u;
+                                    if (vo + 48u <= sp.data.size()) {
+                                        std::printf("      patch[v=%u..%u]:", v0, v0 + 3u);
+                                        for (uint32_t k = 0; k < 12u; ++k) {
+                                            float f = 0.f; std::memcpy(&f, sp.data.data() + vo + k * 4u, 4);
+                                            std::printf(" %.2f", f);
+                                        }
+                                        std::printf("\n");
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
         }
         for (const auto& sp : mf.ssbo_patches) {
             for (uint32_t off_c = 0x10; off_c <= 0xc0; off_c += 0x10) {
@@ -3167,8 +3640,234 @@ int main(int argc, char** argv) {
             controls.reject_count.store(n, std::memory_order_release);
         }
         if (use_controls) rec.SetDebugState(&controls);
+        if (const char* replay_test = std::getenv("MARIACHII_REPLAY_TEST")) {
+            if (std::strcmp(replay_test, "skip_cs0") == 0) {
+                for (auto& cp : mf.computes) {
+                    if (cp.before_pass_index == 0u) { cp.grid[0] = cp.grid[1] = cp.grid[2] = 0u; }
+                }
+            } else if (std::strncmp(replay_test, "skip_cs_lt=", 11) == 0) {
+                const size_t lim = std::strtoul(replay_test + 11, nullptr, 0);
+                for (size_t ci = 0; ci < mf.computes.size() && ci < lim; ++ci) {
+                    mf.computes[ci].grid[0] = mf.computes[ci].grid[1] = mf.computes[ci].grid[2] = 0u;
+                }
+            } else if (std::strncmp(replay_test, "skip_cs_ge=", 11) == 0) {
+                const size_t lo = std::strtoul(replay_test + 11, nullptr, 0);
+                for (size_t ci = lo; ci < mf.computes.size(); ++ci) {
+                    if (mf.computes[ci].before_pass_index == 0u) {
+                        mf.computes[ci].grid[0] = mf.computes[ci].grid[1] = mf.computes[ci].grid[2] = 0u;
+                    }
+                }
+            }
+            for (uint64_t gva : {0xae40a1a00ull, 0xae40c0000ull, 0xb34ad6300ull, 0xb84beb800ull}) {
+                uint64_t sp = 0;
+                const uint64_t cva = gmmu.TranslateSpan(gva, &sp);
+                uint32_t w[8]{};
+                if (cva >= 0x100000ull && cva + 32u <= kArenaSize) std::memcpy(w, fastmem + cva, 32);
+                uint32_t nz = 0;
+                if (cva >= 0x100000ull && cva + 4096u <= kArenaSize) {
+                    for (uint32_t k = 0; k < 1024u; ++k) {
+                        uint32_t v; std::memcpy(&v, fastmem + cva + k * 4u, 4);
+                        if (v) ++nz;
+                    }
+                }
+                std::printf("REPLAY_RAM gva=0x%llx cva=0x%llx sp=0x%llx nz4k=%u w=[%08x %08x %08x %08x %08x %08x %08x %08x]\n",
+                            (unsigned long long)gva, (unsigned long long)cva, (unsigned long long)sp, nz,
+                            w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+            }
+        }
+        if (const char* sdi = std::getenv("MARIACHII_SKIP_DI")) {
+            const uint32_t k = static_cast<uint32_t>(std::strtoul(sdi, nullptr, 0));
+            if (k < mf.draws.size()) mf.draws[k].vertex_count = 0;
+        }
+        if (const char* d313 = std::getenv("CHECK_DI313")) {
+            if (std::strcmp(d313, "fixall") == 0) {
+                for (size_t di = 0; di < mf.draws.size() && di < mf.draw_res.size(); ++di) {
+                    const auto& d = mf.draws[di];
+                    auto& dr = mf.draw_res[di];
+                    const auto& st = dr.State();
+                    if (!dr.has_vb_limits && dr.indexed && dr.indirect_gpu_va == 0 && d.vertex_count > 0 &&
+                        dr.host_ib_off != UINT64_MAX && !dr.ib_in_ssbo) {
+                        const uint32_t isz = (dr.ib_format == 2u) ? 4u : 2u;
+                        for (const auto& sl : mf.vertex_slices) {
+                            if (dr.host_ib_off >= sl.gpu_va &&
+                                dr.host_ib_off - sl.gpu_va + static_cast<uint64_t>(d.vertex_count) * isz <= sl.data.size()) {
+                                const uint8_t* ibp = sl.data.data() + (dr.host_ib_off - sl.gpu_va);
+                                uint32_t mx = 0;
+                                for (uint32_t k = 0; k < d.vertex_count; ++k) {
+                                    uint32_t idx = 0;
+                                    if (isz == 4u) std::memcpy(&idx, ibp + k * 4u, 4);
+                                    else { uint16_t u16 = 0; std::memcpy(&u16, ibp + k * 2u, 2); idx = u16; }
+                                    if (idx > mx) mx = idx;
+                                }
+                                const uint64_t bv = dr.base_vertex > 0 ? static_cast<uint64_t>(dr.base_vertex) : 0ull;
+                                const uint64_t mv = bv + static_cast<uint64_t>(mx) + 1ull;
+                                uint32_t vm = dr.vb_valid_mask & static_cast<uint16_t>(~st.vb_instanced_mask);
+                                while (vm != 0) {
+                                    const uint32_t s = static_cast<uint32_t>(__builtin_ctz(vm));
+                                    vm &= vm - 1u;
+                                    if (dr.vb_limit_bytes[s] == 0u && st.vb_stride[s] > 0u) {
+                                        dr.vb_limit_bytes[s] = static_cast<uint32_t>(mv * st.vb_stride[s]);
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else if (313u < mf.draws.size() && 313u < mf.draw_res.size()) {
+                auto& d = mf.draws[313];
+                auto& dr = mf.draw_res[313];
+                if (std::strcmp(d313, "inst0") == 0) {
+                    d.instance_count = 1u;
+                } else if (std::strcmp(d313, "inst1") == 0) {
+                    d.instance_count = 1u;
+                    d.first_instance = 1u;
+                } else if (std::strcmp(d313, "setlim") == 0) {
+                    dr.vb_limit_bytes[0] = 65484u;
+                } else if (std::strcmp(d313, "dump") == 0) {
+                    for (const auto& p : mf.ssbo_patches) {
+                        if (p.gpu_va <= 0xb56820000ull && p.gpu_va + p.data.size() >= 0xb567f0000ull) {
+                            std::printf("DI313_NEAR_PATCH gva=0x%llx end=0x%llx sz=%zu flags=0x%x\n",
+                                        (unsigned long long)p.gpu_va,
+                                        (unsigned long long)(p.gpu_va + p.data.size()),
+                                        p.data.size(), p.flags);
+                        }
+                    }
+                    for (const auto& sl : mf.vertex_slices) {
+                        if (dr.host_vb_off[0] >= sl.gpu_va && dr.host_vb_off[0] < sl.gpu_va + sl.data.size()) {
+                            const size_t off = dr.host_vb_off[0] - sl.gpu_va;
+                            if (FILE* f = std::fopen("/tmp/mariachii_replay_diag/fix3/di313_vb0.bin", "wb")) {
+                                std::fwrite(sl.data.data() + off, 1, sl.data.size() - off, f);
+                                std::fclose(f);
+                            }
+                            std::printf("DI313_DUMP vb0 slice_off=%zu rem=%zu sl_sz=%zu\n", off, sl.data.size() - off, sl.data.size());
+                        }
+                        if (dr.host_ib_off >= sl.gpu_va && dr.host_ib_off < sl.gpu_va + sl.data.size()) {
+                            const size_t off = dr.host_ib_off - sl.gpu_va;
+                            if (FILE* f = std::fopen("/tmp/mariachii_replay_diag/fix3/di313_ib.bin", "wb")) {
+                                std::fwrite(sl.data.data() + off, 1, sl.data.size() - off, f);
+                                std::fclose(f);
+                            }
+                            std::printf("DI313_DUMP ib slice_off=%zu rem=%zu sl_sz=%zu\n", off, sl.data.size() - off, sl.data.size());
+                        }
+                    }
+                    // Also dump the two SSBOs at vs_cb3+0x18 (0xb5d999100), +0x28 (0xad1b01e00), +0x38 (0xb61490000)
+                    for (const auto& p : mf.ssbo_patches) {
+                        if (p.gpu_va == 0xb5d999100ull || p.gpu_va == 0xad1b01e00ull || p.gpu_va == 0xb61490000ull) {
+                            char fn[256];
+                            std::snprintf(fn, sizeof(fn), "/tmp/mariachii_replay_diag/fix3/ssbo_%llx.bin", (unsigned long long)p.gpu_va);
+                            if (FILE* f = std::fopen(fn, "wb")) {
+                                std::fwrite(p.data.data(), 1, p.data.size(), f);
+                                std::fclose(f);
+                            }
+                            std::printf("DI313_DUMP ssbo 0x%llx sz=%zu\n", (unsigned long long)p.gpu_va, p.data.size());
+                        }
+                    }
+                }
+            }
+        }
         rec.ResolveDrawTextures(fastmem, mf.passes, mf.draws, mf.draw_res, translate_va, &gmmu,
                                 &mf.computes, translate_span, translate_span_ts, nullptr, &mf.gpu_copies);
+        if (std::getenv("CHECK_DI313")) {
+            for (size_t di = 0; di < mf.draws.size() && di < mf.draw_res.size(); ++di) {
+                const auto& d = mf.draws[di];
+                const auto& dr = mf.draw_res[di];
+                if ((dr.vb_in_ssbo_mask & 1u) != 0u) {
+                    std::printf("VB0_SSBO p=%u di=%zu vs=0x%llx fs=0x%llx vc=%u ic=%u idx=%d vb0=0x%llx str=%u lim=%u host=0x%llx\n",
+                                d.pass_index, di, (unsigned long long)d.vs_gpu_va, (unsigned long long)d.fs_gpu_va,
+                                d.vertex_count, d.instance_count, dr.indexed ? 1 : 0,
+                                (unsigned long long)dr.vb_gpu_va[0], dr.State().vb_stride[0],
+                                dr.vb_limit_bytes[0], (unsigned long long)dr.host_vb_off[0]);
+                }
+            }
+        }
+        if (std::getenv("CHECK_POST")) {
+            for (uint32_t di_chk : {706u, 707u, 759u}) {
+                if (di_chk < mf.draw_res.size()) {
+                    const auto& dr_c = mf.draw_res[di_chk];
+                    std::printf("POST_RESOLVE di=%u vb0=0x%llx lim0=%u vb_ssbo=0x%x host_vb0=0x%llx\n",
+                                di_chk, (unsigned long long)dr_c.vb_gpu_va[0], dr_c.vb_limit_bytes[0],
+                                dr_c.vb_in_ssbo_mask, (unsigned long long)dr_c.host_vb_off[0]);
+                }
+            }
+        }
+            if (const char* sc = std::getenv("STOP_AFTER_CS")) {
+                const size_t keep = static_cast<size_t>(std::strtoull(sc, nullptr, 0)) + 1u;
+                if (keep < mf.computes.size()) mf.computes.resize(keep);
+            }
+            if (std::getenv("DUMP_CS_DLSS")) {
+            auto probe_contig = [&](uint64_t gva, uint64_t max_b) -> uint64_t {
+                uint64_t got = 0;
+                while (got < max_b) {
+                    uint64_t c = 0;
+                    uint64_t cpu = translate_span(gva + got, &c, &gmmu);
+                    if (cpu < 0x100000ull || c == 0) break;
+                    got += c;
+                }
+                return got;
+            };
+            for (size_t ci = 42; ci <= 56 && ci < mf.computes.size(); ++ci) {
+                const auto& c = mf.computes[ci];
+                std::printf("DLSS_CS[%zu] bp=%u code=0x%llx grid=%ux%ux%u blk=%ux%ux%u pid=%u\n",
+                            ci, c.before_pass_index, (unsigned long long)c.code_va,
+                            c.grid[0], c.grid[1], c.grid[2], c.block[0], c.block[1], c.block[2], c.pipeline_id);
+                if (ci >= 44 && ci <= 55) {
+                    uint64_t cpu_va = c.guest_cbuf_va[0] ? translate_va(c.guest_cbuf_va[0], &gmmu) : 0ull;
+                    const uint32_t n0 = c.cbuf_size[0] / 4u;
+                    if (cpu_va && fastmem) {
+                        const uint32_t* w0 = reinterpret_cast<const uint32_t*>(fastmem + cpu_va);
+                        for (uint32_t wi = 84; wi + 1 < n0 && wi < 256u; wi += 2u) {
+                            uint64_t q = uint64_t(w0[wi]) | (uint64_t(w0[wi + 1]) << 32);
+                            if (q >= 0x800000000ull && q <= 0x9000000000ull) {
+                                uint64_t nxt = (wi + 3 < n0) ? (uint64_t(w0[wi + 2]) | (uint64_t(w0[wi + 3]) << 32)) : 0ull;
+                                uint64_t cg = probe_contig(q, 32ull << 20);
+                                std::printf("  PTR +0x%03x gva=0x%llx next_q=0x%llx contig=%llu\n",
+                                            wi * 4u, (unsigned long long)q, (unsigned long long)nxt, (unsigned long long)cg);
+                            }
+                        }
+                    }
+                }
+                if (ci == 42 || ci == 43 || ci == 56) {
+                    auto dump_tic = [&](const char* tag, uint32_t h) {
+                        uint32_t tic_idx = h & 0xFFFFFu;
+                        uint32_t tsc_idx = (h >> 20) & 0xFFFu;
+                        uint32_t tw[8]{}, sw[8]{};
+                        if (c.tic_pool_va) {
+                            uint64_t tc = translate_va(c.tic_pool_va + uint64_t(tic_idx) * 32u, &gmmu);
+                            if (tc) std::memcpy(tw, fastmem + tc, 32);
+                        }
+                        if (c.tsc_pool_va) {
+                            uint64_t sc = translate_va(c.tsc_pool_va + uint64_t(tsc_idx) * 32u, &gmmu);
+                            if (sc) std::memcpy(sw, fastmem + sc, 32);
+                        }
+                        std::printf("  IMG %-6s h=0x%08x(tic=0x%x,tsc=0x%x) tic=[%08x %08x %08x %08x %08x %08x %08x %08x] tsc=[%08x %08x %08x]\n",
+                                    tag, h, tic_idx, tsc_idx,
+                                    tw[0], tw[1], tw[2], tw[3], tw[4], tw[5], tw[6], tw[7], sw[0], sw[1], sw[2]);
+                    };
+                    if (ci == 43) {
+                        uint64_t cpu_va = translate_va(c.guest_cbuf_va[0], &gmmu);
+                        const uint32_t* w0 = reinterpret_cast<const uint32_t*>(fastmem + cpu_va);
+                        for (uint32_t wi = 130; wi <= 137; ++wi) {
+                            char tb[16]; std::snprintf(tb, sizeof(tb), "w%u", wi);
+                            dump_tic(tb, w0[wi]);
+                        }
+                    } else if (ci == 56) {
+                        uint64_t cpu_va = translate_va(c.guest_cbuf_va[0], &gmmu);
+                        const uint32_t* w0 = reinterpret_cast<const uint32_t*>(fastmem + cpu_va);
+                        for (uint32_t wi : {136u, 142u, 143u, 144u, 145u, 146u, 147u, 152u, 153u, 154u, 155u}) {
+                            char tb[16]; std::snprintf(tb, sizeof(tb), "w%u", wi);
+                            dump_tic(tb, w0[wi]);
+                        }
+                    }
+                }
+                for (size_t bi = 0; bi < 48u; ++bi) {
+                    if (c.bound_ssbo_va[bi] != 0) {
+                        std::printf("  SSBO b[%zu] hva=0x%llx sz=%u\n", bi,
+                                    (unsigned long long)c.bound_ssbo_va[bi], c.bound_ssbo_sz[bi]);
+                    }
+                }
+            }
+        }
         // If ResolveDrawTextures newly promoted a layered 3D volume target, re-resolve pipelines for
         // passes whose depth attachment format became VK_FORMAT_UNDEFINED on this first frame.
         for (size_t pi = 0; pi < mf.passes.size(); ++pi) {
@@ -3225,6 +3924,181 @@ int main(int argc, char** argv) {
         if (!ft.ok) { stable = false; break; }
         const uint64_t finish = platform::NowNs();
         if (compare_targets) stable &= targets.Check(rec.AllPassImages(), rec.ReadbackBytes(), i == 0);
+        if (const char* replay_test = std::getenv("MARIACHII_REPLAY_TEST"); replay_test && std::strstr(replay_test, "dump_ssbo")) {
+            vk.DeviceWaitIdle(vk.device);
+            gpu::MframeCaptureInput ci{};
+            rec.CollectCaptureInputs(ci);
+            auto dump_buf = [](const char* tag, uint64_t gva, const uint8_t* p, size_t sz, uint32_t off) {
+                if (!p || off + 32u > sz) return;
+                uint32_t w[8]{};
+                std::memcpy(w, p + off, 32);
+                uint32_t nz = 0;
+                const size_t nw = sz / 4u;
+                for (size_t k = 0; k < nw; ++k) {
+                    uint32_t v; std::memcpy(&v, p + k * 4u, 4);
+                    if (v) ++nz;
+                }
+                std::printf("REPLAY_%s gva=0x%llx+0x%x sz=%zu nz=%u/%zu w=[%08x %08x %08x %08x %08x %08x %08x %08x]\n",
+                            tag, (unsigned long long)gva, off, sz, nz, nw,
+                            w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+            };
+            const uint64_t watch[] = {0xb34ad6300ull, 0xb6894fe00ull, 0xb34ed2900ull, 0xb04300000ull,
+                                      0xb0434ab00ull, 0xb0435ff00ull, 0xb043cf000ull, 0xb043ed600ull,
+                                      0xb043fd600ull, 0xb0440d600ull, 0xb84beb800ull, 0xb85ad0000ull};
+            for (const auto& sp : mf.ssbo_patches) {
+                for (uint64_t wg : watch) {
+                    if (wg >= sp.gpu_va && wg < sp.gpu_va + sp.data.size()) {
+                        dump_buf("BEFORE", sp.gpu_va, sp.data.data(), sp.data.size(), static_cast<uint32_t>(wg - sp.gpu_va));
+                        if (sp.gpu_va == 0xb34ad6300ull) {
+                            dump_buf("BEFORE57", sp.gpu_va, sp.data.data(), sp.data.size(), 57u * 4u);
+                            dump_buf("BEFORE187", sp.gpu_va, sp.data.data(), sp.data.size(), 187u * 4u);
+                        }
+                    }
+                }
+            }
+            for (const auto& b : ci.buffers) {
+                if (b.flags & gpu::kStorageCpuPatch) continue;
+                for (uint64_t wg : watch) {
+                    if (wg >= b.gpu_va && wg < b.gpu_va + b.size) {
+                        dump_buf("AFTER", b.gpu_va, b.data, b.size, static_cast<uint32_t>(wg - b.gpu_va));
+                        if (b.gpu_va == 0xb34ad6300ull) {
+                            dump_buf("AFTER57", b.gpu_va, b.data, b.size, 57u * 4u);
+                            dump_buf("AFTER187", b.gpu_va, b.data, b.size, 187u * 4u);
+                        }
+                    }
+                }
+            }
+        }
+        if (std::getenv("DUMP_CS_DLSS")) {
+            auto f16_to_f_d = [](uint16_t h) -> float {
+                const uint32_t s = (h & 0x8000u) << 16;
+                const uint32_t e = (h >> 10) & 0x1Fu, m = h & 0x3FFu;
+                if (e == 0u) { float v = float(m) * (1.0f / (1 << 24)); return s ? -v : v; }
+                uint32_t bits = (e == 31u) ? (s | 0x7F800000u | (m << 13)) : (s | ((e + 112u) << 23) | (m << 13));
+                float f = 0.0f; std::memcpy(&f, &bits, 4); return f;
+            };
+            auto stats_f16 = [&](const char* name, uint64_t hva, uint32_t sz) {
+                if (!hva || sz < 4) return;
+                uint32_t nw = std::min<uint32_t>(sz / 4u, 1048576u);
+                uint32_t nz = 0, nan_c = 0, inf_c = 0;
+                float mn = 1e30f, mx = -1e30f;
+                double sum = 0.0;
+                float first8[8]{};
+                for (uint32_t w = 0; w < nw; ++w) {
+                    uint32_t u = rec.TestReadSsboPoolU32(hva + uint64_t(w) * 4u);
+                    for (int k = 0; k < 2; ++k) {
+                        uint16_t h = uint16_t((u >> (k * 16)) & 0xFFFFu);
+                        float v = f16_to_f_d(h);
+                        if (w * 2 + k < 8) first8[w * 2 + k] = v;
+                        if (h != 0 && h != 0x8000u) ++nz;
+                        if (std::isnan(v)) ++nan_c;
+                        else if (std::isinf(v)) ++inf_c;
+                        else {
+                            if (v < mn) mn = v;
+                            if (v > mx) mx = v;
+                            sum += v;
+                        }
+                    }
+                }
+                std::printf("SSBO_F16 %-18s hva=0x%llx sz=%u nz=%u/%u nan=%u inf=%u min=%.4g max=%.4g mean=%.4g f0..7=[%.3g,%.3g,%.3g,%.3g,%.3g,%.3g,%.3g,%.3g]\n",
+                            name, (unsigned long long)hva, sz, nz, nw * 2u, nan_c, inf_c, mn, mx,
+                            (nw * 2u > nan_c + inf_c) ? sum / double(nw * 2u - nan_c - inf_c) : 0.0,
+                            first8[0], first8[1], first8[2], first8[3], first8[4], first8[5], first8[6], first8[7]);
+            };
+            if (mf.computes.size() > 43) {
+                stats_f16("CS43_out(in)", mf.computes[43].bound_ssbo_va[1], mf.computes[43].bound_ssbo_sz[1]);
+                if (mf.computes.size() == 44) {
+                    if (FILE* fb = std::fopen("/tmp/mariachii_replay_diag/cs43_out.bin", "wb")) {
+                        const uint64_t hva = mf.computes[43].bound_ssbo_va[1];
+                        std::vector<uint32_t> tmp(1310720u / 4u);
+                        for (size_t wi = 0; wi < tmp.size(); ++wi) tmp[wi] = rec.TestReadSsboPoolU32(hva + wi * 4ull);
+                        std::fwrite(tmp.data(), 4, tmp.size(), fb);
+                        std::fclose(fb);
+                    }
+                }
+            }
+            if (mf.computes.size() == 46) {
+                auto dump_buf = [&](const char* fn, uint64_t hva, size_t nbytes) {
+                    if (!hva) return;
+                    if (FILE* fb = std::fopen(fn, "wb")) {
+                        std::vector<uint32_t> tmp(nbytes / 4u);
+                        for (size_t wi = 0; wi < tmp.size(); ++wi) tmp[wi] = rec.TestReadSsboPoolU32(hva + wi * 4ull);
+                        std::fwrite(tmp.data(), 4, tmp.size(), fb);
+                        std::fclose(fb);
+                    }
+                };
+                dump_buf("/tmp/mariachii_replay_diag/cs45_in.bin",  mf.computes[45].bound_ssbo_va[1], 163840);
+                dump_buf("/tmp/mariachii_replay_diag/cs45_w.bin",   mf.computes[45].bound_ssbo_va[2], 147456);
+                dump_buf("/tmp/mariachii_replay_diag/cs45_out3.bin",mf.computes[45].bound_ssbo_va[3], 327680);
+                dump_buf("/tmp/mariachii_replay_diag/cs45_out4.bin",mf.computes[45].bound_ssbo_va[4], 327680);
+                dump_buf("/tmp/mariachii_replay_diag/cs45_b.bin",   mf.computes[45].bound_ssbo_va[5], 4096);
+                std::printf("DUMPED CS45!\n");
+                {
+                    uint64_t ccpu = translate_va(mf.computes[45].code_va, &gmmu);
+                    if (ccpu && fastmem) {
+                        const uint32_t* cw = reinterpret_cast<const uint32_t*>(fastmem + ccpu);
+                        int n381 = 0;
+                        for (uint32_t ii = 0; ii < 4096; ++ii) {
+                            uint32_t w0 = cw[ii*4+0], w1 = cw[ii*4+1], w2 = cw[ii*4+2], w3 = cw[ii*4+3];
+                            uint32_t op = w0 & 0xfffu;
+                            if (op == 0x94d && w1 == 0 && w2 == 0) break; // EXIT? check
+                            if (op == 0x381 || op == 0x981 || op == 0xfae || op == 0x388 || op == 0x988) {
+                                uint32_t sz = (w2 >> 9) & 7u;
+                                uint32_t rd = (w0 >> 16) & 0xffu;
+                                uint32_t ra = (w0 >> 24) & 0xffu;
+                                uint32_t rb = (w1 >> 0) & 0xffu;
+                                uint32_t pred = (w0 >> 12) & 0xfu;
+                                std::printf("SASS[%4u] op=0x%03x pred=%u rd=R%u ra=R%u rb=R%u sz=%u w=[%08x %08x %08x %08x]\n",
+                                            ii, op, pred, rd, ra, rb, sz, w0, w1, w2, w3);
+                                if (++n381 > 120) break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (mf.computes.size() == 45) {
+                auto dump_buf = [&](const char* fn, uint64_t hva, size_t nbytes) {
+                    if (!hva) return;
+                    if (FILE* fb = std::fopen(fn, "wb")) {
+                        std::vector<uint32_t> tmp(nbytes / 4u);
+                        for (size_t wi = 0; wi < tmp.size(); ++wi) tmp[wi] = rec.TestReadSsboPoolU32(hva + wi * 4ull);
+                        std::fwrite(tmp.data(), 4, tmp.size(), fb);
+                        std::fclose(fb);
+                    }
+                };
+                dump_buf("/tmp/mariachii_replay_diag/cs44_w1.bin", mf.computes[44].bound_ssbo_va[2], 12288);
+                dump_buf("/tmp/mariachii_replay_diag/cs44_w2.bin", mf.computes[44].bound_ssbo_va[3], 4096);
+                dump_buf("/tmp/mariachii_replay_diag/cs44_b1.bin", mf.computes[44].bound_ssbo_va[5], 4096);
+                dump_buf("/tmp/mariachii_replay_diag/cs44_b2.bin", mf.computes[44].bound_ssbo_va[8], 4096);
+                dump_buf("/tmp/mariachii_replay_diag/cs44_out4.bin", mf.computes[44].bound_ssbo_va[4], 1310720);
+                dump_buf("/tmp/mariachii_replay_diag/cs44_out6.bin", mf.computes[44].bound_ssbo_va[6], 655360);
+                dump_buf("/tmp/mariachii_replay_diag/cs44_out7.bin", mf.computes[44].bound_ssbo_va[7], 655360);
+                std::printf("DUMPED CS44 weights & outputs!\n");
+            }
+            if (mf.computes.size() > 56) {
+                stats_f16("CS44_w2", mf.computes[44].bound_ssbo_va[2], mf.computes[44].bound_ssbo_sz[2]);
+                stats_f16("CS44_out4", mf.computes[44].bound_ssbo_va[4], mf.computes[44].bound_ssbo_sz[4]);
+                stats_f16("CS45_w2", mf.computes[45].bound_ssbo_va[2], mf.computes[45].bound_ssbo_sz[2]);
+                stats_f16("CS47_w2", mf.computes[47].bound_ssbo_va[2], mf.computes[47].bound_ssbo_sz[2]);
+                stats_f16("CS55_out(CS56_in)", mf.computes[56].bound_ssbo_va[1], mf.computes[56].bound_ssbo_sz[1]);
+                if (FILE* fb = std::fopen("/tmp/mariachii_replay_diag/cs55_out.bin", "wb")) {
+                    const uint64_t hva = mf.computes[56].bound_ssbo_va[1];
+                    std::vector<uint32_t> tmp(3276800u / 4u);
+                    for (size_t wi = 0; wi < tmp.size(); ++wi) tmp[wi] = rec.TestReadSsboPoolU32(hva + wi * 4ull);
+                    std::fwrite(tmp.data(), 4, tmp.size(), fb);
+                    std::fclose(fb);
+                }
+            }
+            const uint8_t* rb0 = rec.ReadbackBytes();
+            for (const auto& e : rec.AllPassImages()) {
+                if (e.compute && e.pass == 57 && rb0) {
+                    const uint16_t* p16 = reinterpret_cast<const uint16_t*>(rb0 + e.offset);
+                    std::printf("CS57_EXP rt=%u va=0x%llx %ux%u fmt=%d val0=%.6g (0x%04x)\n",
+                                e.rt, (unsigned long long)e.va, e.width, e.height, (int)e.format,
+                                f16_to_f_d(p16[0]), p16[0]);
+                }
+            }
+        }
         if (dump_pass_dir != nullptr && i == 0) {
             auto u11_to_f = [](uint32_t v) -> float {
                 const uint32_t e = (v >> 6) & 0x1Fu, m = v & 0x3Fu;
@@ -3262,18 +4136,29 @@ int main(int argc, char** argv) {
             };
             const uint8_t* rb = rec.ReadbackBytes();
             for (const auto& e : rec.AllPassImages()) {
-                if (e.aspect != VK_IMAGE_ASPECT_COLOR_BIT || e.width == 0 || e.height == 0) continue;
+                if (e.width == 0 || e.height == 0) continue;
+                const bool is_depth = (e.aspect == VK_IMAGE_ASPECT_DEPTH_BIT);
+                if (!is_depth && e.aspect != VK_IMAGE_ASPECT_COLOR_BIT) continue;
                 const bool is_f16x4 = (e.format == VK_FORMAT_R16G16B16A16_SFLOAT);
+                const bool is_u16x4 = (e.format == VK_FORMAT_R16G16B16A16_UNORM);
                 const bool is_f16x2 = (e.format == VK_FORMAT_R16G16_SFLOAT);
-                if (!is_f16x4 && !is_f16x2 &&
+                const bool is_f16x1 = (e.format == VK_FORMAT_R16_SFLOAT);
+                if (!is_depth && !is_f16x4 && !is_u16x4 && !is_f16x2 && !is_f16x1 &&
                     e.format != VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
                     e.format != VK_FORMAT_R8G8B8A8_UNORM && e.format != VK_FORMAT_R8G8B8A8_SRGB &&
                     e.format != VK_FORMAT_B8G8R8A8_UNORM && e.format != VK_FORMAT_B8G8R8A8_SRGB) continue;
                 const size_t n = static_cast<size_t>(e.width) * e.height;
-                const size_t bpp = is_f16x4 ? 8u : 4u;
+                const size_t bpp = (is_f16x4 || is_u16x4) ? 8u : (is_f16x1 ? 2u : 4u);
                 if (e.bytes < n * bpp) continue;
                 std::vector<uint32_t> rgba(n);
-                if (is_f16x4) {
+                if (is_depth) {
+                    const auto* srcf = reinterpret_cast<const float*>(rb + e.offset);
+                    for (size_t k = 0; k < n; ++k) {
+                        float d = std::pow(std::clamp(srcf[k], 0.0f, 1.0f), 0.25f);
+                        uint8_t v = clamp8(d);
+                        rgba[k] = uint32_t(v) | (uint32_t(v) << 8) | (uint32_t(v) << 16) | 0xFF000000u;
+                    }
+                } else if (is_f16x4) {
                     const auto* src16 = reinterpret_cast<const uint16_t*>(rb + e.offset);
                     for (size_t k = 0; k < n; ++k) {
                         const uint8_t r = clamp8(f16_to_f(src16[k * 4u + 0u]));
@@ -3282,11 +4167,47 @@ int main(int argc, char** argv) {
                         rgba[k] = static_cast<uint32_t>(r) | (static_cast<uint32_t>(g) << 8) |
                                   (static_cast<uint32_t>(b) << 16) | 0xFF000000u;
                     }
-                } else if (is_f16x2) {
+                } else if (is_u16x4) {
+                    const auto* src16 = reinterpret_cast<const uint16_t*>(rb + e.offset);
+                    size_t nz = 0;
+                    for (size_t k = 0; k < n; ++k) {
+                        if (src16[k * 4u + 0u] || src16[k * 4u + 1u]) ++nz;
+                        const uint8_t r = static_cast<uint8_t>(src16[k * 4u + 0u] >> 8);
+                        const uint8_t g = static_cast<uint8_t>(src16[k * 4u + 1u] >> 8);
+                        const uint8_t b = (src16[k * 4u + 0u] || src16[k * 4u + 1u]) ? 200u : 0u;
+                        rgba[k] = static_cast<uint32_t>(r) | (static_cast<uint32_t>(g) << 8) |
+                                  (static_cast<uint32_t>(b) << 16) | 0xFF000000u;
+                    }
+                    if (std::getenv("DUMP_CS_DLSS")) {
+                        std::printf("U16X4 %s_%03u_rt%u va=0x%llx nz=%zu/%zu\n",
+                                    e.compute ? "cs" : "p", e.pass, e.rt, (unsigned long long)e.va, nz, n);
+                    }
+                } else if (is_f16x1) {
                     const auto* src16 = reinterpret_cast<const uint16_t*>(rb + e.offset);
                     for (size_t k = 0; k < n; ++k) {
-                        const uint8_t r = clamp8(0.5f + f16_to_f(src16[k * 2u + 0u]) * 8.0f);
-                        const uint8_t g = clamp8(0.5f + f16_to_f(src16[k * 2u + 1u]) * 8.0f);
+                        const uint8_t v = clamp8(f16_to_f(src16[k]));
+                        rgba[k] = uint32_t(v) | (uint32_t(v) << 8) | (uint32_t(v) << 16) | 0xFF000000u;
+                    }
+                } else if (is_f16x2) {
+                    const auto* src16 = reinterpret_cast<const uint16_t*>(rb + e.offset);
+                    if (e.compute && e.pass == 42 && e.rt == 4 && std::getenv("DUMP_CS_DLSS")) {
+                        struct Pt { const char* name; uint32_t x, y; };
+                        const Pt pts[] = {
+                            {"sky", 300, 100}, {"sky_r", 960, 100}, {"vine_arch", 1450, 200},
+                            {"vine_ghost", 1650, 200}, {"sky_far_r", 1850, 200}, {"hill", 960, 300},
+                            {"subject_head", 900, 560}, {"subject_body", 870, 650}, {"ghost_subject_l1", 800, 620},
+                            {"grass_right", 1200, 620}, {"ground", 960, 900}
+                        };
+                        for (const auto& pt : pts) {
+                            if (pt.x >= e.width || pt.y >= e.height) continue;
+                            size_t idx = (size_t(pt.y) * e.width + pt.x) * 2u;
+                            std::printf("MV42 %-16s (%4u,%4u): mv=(%+.4f, %+.4f)\n",
+                                        pt.name, pt.x, pt.y, f16_to_f(src16[idx]), f16_to_f(src16[idx + 1]));
+                        }
+                    }
+                    for (size_t k = 0; k < n; ++k) {
+                        const uint8_t r = clamp8(0.5f + f16_to_f(src16[k * 2u + 0u]) * 0.025f);
+                        const uint8_t g = clamp8(0.5f + f16_to_f(src16[k * 2u + 1u]) * 0.25f);
                         rgba[k] = static_cast<uint32_t>(r) | (static_cast<uint32_t>(g) << 8) |
                                   (128u << 16) | 0xFF000000u;
                     }
@@ -3306,9 +4227,10 @@ int main(int argc, char** argv) {
                     }
                 }
                 char pbuf[512];
-                std::snprintf(pbuf, sizeof(pbuf), "%s/%s_%03u_rt%u_%llx.png", dump_pass_dir,
-                              e.compute ? "cs" : "p", e.pass, e.rt, (unsigned long long)e.va);
-                const VkFormat wf = (is_f16x4 || is_f16x2 || e.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32)
+                std::snprintf(pbuf, sizeof(pbuf), "%s/%s_%03u_%s%u_%llx.png", dump_pass_dir,
+                              e.compute ? "cs" : "p", e.pass, is_depth ? "z" : "rt", e.rt, (unsigned long long)e.va);
+                const VkFormat wf = (is_depth || is_f16x4 || is_u16x4 || is_f16x2 || is_f16x1 ||
+                                     e.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32)
                                         ? VK_FORMAT_R8G8B8A8_UNORM : e.format;
                 WritePng(pbuf, rgba.data(), e.width, e.height, wf);
             }

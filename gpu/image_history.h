@@ -125,7 +125,7 @@ bool ForEachTextureHistoryChunk(ImageHistory h, const uint8_t* resident, Emit em
 }
 
 inline bool ValidateImageHistory(const ImageHistory& h, size_t bytes) {
-    const uint32_t max_dim = (h.kind == ImageHistory::Color) ? 16384u : 4096u;
+    const uint32_t max_dim = (h.kind == ImageHistory::Color || h.kind == ImageHistory::Depth) ? 16384u : 4096u;
     if (!h.gpu_va || h.gpu_va >= (1ull << 48) || h.frame > UINT32_MAX ||
         h.last_used_frame > h.frame + 1 || h.last_render_frame > h.frame + 1 ||
         !h.width || h.width > max_dim || !h.height || h.height > max_dim ||
@@ -134,7 +134,7 @@ inline bool ValidateImageHistory(const ImageHistory& h, size_t bytes) {
         (std::max(h.width, h.height) >> (h.mips - 1)) == 0) return false;
     switch (h.kind) {
     case ImageHistory::Color:
-        if (!h.slot || h.slot >= 768 - 11 || h.depth != 1 || h.layers != 1 ||
+        if (!h.slot || h.slot >= 4096 - 11 || h.depth != 1 || h.layers != 1 ||
             h.mips != 1 || h.tex_type || h.flags > ImageHistory::Rendered) return false;
         break;
     case ImageHistory::Depth:
@@ -184,7 +184,7 @@ inline bool ValidateImageHistory(const ImageHistory& h, size_t bytes) {
 template<class Emit>
 bool ForEachImageHistoryChunk(ImageHistory h, Emit emit) {
     h.aspect = h.kind == ImageHistory::Depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
-    const uint32_t max_dim = (h.kind == ImageHistory::Color) ? 16384u : 4096u;
+    const uint32_t max_dim = (h.kind == ImageHistory::Color || h.kind == ImageHistory::Depth) ? 16384u : 4096u;
     for (;;) {
         const uint32_t texel = ImageHistoryTexelBytes(h);
         if (!texel || !h.width || h.width > max_dim || !h.height || h.height > max_dim || !h.mips || h.mips > 8) return false;

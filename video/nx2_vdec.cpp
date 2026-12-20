@@ -241,6 +241,7 @@ void Nx2VideoEngine::Configure(const char* codec_mime, uint32_t width, uint32_t 
         config_data_.assign(config_data, config_data + config_size);
     }
     config_sent_ = false;
+    running_ = false;
     inputs_.clear();
     for (auto& p : decoded_) FreePic(p);
     decoded_.clear();

@@ -41,6 +41,7 @@ struct GeometryPlan {
         uint8_t ib_in_span;
         uint8_t ib_u8_widen;
         uint8_t needs_serial;
+        uint8_t ib_has_minmax;
     };
     struct VbSpan {
         uint64_t cpu_va;

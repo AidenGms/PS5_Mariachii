@@ -54,6 +54,7 @@ void ParseNacpSlice(const uint8_t* nacp, size_t nacp_sz, NroMetadata& meta) {
     if (nacp == nullptr || nacp_sz < 0x3070) return;
     ControlTitles localized;
     localized.Read(nacp, nacp_sz);
+    meta.supported_languages = ControlTitles::SupportedLanguages(nacp, nacp_sz);
     meta.title = std::move(localized.title);
     meta.author = std::move(localized.publisher);
     meta.alternate_titles = std::move(localized.aliases);

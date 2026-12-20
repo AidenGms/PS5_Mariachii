@@ -3489,9 +3489,27 @@ bool Microkernel::HandleSvc(cpu::CpuState& state) {
                     state.x[1] = 0;
                     return true;
                 }
+                const int64_t rem_ns = deadline - now_ns;
+                constexpr int64_t kShortTimeoutCapNs = 50'000'000ll;
+                constexpr int64_t kSpinWindowNs = 220'000ll;
+                const bool can_spin = (timeout_ns <= kShortTimeoutCapNs && CanSpinOnCore(state.core_id));
+                if (can_spin && rem_ns <= kSpinWindowNs) {
+                    pthread_mutex_unlock(&event_mtx_);
+                    while (!stop_requested_.load(std::memory_order_acquire) &&
+                           CanSpinOnCore(state.core_id) &&
+                           static_cast<int64_t>(platform::NowNs()) < deadline) {
+                        _mm_pause();
+                    }
+                    pthread_mutex_lock(&event_mtx_);
+                    continue;
+                }
                 struct timespec ts {};
                 clock_gettime(CLOCK_REALTIME, &ts);
-                const int64_t wait_ns = deadline - now_ns;
+                int64_t wait_ns = rem_ns;
+                if (can_spin && wait_ns > kSpinWindowNs) {
+                    wait_ns -= 180'000ll;
+                }
+                if (wait_ns > 500'000'000ll) wait_ns = 500'000'000ll;
                 ts.tv_sec += wait_ns / 1'000'000'000ll;
                 ts.tv_nsec += wait_ns % 1'000'000'000ll;
                 if (ts.tv_nsec >= 1'000'000'000l) {
@@ -3598,9 +3616,35 @@ bool Microkernel::HandleSvc(cpu::CpuState& state) {
                         state.x[1] = 0;
                         return true;
                     }
+                    const int64_t rem_ns = deadline - now_ns;
+                    constexpr int64_t kShortTimeoutCapNs = 50'000'000ll;
+                    constexpr int64_t kSpinWindowNs = 220'000ll;
+                    const bool can_spin = (timeout_ns <= kShortTimeoutCapNs && CanSpinOnCore(state.core_id));
+                    if (can_spin && rem_ns <= kSpinWindowNs) {
+                        pthread_mutex_unlock(&event_mtx_);
+                        while (!stop_requested_.load(std::memory_order_acquire)) {
+                            for (uint32_t i = 0; i < count; ++i) {
+                                if ((IsThreadHandle(handles[i]) && ThreadHandleSignaled(handles[i])) ||
+                                    (handles[i] >= 0x50000u && handles[i] < 0x50000u + kMaxEvents &&
+                                     event_signaled_[handles[i] - 0x50000u].load(std::memory_order_acquire))) {
+                                    state.x[0] = kResultSuccess;
+                                    state.x[1] = i;
+                                    return true;
+                                }
+                            }
+                            if (!CanSpinOnCore(state.core_id)) break;
+                            if (static_cast<int64_t>(platform::NowNs()) >= deadline) break;
+                            _mm_pause();
+                        }
+                        pthread_mutex_lock(&event_mtx_);
+                        continue;
+                    }
                     struct timespec ts {};
                     clock_gettime(CLOCK_REALTIME, &ts);
-                    int64_t wait_ns = deadline - now_ns;
+                    int64_t wait_ns = rem_ns;
+                    if (can_spin && wait_ns > kSpinWindowNs) {
+                        wait_ns -= 180'000ll;
+                    }
                     if (wait_ns > 500'000'000ll) wait_ns = 500'000'000ll;
                     ts.tv_sec += wait_ns / 1'000'000'000ll;
                     ts.tv_nsec += wait_ns % 1'000'000'000ll;
@@ -3983,9 +4027,27 @@ bool Microkernel::HandleSvc(cpu::CpuState& state) {
                     timed_out = true;
                     break;
                 }
+                const uint64_t rem_ns = deadline - now_ns;
+                constexpr int64_t kShortTimeoutCapNs = 50'000'000ll;
+                constexpr uint64_t kSpinWindowNs = 220'000ull;
+                const bool can_spin = (timeout_ns <= kShortTimeoutCapNs && CanSpinOnCore(state.core_id));
+                if (can_spin && rem_ns <= kSpinWindowNs) {
+                    pthread_mutex_unlock(&cb.mtx);
+                    while (!__atomic_load_n(&node.signaled, __ATOMIC_ACQUIRE) &&
+                           !stop_requested_.load(std::memory_order_acquire) &&
+                           CanSpinOnCore(state.core_id) &&
+                           platform::NowNs() < deadline) {
+                        _mm_pause();
+                    }
+                    pthread_mutex_lock(&cb.mtx);
+                    continue;
+                }
                 struct timespec ts {};
                 clock_gettime(CLOCK_REALTIME, &ts);
-                uint64_t wait_ns = deadline - now_ns;
+                uint64_t wait_ns = rem_ns;
+                if (can_spin && wait_ns > kSpinWindowNs) {
+                    wait_ns -= 180'000ull;
+                }
                 if (wait_ns > 500'000'000ull) wait_ns = 500'000'000ull;
                 ts.tv_sec += static_cast<time_t>(wait_ns / 1'000'000'000ull);
                 ts.tv_nsec += static_cast<long>(wait_ns % 1'000'000'000ull);
@@ -4339,13 +4401,20 @@ bool Microkernel::HandleSvc(cpu::CpuState& state) {
             }
         } else {
             // Deadline-accurate sleep: FreeBSD/PS5 usleep() has ~110 us callout slack, so sleep
-            // with a 180 us margin and spin-finish the final <= 200 us (guest core is unlocked).
+            // with a 180 us margin and spin-finish the final <= 200 us ONLY when no other guest
+            // thread is active/runnable on this core (avoids starving SCHED_FIFO siblings).
             const uint64_t target_ns = platform::NowNs() + static_cast<uint64_t>(ns);
             while (!stop_requested_.load(std::memory_order_acquire)) {
                 const uint64_t now = platform::NowNs();
                 if (now >= target_ns) break;
                 const uint64_t rem_ns = target_ns - now;
-                if (rem_ns > 200'000ull) {
+                const bool can_spin = CanSpinOnCore(state.core_id);
+                if (!can_spin) {
+                    uint64_t sleep_us = (rem_ns + 999ull) / 1000ull;
+                    if (sleep_us == 0u) sleep_us = 1u;
+                    if (sleep_us > 20'000ull) sleep_us = 20'000ull;
+                    usleep(static_cast<useconds_t>(sleep_us));
+                } else if (rem_ns > 200'000ull) {
                     uint64_t sleep_us = (rem_ns - 180'000ull) / 1000ull;
                     if (sleep_us == 0u) sleep_us = 1u;
                     if (sleep_us > 20'000ull) sleep_us = 20'000ull;
@@ -4583,9 +4652,27 @@ uint64_t Microkernel::SvcWaitForAddress(uint64_t addr, uint32_t arb_type, int64_
             timed_out = true;
             break;
         }
+        const uint64_t rem_ns = deadline - now_ns;
+        constexpr int64_t kShortTimeoutCapNs = 50'000'000ll;
+        constexpr uint64_t kSpinWindowNs = 220'000ull;
+        const bool can_spin = (timeout_ns <= kShortTimeoutCapNs && CanSpinOnCore(core_id));
+        if (can_spin && rem_ns <= kSpinWindowNs) {
+            pthread_mutex_unlock(&b.mtx);
+            while (!__atomic_load_n(&node.woken, __ATOMIC_ACQUIRE) &&
+                   !stop_requested_.load(std::memory_order_acquire) &&
+                   CanSpinOnCore(core_id) &&
+                   platform::NowNs() < deadline) {
+                _mm_pause();
+            }
+            pthread_mutex_lock(&b.mtx);
+            continue;
+        }
         struct timespec ts {};
         clock_gettime(CLOCK_REALTIME, &ts);
-        uint64_t wait_ns = deadline - now_ns;
+        uint64_t wait_ns = rem_ns;
+        if (can_spin && wait_ns > kSpinWindowNs) {
+            wait_ns -= 180'000ull;
+        }
         if (wait_ns > 500'000'000ull) wait_ns = 500'000'000ull;
         ts.tv_sec += static_cast<time_t>(wait_ns / 1'000'000'000ull);
         ts.tv_nsec += static_cast<long>(wait_ns % 1'000'000'000ull);
@@ -4668,7 +4755,7 @@ uint64_t Microkernel::SvcSignalToAddress(uint64_t addr, uint32_t sig_type, int32
             }
         }
         if (best == nullptr) break;
-        best->woken = true;
+        __atomic_store_n(&best->woken, true, __ATOMIC_RELEASE);
         ++woke;
     }
     if (b.head != nullptr && b.head == b.tail && woke > 0) {
@@ -5086,7 +5173,7 @@ void Microkernel::SignalProcessWideKeyImpl(uint64_t cv_addr, int32_t count) {
             }
         }
         if (best == nullptr) break;
-        best->signaled = true;
+        __atomic_store_n(&best->signaled, true, __ATOMIC_RELEASE);
         ++woken;
     }
     bool any_left = false;

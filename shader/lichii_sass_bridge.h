@@ -171,6 +171,7 @@ struct Switch2MeshSpirvBundle {
 struct HostFloatControls {
     bool separate_denorm = true;
     bool separate_rounding = true;
+    bool fp16_shared_with_fp64 = true;
     bool fp16_independent_of_fp32 = true;
     bool fp16_denorm_preserve = true;
     bool fp32_denorm_preserve = true;

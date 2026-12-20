@@ -582,6 +582,7 @@ Shader::Profile MakePs5RadvProfile(uint32_t stage = 6u) {
     p.support_separate_rounding_mode = g_host_fc.separate_rounding;
     p.support_fp16_denorm_preserve = g_host_fc.fp16_denorm_preserve;
     p.support_fp16_rounding_rte = g_host_fc.fp16_rounding_rte;
+    p.fp16_float_controls_shared_with_fp64 = g_host_fc.fp16_shared_with_fp64;
     p.fp16_float_controls_independent_of_fp32 = g_host_fc.fp16_independent_of_fp32;
     p.support_fp64_rounding_rte = g_host_fc.fp64_rounding_rte;
     p.support_fp64_denorm_preserve = g_host_fc.fp64_denorm_preserve;
@@ -622,7 +623,7 @@ Shader::Profile MakePs5RadvProfile(uint32_t stage = 6u) {
     p.max_compute_shared_memory_size = g_host_max_shared_mem;
     p.ignore_nan_fp_comparisons = false;
     p.support_cooperative_hmma = g_host_coop_hmma_16x8x16;
-    p.support_cooperative_hmma_16x16x16 = g_host_coop_hmma_16x16x16;
+    p.support_cooperative_hmma_16x16x16 = !g_host_coop_hmma_16x8x16 && g_host_coop_hmma_16x16x16;
     p.max_subgroup_size = eff_sg; // RDNA2 wave64 on PS5 (VS/GS), 32 on FS/CS with sg32, 32 on NVIDIA, 8 on llvmpipe
     p.min_ssbo_alignment = 16;
     p.max_user_clip_distances = 8;
@@ -834,7 +835,8 @@ static CapturedAmpereStage CaptureAmpereStage(const uint8_t* fastmem_base, uint6
                 const bool strong = insn.Bits(77, 4) == 7U;
                 insn.words[0] = (insn.words[0] & ~0xfffU) | 0x381U;
                 insn.words[1] &= ~0xffU;
-                insn.words[2] = 0x001e8100U | (insn.words[2] & 0xe00U) | (strong ? 0x2000U : 0U);
+                insn.words[2] =
+                    0x001e8100U | (insn.words[2] & (0xe00U | 0xfU)) | (strong ? 0x2000U : 0U);
                 continue;
             }
             if (ra < 246U && (ra & 1U) == 0U && (insn.words[2] & 0x8000U) == 0U &&
@@ -889,16 +891,33 @@ static CapturedAmpereStage CaptureAmpereStage(const uint8_t* fastmem_base, uint6
                         break;
                     }
                     const bool has_reg32 = (o.Bits(9, 3) == 1U) || oop == 0x386U || oop == 0x986U ||
-                                           oop == 0x388U || oop == 0x988U || oop == 0x9a8U ||
-                                           oop == 0xb60U || oop == 0xb66U || oop == 0xb6cU ||
-                                           oop == 0xf66U || oop == 0xf6cU;
+                                           oop == 0x387U || oop == 0x987U || oop == 0x388U ||
+                                           oop == 0x988U || oop == 0x9a8U || oop == 0x99cU ||
+                                           oop == 0xb9bU || oop == 0x322U || oop == 0x589U ||
+                                           oop == 0x361U || oop == 0xb60U || oop == 0xf60U ||
+                                           oop == 0xb63U || oop == 0xf63U || oop == 0x364U ||
+                                           oop == 0x367U || oop == 0xb66U || oop == 0xf66U ||
+                                           oop == 0xb6cU || oop == 0xf6cU;
+                    // HMMA.16816 (0x23c, bit 75 == 1) reads 4 registers Ra..Ra+3 from r24;
+                    // texture/surface/gather ops can also consume 3-4 consecutive coords from r24.
+                    if ((oop == 0x23cU && o.Bits(75, 1) == 1U && r24 == rd) ||
+                        ((oop == 0x361U || oop == 0xb60U || oop == 0xf60U || oop == 0xb63U ||
+                          oop == 0xf63U || oop == 0x364U || oop == 0x367U || oop == 0xb66U ||
+                          oop == 0xf66U || oop == 0xb6cU || oop == 0xf6cU) &&
+                         r24 == rd)) {
+                        upper_used = true;
+                        break;
+                    }
                     if (has_reg32) {
                         const u32 r32 = o.Bits(32, 8);
                         if (r32 == rd + 2U || r32 == rd + 3U) {
                             upper_used = true;
                             break;
                         }
-                        if ((oop == 0x386U || oop == 0x986U) && o.Bits(73, 3) == 6U && r32 == rd) {
+                        if (((oop == 0x386U || oop == 0x986U || oop == 0x387U || oop == 0x987U ||
+                              oop == 0x388U || oop == 0x988U) &&
+                             o.Bits(73, 3) == 6U && r32 == rd) ||
+                            ((oop == 0x99cU || oop == 0xb9bU || oop == 0x322U) && r32 == rd)) {
                             upper_used = true;
                             break;
                         }
@@ -997,7 +1016,7 @@ static bool TranslateStage(std::optional<TranslatedStage>& ir, Switch2SpirvOutpu
         const std::vector<u32> verified_traps = CollectNativeTrapOffsets(native_code);
         Shader::Ampere::LoweringOptions opts{};
         opts.geometry = (stage == 4);
-        opts.tensor = (g_host_coop_hmma_16x8x16 || g_host_coop_hmma_16x16x16);
+        opts.tensor = is_compute || g_host_coop_hmma_16x8x16 || g_host_coop_hmma_16x16x16;
         for (const auto& ni : native_code) {
             if (ni.Bits(0, 12) == 0x23cu) {
                 out.uses_hmma = true;
@@ -1946,8 +1965,8 @@ public:
     }
 
 private:
-    static constexpr const char* kCachePath = "/data/mariachii/spirv_cache/sw2_spirv_v4.bin";
-    static constexpr const char* kIndexPath = "/data/mariachii/spirv_cache/sw2_spirv_v4.idx";
+    static constexpr const char* kCachePath = "/data/mariachii/spirv_cache/sw2_spirv_v6.bin";
+    static constexpr const char* kIndexPath = "/data/mariachii/spirv_cache/sw2_spirv_v6.idx";
 
     static void WriteRaw(std::vector<uint8_t>& buf, const void* p, size_t n) {
         if (n == 0) return;
@@ -2405,7 +2424,7 @@ private:
     bool loaded_ = false;
     int rw_fd_ = -1;
     int idx_fd_ = -1;
-    PendingRecords<> pending_;
+    PendingRecords<1u << 20, 96> pending_;
     std::vector<DiskIdxRec> pending_index_;
     uint32_t overflow_ = 0;
     uint64_t write_end_ = 0;

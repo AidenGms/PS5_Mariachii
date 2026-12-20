@@ -162,6 +162,15 @@ public:
     bool HasCoreWaiters(uint32_t core_id) const {
         return core_sched_[core_id & 7u].has_waiters.load(std::memory_order_acquire) != 0u;
     }
+    // True only when no other guest thread is running on or queued for `core_id`.
+    // Prevents timed-wait spin-finishes from starving sibling threads sharing the same
+    // PS5 SCHED_FIFO host CPU core while preserving sub-microsecond 60 FPS pacing when idle.
+    bool CanSpinOnCore(uint32_t core_id) const {
+        const CoreSched& cs = core_sched_[core_id & 7u];
+        return cs.is_idle.load(std::memory_order_acquire) != 0u &&
+               cs.has_waiters.load(std::memory_order_acquire) == 0u &&
+               cs.preempt_req.load(std::memory_order_acquire) == 0u;
+    }
     uint16_t ReadTlsDisableCount(const cpu::CpuState& state) const;
     void WriteTlsInterruptFlag(const cpu::CpuState& state, uint16_t val);
     int32_t CurrentThreadPriority(const cpu::CpuState& state) const;

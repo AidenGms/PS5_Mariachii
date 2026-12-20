@@ -952,7 +952,8 @@ uint32_t TextureCache::DefragSparseSlabs(DefragCmdBufFn get_cb, void* cb_user,
 
             VkImageMemoryBarrier pre[2]{};
             pre[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-            pre[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            pre[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+                                   VK_ACCESS_SHADER_WRITE_BIT;
             pre[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
             pre[0].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             pre[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -1586,11 +1587,12 @@ void TextureCache::EvictIfNeeded() {
                     (dm_free < 5632ull * 1024 * 1024) ? (768ull * 1024 * 1024) : (1024ull * 1024 * 1024);
                 const uint32_t trim_cd = (vram_bytes_ > 1536ull * 1024 * 1024) ? 30u : 60u;
                 const bool relaxed_working_set =
-                    (dm_free >= 5376ull * 1024 * 1024) ||
-                    (vram_bytes_ < 1280ull * 1024 * 1024 && dm_free >= 4608ull * 1024 * 1024);
+                    (dm_free >= 4096ull * 1024 * 1024) ||
+                    (vram_bytes_ < 1280ull * 1024 * 1024 && dm_free >= 3584ull * 1024 * 1024);
+                const uint32_t relaxed_floor = (dm_free >= 5632ull * 1024 * 1024) ? 900u : 600u;
                 const uint32_t eff_stale_age =
-                    (relaxed_working_set && adaptive_stale_.stale_age < 600u)
-                        ? 600u
+                    (relaxed_working_set && adaptive_stale_.stale_age < relaxed_floor)
+                        ? relaxed_floor
                         : adaptive_stale_.stale_age;
                 if (vram_bytes_ > trim_vram_floor && cur_frame_ >= adaptive_stale_.backoff_until &&
                     (last_evict_frame_ == UINT32_MAX || cur_frame_ >= last_evict_frame_ + trim_cd)) {
@@ -2771,7 +2773,8 @@ void TextureCache::FlushAstcBatch(VkCommandBuffer cb) {
     const bool has_jobs = !astc_jobs_.empty();
     ctx_->CmdPipelineBarrier(cb,
                              VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                              0,
                              has_jobs ? 1u : 0u, has_jobs ? &mb_reuse : nullptr,
                              0, nullptr,
@@ -4215,7 +4218,9 @@ const CachedTexture* TextureCache::UploadFromTic(VkCommandBuffer cb, uint64_t gp
         b_samp.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         b_samp.image = tex.image;
         b_samp.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, mip_levels, 0, eff_layers};
-        ctx_->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        ctx_->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                  0, 0, nullptr, 0, nullptr, 1, &b_samp);
     }
 
@@ -5445,7 +5450,7 @@ bool TextureCache::MarkCpuDirtyEntries(uint64_t tlb_epoch,
                                        void* parallel_user) {
     if (!is_dirty_range || (!translate_span && !translate_span_ts) || entries_.size() <= kReservedTextures) return false;
     last_cpu_dirty_scan_frame_ = cur_frame_;
-    uint32_t verify_list[64]{};
+    uint32_t verify_list[256]{};
     std::atomic<uint32_t> verify_cnt{0u};
     const uint32_t n_scan = static_cast<uint32_t>(entries_.size() - kReservedTextures);
     auto scan_entry = [&](size_t i, uint32_t wid, bool use_ts) {
@@ -5455,7 +5460,7 @@ bool TextureCache::MarkCpuDirtyEntries(uint64_t tlb_epoch,
             if (fastmem_base != nullptr && !e.track_cpu_dirty && e.has_content_hash &&
                 e.last_frame + 4u >= cur_frame_) {
                 const uint32_t vs = verify_cnt.fetch_add(1u, std::memory_order_relaxed);
-                if (vs < 64u) verify_list[vs] = static_cast<uint32_t>(i);
+                if (vs < 256u) verify_list[vs] = static_cast<uint32_t>(i);
             }
             return;
         }
@@ -5511,7 +5516,7 @@ bool TextureCache::MarkCpuDirtyEntries(uint64_t tlb_epoch,
             if (fastmem_base != nullptr && !e.track_cpu_dirty && e.has_content_hash &&
                 e.last_frame + 4u >= cur_frame_) {
                 const uint32_t vs = verify_cnt.fetch_add(1u, std::memory_order_relaxed);
-                if (vs < 64u) verify_list[vs] = static_cast<uint32_t>(i);
+                if (vs < 256u) verify_list[vs] = static_cast<uint32_t>(i);
             }
         } else {
             e.last_dirty_check_frame = cur_frame_;
@@ -5535,13 +5540,13 @@ bool TextureCache::MarkCpuDirtyEntries(uint64_t tlb_epoch,
             scan_entry(kReservedTextures + off, 0u, false);
         }
     }
-    const uint32_t n_verify = std::min(verify_cnt.load(std::memory_order_relaxed), 64u);
+    const uint32_t n_verify = std::min(verify_cnt.load(std::memory_order_relaxed), 256u);
     bool any_invalidated = false;
     if (parallel_for != nullptr && translate_span_ts != nullptr && fastmem_base != nullptr && n_verify >= 2u) {
         // Compute read-only StreamHash64 checks across all 4 workers with dynamic work-stealing,
         // then apply clean/invalidate state updates serially on render_thread.
         // Result codes: 0 = skipped, 1 = hash matched (clean), 2 = mismatched (invalidate), 3 = no hash.
-        uint8_t verify_res[64]{};
+        uint8_t verify_res[256]{};
         std::atomic<uint32_t> next_v{0u};
         struct VerifyCtx {
             const TextureCache* self;

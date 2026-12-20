@@ -86,8 +86,8 @@ void PopulateBindingResolveMeta(CompiledPipeline& cp) {
 }
 
 #ifndef MARIACHII_HOST_BUILD
-constexpr const char* kPsoCachePath = "/data/mariachii/spirv_cache/radv_pso_v2.bin";
-constexpr const char* kPsoCacheTmpPath = "/data/mariachii/spirv_cache/radv_pso_v2.tmp";
+constexpr const char* kPsoCachePath = "/data/mariachii/spirv_cache/radv_pso_v4.bin";
+constexpr const char* kPsoCacheTmpPath = "/data/mariachii/spirv_cache/radv_pso_v4.tmp";
 
 void ReleaseReserve(int64_t base, size_t bytes) {
     if (sceKernelReleaseDirectMemory(base, bytes) != 0)
@@ -147,9 +147,9 @@ bool PipelineCache::Init(gpu::VkContext* ctx, VkPipelineLayout pipe_layout, VkFo
 #ifndef MARIACHII_HOST_BUILD
     if (program_id != 0ull) {
         char pbuf[128], tbuf[128];
-        std::snprintf(pbuf, sizeof(pbuf), "/data/mariachii/spirv_cache/radv_pso_%016llx_v2.bin",
+        std::snprintf(pbuf, sizeof(pbuf), "/data/mariachii/spirv_cache/radv_pso_%016llx_v4.bin",
                       static_cast<unsigned long long>(program_id));
-        std::snprintf(tbuf, sizeof(tbuf), "/data/mariachii/spirv_cache/radv_pso_%016llx_v2.tmp",
+        std::snprintf(tbuf, sizeof(tbuf), "/data/mariachii/spirv_cache/radv_pso_%016llx_v4.tmp",
                       static_cast<unsigned long long>(program_id));
         pso_cache_path_ = pbuf;
         pso_cache_tmp_path_ = tbuf;

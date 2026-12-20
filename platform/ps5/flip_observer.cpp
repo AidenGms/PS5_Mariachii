@@ -24,15 +24,22 @@ struct Observation {
 };
 Observation submitted[16];
 std::atomic<int> output{-1};
+std::atomic<bool> running{};
 std::atomic<bool> observing{};
+std::atomic<uint64_t> last_hw_vblank_ns{0};
+std::atomic<uint64_t> hw_vblank_period_ns{0};
 pthread_t observer{};
 bool started = false;
-uint32_t refresh = 0, divisor = 0;
+uint32_t refresh = 0;
+std::atomic<uint32_t> live_divisor{0};
 
 void* Observe(void*) {
     const uint64_t period_ns = 1'000'000'000'000ull / refresh;
+    const uint32_t init_div = live_divisor.load(std::memory_order_acquire);
+    hw_vblank_period_ns.store(period_ns * static_cast<uint64_t>(init_div > 0u ? init_div : 1u),
+                              std::memory_order_release);
     uint64_t previous_ns = 0, previous_marker = 0, epoch = 0, tick = 0;
-    while (observing.load(std::memory_order_acquire)) {
+    while (running.load(std::memory_order_acquire)) {
         const int handle = output.load(std::memory_order_acquire);
         if (handle < 0) {
             sceKernelUsleep(10'000);
@@ -51,6 +58,13 @@ void* Observe(void*) {
         const bool consecutive = previous_ns && delta >= period_ns * 3 / 4 && delta <= period_ns * 5 / 4;
         previous_ns = now;
         ++tick;
+        const uint32_t cur_div = live_divisor.load(std::memory_order_acquire);
+        const uint32_t safe_div = cur_div > 0u ? cur_div : 1u;
+        hw_vblank_period_ns.store(period_ns * static_cast<uint64_t>(safe_div), std::memory_order_release);
+        if (consecutive && (safe_div <= 1u || (tick % safe_div) == 0u)) {
+            last_hw_vblank_ns.store(now, std::memory_order_release);
+        }
+        if (!observing.load(std::memory_order_acquire)) continue;
         const uint64_t marker = status[PS5_VIDEO_OUT_FLIP_STATUS_SHOWN_ARGUMENT];
         if (!consecutive) {
             // The marker may already have shown during the gap. It cannot
@@ -66,7 +80,7 @@ void* Observe(void*) {
         const uint64_t seq = slot.seq.load(std::memory_order_acquire);
         if (!seq || slot.marker.load(std::memory_order_acquire) != marker) continue;
         timeline::Set(seq, timeline::RefreshMilliHz, refresh);
-        timeline::Set(seq, timeline::FlipDivisor, divisor);
+        timeline::Set(seq, timeline::FlipDivisor, safe_div);
         timeline::Set(seq, timeline::FlipEpoch, epoch);
         timeline::Set(seq, timeline::FlipVblank, tick);
         timeline::Set(seq, timeline::FlipShownNs, now);
@@ -79,24 +93,46 @@ void* Observe(void*) {
 void SetFlipCadence(uint32_t refresh_millihz, uint32_t vblanks) {
     if (started) return;
     refresh = refresh_millihz;
-    divisor = vblanks;
+    live_divisor.store(vblanks, std::memory_order_release);
+}
+
+void UpdateFlipDivisor(uint32_t vblanks) {
+    if (!refresh || !vblanks) return;
+    live_divisor.store(vblanks, std::memory_order_release);
+    const uint64_t period_ns = 1'000'000'000'000ull / refresh;
+    hw_vblank_period_ns.store(period_ns * static_cast<uint64_t>(vblanks), std::memory_order_release);
 }
 
 void StartFlipObserver() {
-    if (started || !refresh || !divisor) return;
+    if (started || !refresh || live_divisor.load(std::memory_order_acquire) == 0u) return;
     output.store(-1);
+    last_hw_vblank_ns.store(0, std::memory_order_relaxed);
     for (auto& seq : expected) seq.store(0);
     for (auto& slot : submitted) slot.marker.store(0);
+    running.store(true, std::memory_order_release);
     observing.store(true, std::memory_order_release);
     started = pthread_create(&observer, nullptr, Observe, nullptr) == 0;
     if (started) scePthreadSetprio(observer, 390);
-    else observing.store(false, std::memory_order_release);
+    else {
+        running.store(false, std::memory_order_release);
+        observing.store(false, std::memory_order_release);
+    }
 }
 
 void StopFlipObserver() {
+    running.store(false, std::memory_order_release);
     observing.store(false, std::memory_order_release);
     if (started) pthread_join(observer, nullptr);
     started = false;
+}
+
+bool GetLastHardwareVblank(uint64_t* out_vblank_ns, uint64_t* out_period_ns) {
+    const uint64_t vb = last_hw_vblank_ns.load(std::memory_order_acquire);
+    const uint64_t per = hw_vblank_period_ns.load(std::memory_order_acquire);
+    if (vb == 0ull || per == 0ull) return false;
+    if (out_vblank_ns) *out_vblank_ns = vb;
+    if (out_period_ns) *out_period_ns = per;
+    return true;
 }
 
 void ExpectFlip(uint64_t seq, uint32_t image) {
@@ -112,6 +148,9 @@ void CancelFlip(uint64_t seq, uint32_t image) {
 // This runs inside Mesa's flip-thread lock. No waiting, allocation or logging.
 extern "C" int __wrap_sceVideoOutSubmitFlip(int32_t handle, int32_t buffer, uint32_t mode, int64_t arg) {
     const int rc = __real_sceVideoOutSubmitFlip(handle, buffer, mode, arg);
+    if (rc == 0 && handle >= 0) {
+        output.store(handle, std::memory_order_release);
+    }
     if (!observing.load(std::memory_order_acquire)) return rc;
     if (static_cast<uint32_t>(buffer) >= kImages || mode != PS5_VIDEO_OUT_FLIP_VSYNC || arg <= 0) {
         observing.store(false, std::memory_order_release);

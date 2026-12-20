@@ -83,6 +83,12 @@ add_executable(mariachii-ps5
     gpu/parallel_recorder_resolve.cpp
     gpu/parallel_recorder_draws.cpp
     gpu/parallel_recorder_frame.cpp
+    gpu/framegen/adaptive_scheduler.cpp
+    gpu/framegen/lsfg4_loader.cpp
+    gpu/framegen/dxbc_to_spirv.cpp
+    gpu/framegen/mihawkgen_engine.cpp
+    gpu/framegen/lsfg4_engine.cpp
+    gpu/framegen/framegen_manager.cpp
     gpu/debug_server.cpp
     gpu/mframe.cpp
     gpu/stage1_front.cpp

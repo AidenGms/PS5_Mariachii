@@ -101,7 +101,7 @@ struct Surface {
         vk.Shutdown();
     }
 
-    uint64_t Draw(ui::UiRenderer& ren, const std::string& name) {
+    uint64_t Draw(ui::UiRenderer& ren, const std::string& name, bool compact_hud = false) {
         const auto size = vk.swapchain_extent;
         vk.ResetCommandPool(vk.device, pool, 0);
         VkCommandBufferBeginInfo begin{};
@@ -150,7 +150,8 @@ struct Surface {
             bright += y > 440;
             dark += y < 275;
         }
-        Require(bright > pixels / 1400 && dark > pixels / 1800, name.c_str());
+        const size_t min_bright = compact_hud ? 12u : pixels / 1400;
+        Require(bright > min_bright && dark > pixels / 1800, name.c_str());
         if (!output.empty()) {
             png_image png{};
             png.version = PNG_IMAGE_VERSION;
@@ -275,6 +276,8 @@ void TestConfiguration() {
     MariachiiConfig cfg{};
     Require(!cfg.dark && cfg.music && cfg.volume == 45 && cfg.sounds,
             "light default, music and navigation sounds");
+    Require(cfg.frame_gen_mode == FrameGenMode::MihawkGen && cfg.frame_gen_target_fps == 120u,
+            "adaptive frame generation defaults to MihawkGen at 120 FPS");
     Require(cfg.music_track == 0 && std::string(kMenuSongs[0].title) == "Window Seat" && cfg.sound_volume == 70,
             "default song and sound volume");
     const auto standard = cfg.buttons;
@@ -334,6 +337,8 @@ void TestConfiguration() {
     cfg.download_artwork = false;
     cfg.interface_language = InterfaceIndex("fr");
     cfg.anisotropy_mode = 2;
+    cfg.frame_gen_mode = FrameGenMode::Lsfg4;
+    cfg.frame_gen_target_fps = 90u;
     cfg.dark = true;
     Require(cfg.Save(path.c_str()), "save");
     FILE* saved = std::fopen(path.c_str(), "rb");
@@ -348,7 +353,8 @@ void TestConfiguration() {
                 restored.Rank("entry1") == 1 && restored.finishes[1] == 3 && restored.IsFavorite("entry0") &&
                 !restored.music && !restored.sounds && restored.dark && !restored.vsync_locked_60 &&
                 restored.music_track == 2 && restored.sound_volume == 35 &&
-                !restored.download_artwork && restored.interface_language == InterfaceIndex("fr") && restored.CatalogLanguage() == 3 && restored.anisotropy_mode == 2,
+                !restored.download_artwork && restored.interface_language == InterfaceIndex("fr") && restored.CatalogLanguage() == 3 && restored.anisotropy_mode == 2 &&
+                restored.frame_gen_mode == FrameGenMode::Lsfg4 && restored.frame_gen_target_fps == 90u,
             "restore");
     for (uint32_t id = 0; id < kAvatarCount; ++id) {
         cfg.avatar = id;
@@ -362,9 +368,22 @@ void TestConfiguration() {
                     restored.interface_language == i && restored.CatalogLanguage() == loader::LanguageTag(tag),
                 "one saved language drives both menus and title lookup");
     }
+    cfg.interface_language = InterfaceIndex("fr");
+    for (unsigned slot = 0; slot < loader::kControlSlots; ++slot) {
+        cfg.game_language = slot;
+        Require(cfg.Save(path.c_str()) && restored.Load(path.c_str()) &&
+                    restored.game_language == slot && restored.CatalogLanguage() == 3,
+                "separate game preference survives a restart");
+    }
+    write(path, "interface_language=ja\ngame_language=fr-CA\n");
+    Require(restored.Load(path.c_str()) && restored.game_language == 9 && restored.CatalogLanguage() == 2,
+            "stable regional code independent of interface");
     write(path, "interface_language=unknown\n");
     Require(restored.Load(path.c_str()) && restored.interface_language == 0 && !restored.CatalogLanguage(),
             "unknown language falls back to English");
+    Require(!restored.game_language, "earlier profiles keep US English in games");
+    write(path, "game_language=sv\n");
+    Require(restored.Load(path.c_str()) && !restored.game_language, "interface-only game language rejected");
     TitleEntry demo;
     demo.id_key = "sample.nro";
     const auto logo = dir + "/wheel.png";
@@ -544,11 +563,16 @@ void TestPackageImages(ui::UiRenderer& renderer) {
     std::memcpy(header.magic, "NRO0", 4);
     header.file_size = sizeof(header);
     const uint64_t base = 0x38;
-    uint64_t aset[7]{0x54455341u, base, logo.size(), 0, 0, base + logo.size(), romfs.size()};
+    std::vector<uint8_t> control(0x4000);
+    constexpr uint32_t languages = (1u << 2) | (1u << 16);
+    std::memcpy(control.data() + 0x302c, &languages, sizeof(languages));
+    uint64_t aset[7]{0x54455341u, base, logo.size(), base + logo.size(), control.size(),
+                     base + logo.size() + control.size(), romfs.size()};
     auto save = [&]() {
         FILE* f = std::fopen(file.c_str(), "wb");
         Require(f && std::fwrite(&header, sizeof(header), 1, f) && std::fwrite(aset, sizeof(aset), 1, f) &&
                     std::fwrite(logo.data(), logo.size(), 1, f) &&
+                    std::fwrite(control.data(), control.size(), 1, f) &&
                     std::fwrite(romfs.data(), romfs.size(), 1, f) && !std::fclose(f),
                 "test package");
     };
@@ -558,6 +582,16 @@ void TestPackageImages(ui::UiRenderer& renderer) {
     Require(loader::NroLoader::ProbeMetadata(file.c_str(), &meta, &images) && images.Complete() &&
                 meta.icon_bytes == logo,
             "probe image locations and icon");
+    Require(meta.supported_languages == languages, "NRO carries its supported game languages");
+    const auto exefs = std::string(temp) + "/exefs";
+    const auto folder = std::string(temp) + "/control";
+    Require(!loader::ControlTitles::ExefsLanguages(exefs), "absent control data keeps the preference");
+    std::filesystem::create_directory(folder);
+    std::ofstream(folder + "/control.nacp", std::ios::binary)
+        .write(reinterpret_cast<const char*>(control.data()), control.size());
+    Require(loader::ControlTitles::ExefsLanguages(exefs) == languages, "extracted game language mask");
+    std::filesystem::remove(folder + "/control.nacp");
+    std::filesystem::remove(folder);
     const auto decoded = GameLibrary::ReadArtwork(file, images.background, {});
     Require(GameLibrary::ReadArtwork(file, images.logo, {}) == logo && decoded == banner &&
                 renderer.SetArtwork(ui::UiRenderer::kHero, decoded),
@@ -1032,6 +1066,86 @@ void TestLocalizedTitles(Surface& surface, ui::UiRenderer& renderer) {
     menu.ReleaseImages(renderer);
 }
 
+void TestGameLanguagePicker(Surface& surface, ui::UiRenderer& renderer) {
+    using namespace ui;
+    char temp[] = "/tmp/maria-languages-XXXXXX";
+    Require(mkdtemp(temp), "language profiles");
+    MariachiiConfig cfg;
+    cfg.data_root = temp;
+    cfg.downloads_explained = true;
+    GameLibrary empty;
+    Menu menu(empty, cfg);
+    menu.LoadImages(renderer);
+    float now = 0;
+    auto key = [&](int index) {
+        MenuInput input;
+        input.pressed = input.held = PadMap::masks[index];
+        input.directions = input.pressed & 0xf0u;
+        menu.Step(input, now += .1f);
+    };
+    auto shot = [&](Page expected, const char* name) {
+        Require(menu.Current() == expected, name);
+        menu.Draw(renderer, now += .45f);
+        surface.Draw(renderer, name);
+    };
+    key(9);
+    for (int i = 0; i < 7; ++i) key(13);
+    menu.Saved();
+    key(0);
+    key(14);
+    shot(Page::GameLanguage, "game-languages-last");
+    for (unsigned i = 0; i < loader::kControlSlots; ++i) {
+        Require(kGameGrid[GameLanguageCell(i)] == i, "each game language has a unique cell");
+        const auto choice = GameChoice(i);
+        Require(renderer.HasGlyphs(choice.native) && renderer.HasGlyphs(choice.english) &&
+                    choice.flag < 23 && (i == 0 || choice.flag != 0), "native labels and flag mapping");
+    }
+    key(1);
+    Require(!menu.Changed() && !cfg.game_language && !cfg.interface_language, "cancel restores both languages");
+    key(0);
+    for (unsigned cell = 1; cell < std::size(kGameGrid); ++cell) {
+        key(15);
+        Require(cfg.game_language == kGameGrid[cell - 1], "moving the cursor never applies a language");
+        key(0);
+        Require(menu.Changed() && cfg.game_language == kGameGrid[cell] && menu.Current() == Page::Settings,
+                "confirm and reopen at the selected game language");
+        menu.Saved();
+        key(0);
+    }
+    key(15);
+    key(15);
+    key(15);
+    key(0);
+    shot(Page::Settings, "language-settings");
+    Require(cfg.game_language == 2 && !cfg.interface_language, "Japanese games with an English interface");
+    key(0);
+    shot(Page::GameLanguage, "game-languages");
+    key(1);
+    key(12);
+    key(0);
+    for (unsigned i = 0; i < InterfaceIndex("fr"); ++i) key(15);
+    key(0);
+    Require(cfg.CatalogLanguage() == 3 && cfg.game_language == 2, "menu language preserves game choice");
+    cfg.dark = true;
+    key(13);
+    shot(Page::Settings, "language-settings-fr");
+    Require(renderer.HasGlyphs(GameChoice(cfg.game_language).native), "selected language after font rebuild");
+    key(0);
+    key(13);
+    shot(Page::GameLanguage, "game-languages-fr");
+    key(1);
+    key(13);
+    key(15);
+    Require(cfg.start_page == 1 && cfg.game_language == 2, "startup page stays independent");
+    menu.ReleaseImages(renderer);
+
+    Require(Players::Switch(cfg, 1, "Second") && cfg.game_language == 2, "new profile inherits language");
+    cfg.game_language = 9;
+    Require(Players::Switch(cfg, 0) && cfg.game_language == 2, "first profile keeps Japanese");
+    Require(Players::Switch(cfg, 1) && cfg.game_language == 9, "second profile keeps Canadian French");
+    std::filesystem::remove_all(temp);
+}
+
 void TestInterfaceLanguages(Surface& surface, ui::UiRenderer& renderer) {
     using namespace ui;
     MariachiiConfig cfg;
@@ -1069,6 +1183,9 @@ void TestInterfaceLanguages(Surface& surface, ui::UiRenderer& renderer) {
         };
         check(locale.native);
         check(kFFmpegCredit);
+        Require(renderer.MeasureText(Words(i).game_language_hint, 18) <= 1518 &&
+                renderer.MeasureText(Words(i).game_language, 17, true) <= 465,
+                "localized game language controls fit");
         Require(renderer.MeasureText(kFFmpegCredit, 19) <= 440 &&
                     renderer.MeasureText(kFFmpegCredit, 21) <= 814, "FFmpeg credit fits both panels");
         EachLabel(i, check);
@@ -1126,7 +1243,37 @@ void TestInterfaceLanguages(Surface& surface, ui::UiRenderer& renderer) {
             overlay.PushFrameSample({16.66f, 11.7f, 6.4f, 1.5f, .9f, 3.1f, 8.8f, 6543, 145, 2780, 481});
             // Build the overlay and let the offscreen surface submit its queued primitives.
             overlay.Render(VK_NULL_HANDLE, VK_NULL_HANDLE, 0, 0, 0);
-            surface.Draw(renderer, std::string("performance_") + locale.tag);
+            const uint64_t h_off = surface.Draw(renderer, std::string("performance_") + locale.tag);
+            if (i == 0) {
+                // Verify FrameGen HUD enhancements across Full, Compact, and Minimal for MihawkGen & LSFG 4.
+                overlay.SetFrameGenStatus(FrameGenMode::MihawkGen, 60.0f, 120.0f, 120u);
+                overlay.Render(VK_NULL_HANDLE, VK_NULL_HANDLE, 0, 0, 0);
+                const uint64_t h_mg_full = surface.Draw(renderer, "perf_mihawkgen_full");
+                Require(h_mg_full != h_off, "Full overlay reflects MihawkGen base->gen FPS");
+
+                overlay.SetMode(OverlayMode::Compact);
+                overlay.Render(VK_NULL_HANDLE, VK_NULL_HANDLE, 0, 0, 0);
+                const uint64_t h_mg_compact = surface.Draw(renderer, "perf_mihawkgen_compact", true);
+
+                overlay.SetMode(OverlayMode::Minimal);
+                overlay.Render(VK_NULL_HANDLE, VK_NULL_HANDLE, 0, 0, 0);
+                const uint64_t h_mg_min = surface.Draw(renderer, "perf_mihawkgen_minimal", true);
+
+                overlay.SetFrameGenStatus(FrameGenMode::Lsfg4, 48.0f, 120.0f, 120u);
+                overlay.SetMode(OverlayMode::Full);
+                overlay.Render(VK_NULL_HANDLE, VK_NULL_HANDLE, 0, 0, 0);
+                const uint64_t h_ls_full = surface.Draw(renderer, "perf_lsfg4_full");
+                Require(h_ls_full != h_mg_full && h_mg_compact != h_mg_min,
+                        "Full/Compact/Minimal overlays reflect distinct LSFG 4 vs MihawkGen telemetry");
+
+                overlay.SetMode(OverlayMode::Compact);
+                overlay.Render(VK_NULL_HANDLE, VK_NULL_HANDLE, 0, 0, 0);
+                surface.Draw(renderer, "perf_lsfg4_compact", true);
+
+                overlay.SetMode(OverlayMode::Minimal);
+                overlay.Render(VK_NULL_HANDLE, VK_NULL_HANDLE, 0, 0, 0);
+                surface.Draw(renderer, "perf_lsfg4_minimal", true);
+            }
         }
     }
     menu.ReleaseImages(renderer);
@@ -1484,6 +1631,36 @@ void TestMenu(Surface& surface, ui::UiRenderer& renderer) {
     shot(Page::Display, "vsync");
     key(0);
     Require(cfg.vsync_locked_60, "VSync on");
+    Require(cfg.frame_gen_mode == FrameGenMode::MihawkGen && cfg.frame_gen_target_fps == 120u,
+            "Display defaults: MihawkGen @ 120 FPS");
+    key(13); // Row 1: Frame Generation
+    key(15);
+    Require(cfg.frame_gen_mode == FrameGenMode::Lsfg4, "FrameGen cycle MihawkGen -> LSFG 4");
+    key(15);
+    Require(cfg.frame_gen_mode == FrameGenMode::Off, "FrameGen cycle LSFG 4 -> Off");
+    key(15);
+    Require(cfg.frame_gen_mode == FrameGenMode::MihawkGen, "FrameGen cycle Off -> MihawkGen");
+    key(13); // Row 2: Frame Generation Target
+    key(15);
+    Require(cfg.frame_gen_target_fps == 144u, "Adaptive target 120 -> 144");
+    key(15);
+    Require(cfg.frame_gen_target_fps == 60u, "Adaptive target wraps 144 -> 60");
+    key(15);
+    Require(cfg.frame_gen_target_fps == 75u, "Adaptive target 60 -> 75");
+    key(15);
+    Require(cfg.frame_gen_target_fps == 90u, "Adaptive target 75 -> 90");
+    key(15);
+    Require(cfg.frame_gen_target_fps == 120u, "Adaptive target 90 -> 120");
+    key(13); // Row 3: LSFG 4 Setup (User DLL)
+    key(0);
+    shot(Page::FrameGenSetup, "framegen_setup");
+    key(0); // Re-scan DLL status
+    Require(menu.Current() == Page::FrameGenSetup, "Re-scan keeps setup page open");
+    key(1);
+    Require(menu.Current() == Page::Display, "Circle returns from LSFG 4 Setup to Display");
+    key(12);
+    key(12);
+    key(12);
     const auto title_key = menu.Selected()->id_key;
     const auto original_title = menu.Selected()->title;
     key(1);
@@ -1502,6 +1679,15 @@ void TestMenu(Surface& surface, ui::UiRenderer& renderer) {
     Require(cfg.interface_language == 0 && menu.Selected()->id_key == title_key &&
                 menu.Selected()->title == original_title,
             "language switch preserves selection");
+    key(13);
+    key(0);
+    Require(menu.Current() == Page::GameLanguage, "game preference follows interface language");
+    key(13);
+    key(0);
+    Require(cfg.game_language == 3 && cfg.interface_language == 0 &&
+            menu.Selected()->id_key == title_key && menu.Selected()->title == original_title,
+            "game language leaves the menu and selected title alone");
+    key(12);
     for (int i = 0; i < 3; ++i) key(12);
     key(0);
     key(12);
@@ -1607,6 +1793,13 @@ int main(int argc, char** argv) {
         std::puts("Events OK");
         return 0;
     }
+    if (argc == 3 && std::string_view(argv[2]) == "--languages") {
+        Surface surface(argv[1]);
+        ui::UiRenderer renderer;
+        Require(renderer.Init(&surface.vk), "init language preview");
+        TestGameLanguagePicker(surface, renderer);
+        return 0;
+    }
     if (argc == 3 && std::string_view(argv[2]) == "--downloads") {
         Surface surface(argv[1]);
         ui::UiRenderer renderer;
@@ -1643,6 +1836,7 @@ int main(int argc, char** argv) {
     TestMenuMotion(surface, ren);
     TestMenu(surface, ren);
     TestExperience(surface, ren);
+    TestGameLanguagePicker(surface, ren);
     TestInterfaceLanguages(surface, ren);
     std::puts("Native menu OK");
     return 0;

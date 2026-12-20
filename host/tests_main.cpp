@@ -11,6 +11,9 @@
 #include "cpu/jit_memory.h"
 #include "gpu/arena_allocator.h"
 #include "gpu/debug_server.h"
+#include "gpu/framegen/adaptive_scheduler.h"
+#include "gpu/framegen/dxbc_to_spirv.h"
+#include "gpu/framegen/lsfg4_loader.h"
 #include "gpu/gmmu_table.h"
 #include "gpu/geometry_plan.h"
 #include "gpu/image_history.h"
@@ -767,6 +770,10 @@ void TestNupArchiveAndRomFs() {
     const uint8_t fake_jpg[] = {0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01};
     const char* meta_title = "Synthetic NX2 Title";
     const char* meta_pub = "Test Publisher";
+    std::vector<uint8_t> control(0x4000);
+    constexpr uint32_t language_flags = (1u << 9) | (1u << 17);
+    std::memcpy(control.data() + 0x302c, &language_flags, 4);
+    push_tlv(0x0002u, control.data(), static_cast<uint32_t>(control.size()));
     push_tlv(0x0003u, fake_jpg, sizeof(fake_jpg));
     push_tlv(0x0005u, meta_title, static_cast<uint32_t>(std::strlen(meta_title)));
     push_tlv(0x0006u, meta_pub, static_cast<uint32_t>(std::strlen(meta_pub)));
@@ -873,6 +880,7 @@ void TestNupArchiveAndRomFs() {
 
     loader::NupArchive nup;
     CHECK(nup.Open(tmp_path), "NupArchive::Open failed");
+    CHECK(nup.Selected().supported_languages == language_flags, "NUP control language mask at launch");
     CHECK(nup.Selected().program_id == tid, "Selected program_id mismatch");
 
     std::vector<uint8_t> got_npdm;
@@ -2059,9 +2067,11 @@ static void TestPackRtBlendAndTexelBufferTic() {
     const TexelBufferInfo tb = DecodeTexelBufferTic(tic, 0u, false);
     CHECK(tb.gva == 0x1330665284ull, "OneDBuffer exact 4B alignment preserved");
     CHECK(tb.elems == 1016320u, "OneDBuffer 32-bit width decoded");
-    CHECK(tb.vk_fmt == VK_FORMAT_R32_UINT, "OneDBuffer R32_UINT exact format");
-    CHECK(tb.bpp == 4u, "OneDBuffer R32_UINT bpp=4");
+    CHECK(tb.vk_fmt == VK_FORMAT_R32_SFLOAT, "OneDBuffer sampled R32_UINT remapped to R32_SFLOAT for F32 OpTypeImage");
+    CHECK(tb.bpp == 4u, "OneDBuffer R32_SFLOAT bpp=4");
     CHECK(tb.byte_size == 4065280u, "OneDBuffer byte_size=elems*4");
+    const TexelBufferInfo tb_st = DecodeTexelBufferTic(tic, 0u, true);
+    CHECK(tb_st.vk_fmt == VK_FORMAT_R32_UINT && tb_st.bpp == 4u, "OneDBuffer storage R32_UINT preserved");
     CHECK(ClampTexelBufferRange(8388608u, tb.byte_size, tb.bpp) == 4065280u, "Clamp to exact byte_size");
     CHECK(ClampTexelBufferRange(1027u, tb.byte_size, tb.bpp) == 1024u, "Clamp rounds down to bpp");
 
@@ -2799,7 +2809,513 @@ void TestWave4And5PerformanceInvariants() {
     std::printf("  PASS\n");
 }
 
+void TestAdaptiveFrameGen() {
+    std::printf("[TEST] Adaptive Frame Generation (Config, Pure Adaptive Scheduler, LSFG 4 Loader + DXBC->SPIR-V)...\n");
+
+    // 1. Config defaults & INI round-trip (default = MihawkGen, target = 120 FPS; no x2/x3 multipliers).
+    {
+        ui::MariachiiConfig cfg{};
+        CHECK(cfg.frame_gen_mode == ui::FrameGenMode::MihawkGen,
+              "default frame_gen_mode must be MihawkGen (got %u)",
+              static_cast<unsigned>(cfg.frame_gen_mode));
+        CHECK(cfg.frame_gen_target_fps == 120u,
+              "default frame_gen_target_fps must be 120 (got %u)", cfg.frame_gen_target_fps);
+
+        char tmp_path[128];
+        std::snprintf(tmp_path, sizeof(tmp_path), "/tmp/mariachii_%ld_fg_cfg.ini",
+                      static_cast<long>(getpid()));
+
+        // Save/load Lsfg4 + 90 FPS
+        cfg.frame_gen_mode = ui::FrameGenMode::Lsfg4;
+        cfg.frame_gen_target_fps = 90u;
+        CHECK(cfg.Save(tmp_path), "MariachiiConfig::Save(Lsfg4/90) failed");
+        ui::MariachiiConfig loaded{};
+        CHECK(loaded.Load(tmp_path), "MariachiiConfig::Load(Lsfg4/90) failed");
+        CHECK(loaded.frame_gen_mode == ui::FrameGenMode::Lsfg4 && loaded.frame_gen_target_fps == 90u,
+              "FrameGen config round-trip Lsfg4/90 mismatch");
+
+        // Save/load Off + 60 FPS
+        cfg.frame_gen_mode = ui::FrameGenMode::Off;
+        cfg.frame_gen_target_fps = 60u;
+        CHECK(cfg.Save(tmp_path) && loaded.Load(tmp_path), "FrameGen config round-trip Off/60 failed");
+        CHECK(loaded.frame_gen_mode == ui::FrameGenMode::Off && loaded.frame_gen_target_fps == 60u,
+              "FrameGen config round-trip Off/60 mismatch");
+
+        // Verify numeric & symbolic parsing + out-of-range sanitization
+        if (FILE* f = std::fopen(tmp_path, "wb")) {
+            std::fputs("frame_gen_mode=lsfg4\nframe_gen_target_fps=144\n", f);
+            std::fclose(f);
+        }
+        CHECK(loaded.Load(tmp_path) && loaded.frame_gen_mode == ui::FrameGenMode::Lsfg4 &&
+                  loaded.frame_gen_target_fps == 144u,
+              "symbolic frame_gen_mode=lsfg4 and target=144 failed");
+
+        if (FILE* f = std::fopen(tmp_path, "wb")) {
+            std::fputs("frame_gen_mode=mihawkgen\nframe_gen_target_fps=999\n", f);
+            std::fclose(f);
+        }
+        CHECK(loaded.Load(tmp_path) && loaded.frame_gen_mode == ui::FrameGenMode::MihawkGen &&
+                  loaded.frame_gen_target_fps == 144u,
+              "invalid high target_fps should sanitize to 144 (got %u)", loaded.frame_gen_target_fps);
+
+        std::remove(tmp_path);
+    }
+
+    // 2. Pure Adaptive Frame Generation Scheduler math (timestamps, fractional t in (0,1), NO x2/x3 multipliers).
+    {
+        // 2a. 60 FPS source -> 120 FPS target on 120 Hz display: 1 generated (t ~ 0.50) + 1 real per interval.
+        gpu::AdaptiveFrameGenScheduler sched;
+        gpu::AdaptiveFrameGenScheduler::Config cfg{};
+        cfg.enabled = true;
+        cfg.target_fps = 120u;
+        cfg.display_refresh_mhz = 120000u;
+        cfg.cap_to_display = true;
+        sched.Configure(cfg);
+        CHECK(sched.EffectiveTargetMilliHz() == 120000u && sched.WantsHighRefreshOutput(),
+              "120 target on 120 Hz display must run at 120 Hz");
+
+        const uint64_t step60 = 1000000000ull / 60ull; // 16.6667 ms
+        uint64_t t_ns = 1000000000ull;
+        const auto p0 = sched.OnRealFrame(t_ns);
+        using SlotKind = gpu::AdaptiveFrameGenScheduler::SlotKind;
+        CHECK(p0.slot_count == 1u && p0.slots[0].kind == SlotKind::PassthroughCurr && p0.slots[0].t == 1.0f,
+              "first frame must be passthrough (no history yet)");
+
+        uint32_t gen_count_60 = 0u;
+        for (int f = 1; f <= 30; ++f) {
+            t_ns += step60;
+            const auto plan = sched.OnRealFrame(t_ns);
+            CHECK(plan.slot_count == 2u, "60->120 frame %d expected 2 slots (got %u)", f, plan.slot_count);
+            CHECK(plan.slots[0].kind == SlotKind::Generated && std::fabs(plan.slots[0].t - 0.5f) < 0.03f,
+                  "60->120 slot 0 expected t~0.50 (got %.3f)", plan.slots[0].t);
+            CHECK(plan.slots[1].kind == SlotKind::PassthroughCurr && plan.slots[1].t == 1.0f,
+                  "60->120 slot 1 expected real frame");
+            gen_count_60 += plan.generated_count;
+        }
+        CHECK(gen_count_60 == 30u, "60->120 over 30 frames expected 30 generated frames (got %u)", gen_count_60);
+        const auto tel60 = sched.GetTelemetry();
+        CHECK(tel60.output_fps > 115.0f && tel60.output_fps < 125.0f,
+              "60->120 output FPS should be ~120 (got %.1f)", tel60.output_fps);
+
+        // 2b. Non-integer 48 FPS source -> 120 FPS target (2.5x adaptive ratio! Proves NO fixed x2/x3 logic).
+        sched.Reset();
+        const uint64_t step48 = 1000000000ull / 48ull; // 20.8333 ms (2.5x of 8.3333 ms)
+        t_ns = 1000000000ull;
+        sched.OnRealFrame(t_ns);
+        std::vector<float> all_ts;
+        uint32_t total_slots_48 = 0u;
+        for (int f = 1; f <= 20; ++f) {
+            t_ns += step48;
+            const auto plan = sched.OnRealFrame(t_ns);
+            total_slots_48 += plan.slot_count;
+            for (uint32_t s = 0; s < plan.slot_count; ++s) {
+                CHECK(plan.slots[s].t > 0.0f && plan.slots[s].t <= 1.0f,
+                      "adaptive t must lie in (0, 1] (got %.4f)", plan.slots[s].t);
+                if (s > 0) {
+                    CHECK(plan.slots[s].t > plan.slots[s - 1].t,
+                          "adaptive t must be strictly increasing within frame interval");
+                }
+                all_ts.push_back(plan.slots[s].t);
+            }
+        }
+        // Over 20 intervals at 48 Hz (416.67 ms), 120 Hz target should produce exactly 50 presentation slots!
+        CHECK(total_slots_48 == 50u,
+              "48->120 adaptive pacing over 20 frames must emit 50 total slots (2.5x), got %u",
+              total_slots_48);
+        // Verify fractional non-half t values (~0.4, ~0.8, ~0.2, ~0.6) actually appeared!
+        bool saw_frac_04 = false, saw_frac_08 = false, saw_frac_02 = false, saw_frac_06 = false;
+        for (float tv : all_ts) {
+            if (std::fabs(tv - 0.4f) < 0.04f) saw_frac_04 = true;
+            if (std::fabs(tv - 0.8f) < 0.04f) saw_frac_08 = true;
+            if (std::fabs(tv - 0.2f) < 0.04f) saw_frac_02 = true;
+            if (std::fabs(tv - 0.6f) < 0.04f) saw_frac_06 = true;
+        }
+        CHECK(saw_frac_04 && saw_frac_08 && saw_frac_02 && saw_frac_06,
+              "48->120 adaptive scheduler must produce fractional t={0.4, 0.8, 0.2, 0.6} (not fixed x2)");
+
+        // 2c. Variable / jittering source FPS (38..57 FPS) -> steady ~120 FPS output.
+        sched.Reset();
+        t_ns = 1000000000ull;
+        sched.OnRealFrame(t_ns);
+        const uint64_t jitter_dt[8] = {
+            26315789ull, 17543860ull, 22222222ull, 18518518ull,
+            25000000ull, 19230769ull, 21739130ull, 17857143ull
+        };
+        uint64_t total_dt_ns = 0u;
+        uint32_t total_jitter_slots = 0u;
+        for (int f = 0; f < 40; ++f) {
+            const uint64_t dt = jitter_dt[f & 7];
+            t_ns += dt;
+            total_dt_ns += dt;
+            const auto plan = sched.OnRealFrame(t_ns);
+            total_jitter_slots += plan.slot_count;
+            CHECK(plan.slot_count >= 1u && plan.slot_count <= gpu::AdaptiveFrameGenScheduler::kMaxPlanSlots,
+                  "jitter slot count out of bounds");
+        }
+        const double avg_out_fps = static_cast<double>(total_jitter_slots) * 1e9 / static_cast<double>(total_dt_ns);
+        CHECK(avg_out_fps > 116.0 && avg_out_fps < 124.0,
+              "variable source FPS -> 120 target should average ~120 FPS (got %.2f)", avg_out_fps);
+
+        // 2d. Display refresh fallback: 120 FPS target on a 60 Hz display caps to 60 Hz.
+        cfg.target_fps = 120u;
+        cfg.display_refresh_mhz = 60000u;
+        cfg.cap_to_display = true;
+        sched.Configure(cfg);
+        CHECK(sched.EffectiveTargetMilliHz() == 60000u && !sched.WantsHighRefreshOutput(),
+              "120 target on 60 Hz display must cap to 60 Hz");
+
+        // 60 FPS source on 60 Hz display -> zero generated frames (clean passthrough).
+        t_ns = 1000000000ull;
+        sched.OnRealFrame(t_ns);
+        uint32_t gen_at_cap = 0u;
+        for (int f = 1; f <= 15; ++f) {
+            t_ns += step60;
+            gen_at_cap += sched.OnRealFrame(t_ns).generated_count;
+        }
+        CHECK(gen_at_cap == 0u, "60 FPS source at 60 Hz cap must emit 0 generated frames (got %u)", gen_at_cap);
+
+        // 30 FPS source on 60 Hz display -> still adaptively lifts to 60 FPS (1 generated t=0.5 per frame)!
+        sched.Reset();
+        t_ns = 1000000000ull;
+        sched.OnRealFrame(t_ns);
+        const uint64_t step30 = 1000000000ull / 30ull;
+        uint32_t gen_30_to_60 = 0u;
+        for (int f = 1; f <= 15; ++f) {
+            t_ns += step30;
+            const auto plan = sched.OnRealFrame(t_ns);
+            gen_30_to_60 += plan.generated_count;
+            CHECK(plan.slot_count == 2u && plan.slots[0].kind == SlotKind::Generated &&
+                      std::fabs(plan.slots[0].t - 0.5f) < 0.03f,
+                  "30->60 on 60 Hz display should synthesize t=0.50");
+        }
+        CHECK(gen_30_to_60 == 15u, "30->60 expected 15 generated frames (got %u)", gen_30_to_60);
+
+        // 2e. Discontinuity (>200 ms stall/scene load) must reset history cleanly with 0 generated frames.
+        const uint64_t disc_before = sched.GetTelemetry().discontinuities;
+        const auto p_disc = sched.OnRealFrame(t_ns + 350000000ull);
+        CHECK(p_disc.passthrough_only && p_disc.generated_count == 0u && p_disc.slot_count == 1u &&
+                  sched.GetTelemetry().discontinuities == disc_before + 1u,
+              "350 ms gap must trigger discontinuity passthrough");
+
+        // 2f. Disabled scheduler -> always passthrough.
+        cfg.enabled = false;
+        sched.Configure(cfg);
+        const auto p_off = sched.OnRealFrame(t_ns + 366000000ull);
+        CHECK(p_off.slot_count == 1u && p_off.slots[0].kind == SlotKind::PassthroughCurr &&
+                  p_off.generated_count == 0u,
+              "disabled scheduler must pass through untouched");
+
+        // 2g. GPU-headroom dynamic cap (max_gen_override):
+        //  - override=0 -> clean passthrough (heavy 60 FPS title with no GPU headroom).
+        //  - override=1 on 30 FPS source @ 120 Hz target -> evenly paced t=0.50 @ +0ms,
+        //    real @ +16.67ms (60 FPS) instead of 3x burst or bunched t=0.25.
+        cfg.enabled = true;
+        cfg.target_fps = 120u;
+        cfg.display_refresh_mhz = 120000u;
+        cfg.max_generated_per_pair = 3u;
+        sched.Configure(cfg);
+        sched.Reset();
+        t_ns = 1000000000ull;
+        sched.OnRealFrame(t_ns);
+        t_ns += step60;
+        const auto p_cap0 = sched.OnRealFrame(t_ns, 0u);
+        CHECK(p_cap0.passthrough_only && p_cap0.slot_count == 1u && p_cap0.generated_count == 0u,
+              "max_gen_override=0 must emit clean passthrough");
+        sched.Reset();
+        t_ns = 2000000000ull;
+        sched.OnRealFrame(t_ns);
+        for (int f = 1; f <= 8; ++f) {
+            t_ns += step30;
+            const auto p_cap1 = sched.OnRealFrame(t_ns, 1u);
+            CHECK(p_cap1.slot_count == 2u && p_cap1.generated_count == 1u &&
+                      p_cap1.slots[0].kind == SlotKind::Generated &&
+                      std::fabs(p_cap1.slots[0].t - 0.5f) < 0.02f &&
+                      p_cap1.slots[1].kind == SlotKind::PassthroughCurr &&
+                      p_cap1.target_period_ns >= 16000000ull &&
+                      p_cap1.target_period_ns <= 17000000ull,
+                  "30 FPS capped to max_gen_override=1 must pace evenly at ~16.67 ms (t=0.50)");
+        }
+    }
+
+    // 3. LSFG 4 User DLL Loader + SM 5.0 DXBC -> SPIR-V 1.5 Translator + spirv-val verification.
+    {
+        char tmp_dir[96];
+        std::snprintf(tmp_dir, sizeof(tmp_dir), "/tmp/mariachii_%ld_lsfg4", static_cast<long>(getpid()));
+        const std::string missing_path = std::string(tmp_dir) + "_missing.dll";
+        const std::string bad_path = std::string(tmp_dir) + "_bad.dll";
+        const std::string v3_path = std::string(tmp_dir) + "_v3.dll";
+        const std::string partial_path = std::string(tmp_dir) + "_partial.dll";
+        const std::string valid_path = std::string(tmp_dir) + "_v4.dll";
+
+        // 3a. Missing file
+        const auto probe_missing = gpu::InspectLsfg4DllFile(missing_path);
+        CHECK(probe_missing.status == gpu::Lsfg4Status::Missing && !probe_missing.IsReady(),
+              "missing DLL must report Lsfg4Status::Missing");
+
+        // 3b. Invalid/corrupt non-PE file
+        if (FILE* f = std::fopen(bad_path.c_str(), "wb")) {
+            const char junk[] = "NOT_A_PE_FILE_1234567890";
+            std::fwrite(junk, 1, sizeof(junk), f);
+            std::fclose(f);
+        }
+        const auto probe_bad = gpu::InspectLsfg4DllFile(bad_path);
+        CHECK(probe_bad.status == gpu::Lsfg4Status::InvalidPe && !probe_bad.IsReady(),
+              "non-PE file must report Lsfg4Status::InvalidPe");
+
+        // Helper: build a valid minimal SM 5.0 DXBC compute shader (cs_5_0) containing
+        // cb0, t0, s0, u0, vThreadID, sample_indexable, mad, store_uav_typed, ret.
+        auto make_synthetic_cs5_dxbc = []() -> std::vector<uint8_t> {
+            std::vector<uint32_t> shex;
+            shex.push_back(0x00050050u); // cs_5_0 (type=5, major=5, minor=0)
+            shex.push_back(0u);          // token count patched below
+
+            auto emit = [&](std::initializer_list<uint32_t> words) {
+                for (uint32_t w : words) shex.push_back(w);
+            };
+            // dcl_globalFlags refactoringAllowed (op=106, len=1)
+            emit({106u | (1u << 24) | (1u << 11)});
+            // dcl_constantbuffer cb0[2], immediateIndexed (op=89, len=4)
+            // operand cb0[2]: 4-comp(2), mask(0), 1-comp-sel, type=CB(8), 2D index(2), imm32/imm32
+            emit({89u | (4u << 24), 0x00208002u, 0u, 2u});
+            // dcl_sampler s0, mode_default (op=90, len=3)
+            emit({90u | (3u << 24), 0x00103000u, 0u});
+            // dcl_resource_texture2d (float,float,float,float) t0 (op=88, dim=2(2D) in bits 11..15, len=4)
+            emit({88u | (4u << 24) | (2u << 11), 0x00107000u, 0u, 0x00005555u});
+            // dcl_uav_typed_texture2d (float,float,float,float) u0 (op=156, dim=2(2D) in bits 11..15, len=4)
+            emit({156u | (4u << 24) | (2u << 11), 0x0011E000u, 0u, 0x00005555u});
+            // dcl_input vThreadID.xy (op=95, len=2, type=32 ThreadID, mask xy = 0x3)
+            emit({95u | (2u << 24), 0x00020032u});
+            // dcl_temps 2 (op=104, len=2)
+            emit({104u | (2u << 24), 2u});
+            // dcl_thread_group 8, 8, 1 (op=155, len=4)
+            emit({155u | (4u << 24), 8u, 8u, 1u});
+            // utof r0.xy, vThreadID.xyxx (op=86, len=4)
+            emit({86u | (4u << 24), 0x00100032u, 0u, 0x00020046u});
+            // mad r0.xy, r0.xyxx, cb0[0].xyxx, cb0[0].zwzz (op=50, len=11)
+            emit({50u | (11u << 24),
+                  0x00100032u, 0u,             // dst r0.xy
+                  0x00100046u, 0u,             // src0 r0.xyxx
+                  0x00208046u, 0u, 0u,         // src1 cb0[0].xyxx
+                  0x00208AE6u, 0u, 0u});       // src2 cb0[0].zwzz (swizzle z=2,w=3,z=2,z=2 -> 0xAE)
+            // sample_l r1.xyzw, r0.xyxx, t0.xyzw, s0, l(0.0) (op=72, len=11)
+            emit({72u | (11u << 24),
+                  0x001000F2u, 1u,             // dst r1.xyzw
+                  0x00100046u, 0u,             // coord r0.xyxx
+                  0x00107E46u, 0u,             // t0.xyzw
+                  0x00103000u, 0u,             // s0
+                  0x00004001u, 0u});           // l(0.0f) scalar imm32
+            // store_uav_typed u0.xyzw, vThreadID.xyyy, r1.xyzw (op=164, len=6)
+            emit({164u | (6u << 24),
+                  0x0011E0F2u, 0u,             // dst u0.xyzw
+                  0x00020546u,                 // addr vThreadID.xyyy
+                  0x00100E46u, 1u});           // val r1.xyzw
+            // ret (op=62, len=1)
+            emit({62u | (1u << 24)});
+
+            shex[1] = static_cast<uint32_t>(shex.size());
+
+            // Wrap SHEX chunk in a valid DXBC container.
+            const uint32_t shex_bytes = static_cast<uint32_t>(shex.size() * 4u);
+            const uint32_t chunk_off = 36u;
+            const uint32_t total_sz = chunk_off + 8u + shex_bytes;
+            std::vector<uint8_t> dxbc(total_sz, 0u);
+            std::memcpy(dxbc.data(), "DXBC", 4u);
+            const uint32_t ver1 = 1u, nchunks = 1u;
+            std::memcpy(dxbc.data() + 20u, &ver1, 4u);
+            std::memcpy(dxbc.data() + 24u, &total_sz, 4u);
+            std::memcpy(dxbc.data() + 28u, &nchunks, 4u);
+            std::memcpy(dxbc.data() + 32u, &chunk_off, 4u);
+            std::memcpy(dxbc.data() + chunk_off, "SHEX", 4u);
+            std::memcpy(dxbc.data() + chunk_off + 4u, &shex_bytes, 4u);
+            std::memcpy(dxbc.data() + chunk_off + 8u, shex.data(), shex_bytes);
+            return dxbc;
+        };
+
+        // Helper: build a synthetic PE32+ image with an `.rsrc` section holding given RT_RCDATA IDs
+        // plus an RT_VERSION resource containing UTF-16LE FileVersion="3.3.0.0".
+        auto build_synthetic_pe = [](const std::vector<std::pair<uint32_t, std::vector<uint8_t>>>& rcdata,
+                                     const char* version_str) -> std::vector<uint8_t> {
+            // Build UTF-16LE version blob
+            std::vector<uint8_t> ver_blob(64u, 0u);
+            auto append_u16_str = [&](const char* s) {
+                for (size_t i = 0; s[i]; ++i) {
+                    ver_blob.push_back(static_cast<uint8_t>(s[i]));
+                    ver_blob.push_back(0u);
+                }
+                ver_blob.push_back(0u);
+                ver_blob.push_back(0u);
+                while (ver_blob.size() & 3u) ver_blob.push_back(0u);
+            };
+            append_u16_str("FileVersion");
+            append_u16_str(version_str);
+            append_u16_str("ProductName");
+            append_u16_str("SyntheticTestDLL");
+
+            const uint32_t kPeOff = 0x80u;
+            const uint32_t kRsrcRawOff = 0x400u;
+            const uint32_t kRsrcRva = 0x1000u;
+
+            // Build `.rsrc` section bytes:
+            //  Root dir (2 types: RT_RCDATA=10, RT_VERSION=16)
+            //  Type10 dir (rcdata.size() entries)
+            //  Type16 dir (1 entry: ID=1)
+            //  Lang dirs (rcdata.size() + 1, each 1 entry -> DataEntry)
+            //  DataEntries (rcdata.size() + 1, 16 bytes each)
+            //  Raw payloads
+            std::vector<uint8_t> rsrc;
+            auto put32 = [&](size_t off, uint32_t v) { std::memcpy(rsrc.data() + off, &v, 4u); };
+            auto put16 = [&](size_t off, uint16_t v) { std::memcpy(rsrc.data() + off, &v, 2u); };
+
+            const uint32_t n_rc = static_cast<uint32_t>(rcdata.size());
+            const uint32_t root_sz = 16u + 2u * 8u;
+            const uint32_t t10_off = root_sz;
+            const uint32_t t10_sz = 16u + n_rc * 8u;
+            const uint32_t t16_off = t10_off + t10_sz;
+            const uint32_t t16_sz = 16u + 1u * 8u;
+            const uint32_t lang_base = t16_off + t16_sz;
+            const uint32_t n_leaves = n_rc + 1u;
+            const uint32_t data_entry_base = lang_base + n_leaves * 24u;
+            const uint32_t payload_base = (data_entry_base + n_leaves * 16u + 15u) & ~15u;
+            rsrc.resize(payload_base, 0u);
+
+            // Root dir
+            put16(14u, 2u);
+            put32(16u, 10u);
+            put32(20u, 0x80000000u | t10_off);
+            put32(24u, 16u);
+            put32(28u, 0x80000000u | t16_off);
+
+            // Type 10 dir
+            put16(t10_off + 14u, static_cast<uint16_t>(n_rc));
+            for (uint32_t i = 0; i < n_rc; ++i) {
+                const uint32_t l_off = lang_base + i * 24u;
+                const uint32_t d_off = data_entry_base + i * 16u;
+                put32(t10_off + 16u + i * 8u, rcdata[i].first);
+                put32(t10_off + 16u + i * 8u + 4u, 0x80000000u | l_off);
+                put16(l_off + 14u, 1u);
+                put32(l_off + 16u, 0x0409u);
+                put32(l_off + 20u, d_off);
+                const uint32_t p_off = static_cast<uint32_t>(rsrc.size());
+                rsrc.insert(rsrc.end(), rcdata[i].second.begin(), rcdata[i].second.end());
+                while (rsrc.size() & 3u) rsrc.push_back(0u);
+                put32(d_off + 0u, kRsrcRva + p_off);
+                put32(d_off + 4u, static_cast<uint32_t>(rcdata[i].second.size()));
+            }
+            // Type 16 dir (version)
+            {
+                const uint32_t i = n_rc;
+                const uint32_t l_off = lang_base + i * 24u;
+                const uint32_t d_off = data_entry_base + i * 16u;
+                put16(t16_off + 14u, 1u);
+                put32(t16_off + 16u, 1u);
+                put32(t16_off + 20u, 0x80000000u | l_off);
+                put16(l_off + 14u, 1u);
+                put32(l_off + 16u, 0x0409u);
+                put32(l_off + 20u, d_off);
+                const uint32_t p_off = static_cast<uint32_t>(rsrc.size());
+                rsrc.insert(rsrc.end(), ver_blob.begin(), ver_blob.end());
+                put32(d_off + 0u, kRsrcRva + p_off);
+                put32(d_off + 4u, static_cast<uint32_t>(ver_blob.size()));
+            }
+
+            std::vector<uint8_t> pe(kRsrcRawOff + rsrc.size(), 0u);
+            pe[0] = 'M'; pe[1] = 'Z';
+            std::memcpy(pe.data() + 0x3cu, &kPeOff, 4u);
+            std::memcpy(pe.data() + kPeOff, "PE\0\0", 4u);
+            const uint16_t machine = 0x8664u, num_sec = 1u, opt_sz = 240u, opt_magic = 0x20bu;
+            std::memcpy(pe.data() + kPeOff + 4u, &machine, 2u);
+            std::memcpy(pe.data() + kPeOff + 6u, &num_sec, 2u);
+            std::memcpy(pe.data() + kPeOff + 20u, &opt_sz, 2u);
+            const uint32_t opt_off = kPeOff + 24u;
+            std::memcpy(pe.data() + opt_off, &opt_magic, 2u);
+            const uint32_t num_rva = 16u;
+            std::memcpy(pe.data() + opt_off + 108u, &num_rva, 4u);
+            const uint32_t rsrc_sz = static_cast<uint32_t>(rsrc.size());
+            // Data directory entry #2 (Resource Table) at opt_off + 112 + 2*8
+            std::memcpy(pe.data() + opt_off + 128u, &kRsrcRva, 4u);
+            std::memcpy(pe.data() + opt_off + 132u, &rsrc_sz, 4u);
+            // Section header 0: `.rsrc`
+            const uint32_t sec_off = opt_off + opt_sz;
+            std::memcpy(pe.data() + sec_off, ".rsrc\0\0\0", 8u);
+            std::memcpy(pe.data() + sec_off + 8u, &rsrc_sz, 4u);
+            std::memcpy(pe.data() + sec_off + 12u, &kRsrcRva, 4u);
+            std::memcpy(pe.data() + sec_off + 16u, &rsrc_sz, 4u);
+            std::memcpy(pe.data() + sec_off + 20u, &kRsrcRawOff, 4u);
+            std::memcpy(pe.data() + kRsrcRawOff, rsrc.data(), rsrc.size());
+            return pe;
+        };
+
+        const auto cs5 = make_synthetic_cs5_dxbc();
+        auto write_bin = [](const std::string& p, const std::vector<uint8_t>& bytes) {
+            if (FILE* f = std::fopen(p.c_str(), "wb")) {
+                std::fwrite(bytes.data(), 1, bytes.size(), f);
+                std::fclose(f);
+            }
+        };
+
+        // 3c. Synthetic PE with only LSFG 3 resources (255..302) -> OlderVersionLsfg3Only
+        {
+            std::vector<std::pair<uint32_t, std::vector<uint8_t>>> rc;
+            for (uint32_t id = 255u; id <= 276u; ++id) rc.emplace_back(id, cs5);
+            write_bin(v3_path, build_synthetic_pe(rc, "3.1.0.0"));
+            const auto p = gpu::InspectLsfg4DllFile(v3_path);
+            CHECK(p.status == gpu::Lsfg4Status::OlderVersionLsfg3Only && !p.IsReady() &&
+                      p.file_version == "3.1.0.0",
+                  "LSFG 3-only DLL must report OlderVersionLsfg3Only (got status=%u ver=%s)",
+                  static_cast<unsigned>(p.status), p.file_version.c_str());
+        }
+
+        // 3d. Synthetic PE with incomplete LSFG 4 shaders (only 401..410) -> IncompleteShaders
+        {
+            std::vector<std::pair<uint32_t, std::vector<uint8_t>>> rc;
+            for (uint32_t id = 401u; id <= 410u; ++id) rc.emplace_back(id, cs5);
+            write_bin(partial_path, build_synthetic_pe(rc, "3.3.0.0"));
+            const auto p = gpu::InspectLsfg4DllFile(partial_path);
+            CHECK(p.status == gpu::Lsfg4Status::IncompleteShaders && p.lsfg4_shader_count == 10u,
+                  "partial LSFG 4 DLL must report IncompleteShaders with count=10 (got %u/%u)",
+                  static_cast<unsigned>(p.status), p.lsfg4_shader_count);
+        }
+
+        // 3e. Complete synthetic LSFG 4 PE (all 32 cs_5_0 shaders 401..432) -> Ready + DXBC->SPIR-V + spirv-val!
+        {
+            std::vector<std::pair<uint32_t, std::vector<uint8_t>>> rc;
+            for (uint32_t id = gpu::Lsfg4Inspection::kFirstShaderId;
+                 id <= gpu::Lsfg4Inspection::kLastShaderId; ++id) {
+                rc.emplace_back(id, cs5);
+            }
+            write_bin(valid_path, build_synthetic_pe(rc, "3.3.0.0"));
+            gpu::Lsfg4ShaderBundle bundle;
+            CHECK(gpu::LoadLsfg4ShadersFromFile(valid_path, bundle) && bundle.info.IsReady() &&
+                      bundle.info.lsfg4_shader_count == gpu::Lsfg4Inspection::kExpectedShaderCount &&
+                      bundle.info.file_version == "3.3.0.0",
+                  "valid synthetic LSFG 4 DLL must load 32/32 shaders (status=%u)",
+                  static_cast<unsigned>(bundle.info.status));
+
+            // Translate synthetic DXBC shader -> SPIR-V 1.5 and validate with SPIRV-Tools!
+            const auto& blob0 = bundle.ShaderById(gpu::Lsfg4Inspection::kFirstShaderId);
+            const auto spv = gpu::TranslateDxbcComputeToSpirv(blob0.data(), blob0.size());
+            CHECK(spv.ok && !spv.spirv.empty() && spv.local_size_x == 8u && spv.local_size_y == 8u &&
+                      spv.local_size_z == 1u && spv.uses_cb0 && spv.srv_mask == 1u &&
+                      spv.uav_mask == 1u && spv.sampler_mask == 1u,
+                  "TranslateDxbcComputeToSpirv failed: %s", spv.error.c_str());
+            if (spv.ok) {
+                std::string verr;
+                CHECK(ValidateSpirv(spv.spirv, &verr), "translated DXBC->SPIR-V failed spirv-val: %s",
+                      verr.c_str());
+            }
+        }
+
+        std::remove(bad_path.c_str());
+        std::remove(v3_path.c_str());
+        std::remove(partial_path.c_str());
+        std::remove(valid_path.c_str());
+    }
+
+    std::printf("  PASS\n");
+}
+
 int main(int argc, char** argv) {
+    TestAdaptiveFrameGen();
     TestFrameStatsCollector();
     TestColdCacheInvariants();
     TestWave4And5PerformanceInvariants();

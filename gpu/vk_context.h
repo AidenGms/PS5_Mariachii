@@ -58,6 +58,9 @@ struct VkContext {
     VkFormat swapchain_format = VK_FORMAT_B8G8R8A8_UNORM;
     VkExtent2D swapchain_extent{1920, 1080};
     uint32_t swapchain_refresh_mhz = 60000;
+    uint32_t display_max_refresh_mhz = 60000;
+    bool display_supports_120hz = false;
+    bool high_refresh_output_active = false;
     static constexpr uint32_t kMaxSwapchainImages = 8;
     uint32_t swapchain_image_count = 0;
     VkImage swapchain_images[kMaxSwapchainImages]{};
@@ -244,6 +247,10 @@ struct VkContext {
 
     bool Init(bool enable_wsi_swapchain = false);
     void Shutdown();
+
+    // Switches PS5 WSI videoout flip rate between 119.88 Hz (rate=0, when adaptive FrameGen
+    // targets >60 FPS on a 120 Hz display) and 59.94 Hz (rate=1, native 60 FPS / Frontend).
+    bool SetHighRefreshOutput(bool enable);
 
     // Mandatory waits only return when it is safe to reclaim the resource.
     static void WaitSubmitted(PFN_vkWaitForFences wait, VkDevice dev, VkFence fence);

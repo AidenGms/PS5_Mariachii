@@ -290,6 +290,7 @@ private:
     void KeyboardPanel();
     void AboutPanel();
     void LicensesPanel();
+    void FrameGenSetupPanel();
     void Studio();
     void MappingPanel();
     void ArtworkPanel();
@@ -326,34 +327,39 @@ private:
 
 void MenuPainter::Flag(unsigned index, float x, float y, float w) {
     const float h = w * .75f, radius = w * .145f;
-    const float u = (index % 5) * .2f, v = (index / 5) * .25f;
-    const float du = .5f / 960, dv = .5f / 576;
+    const float u = (index % 5) * .2f, v = (index / 5) * .2f;
+    const float du = .5f / 960, dv = .5f / 720;
     r.DrawShadow(x, y + 3, w, h, radius, H(0x101a32, .17f), 7);
-    r.DrawRegion(m.flags_, x, y, w, h, radius, u + du, v + dv, u + .2f - du, v + .25f - dv);
+    r.DrawRegion(m.flags_, x, y, w, h, radius, u + du, v + dv, u + .2f - du, v + .2f - dv);
     r.DrawGradientRect(x, y, w, h, radius, H(0xffffff, .14f), H(0x0b1d3e, .07f));
     r.DrawRect(x, y, w, h, radius, clear, ink.WithAlpha(.13f), 1.4f);
 }
 
 void MenuPainter::LanguagePanel() {
     constexpr float x = 148, y = 75, w = 1624, h = 930;
-    Panel(x, y, w, h, words.choose_language);
-    Text(x + 48, y + 124, words.language_hint, 23, muted, false, Left, w - 106);
-    static_assert(kInterfaceCount == 20);
-    for (unsigned i = 0; i < kInterfaceCount; ++i) {
-        constexpr float width = 371, height = 111;
-        const float left = x + 43 + (i % 4) * 389, top = y + 176 + (i / 4) * 127;
-        const bool current = i == c.interface_language, focus = i == unsigned(m.row_);
-        const auto& locale = kInterfaceLanguages[i];
+    const bool game = m.page_ == Page::GameLanguage;
+    Panel(x, y, w, h, game ? words.game_language : words.choose_language);
+    Text(x + 48, y + 124, game ? words.game_language_hint : words.language_hint,
+         23, muted, false, Left, w - 106);
+    static_assert(kInterfaceCount == 20 && loader::kControlSlots == 18);
+    const unsigned count = game ? std::size(kGameGrid) : kInterfaceCount;
+    const unsigned columns = game ? kGameColumns : 4;
+    const unsigned selected = game ? GameLanguageCell(c.game_language) : SafeInterface(c.interface_language);
+    const float width = (w - 86 + 18) / columns - 18, height = game ? 91 : 111;
+    for (unsigned i = 0; i < count; ++i) {
+        const float left = x + 43 + (i % columns) * (width + 18);
+        const float top = y + 176 + (i / columns) * (height + 16);
+        const bool current = i == selected, focus = i == unsigned(m.row_);
+        const auto locale = game ? GameChoice(kGameGrid[i]) : InterfaceChoice(i);
         if (focus) r.DrawShadow(left, top + 7, width, height, 22, H(0x071b41, .21f), 18);
         r.DrawRect(left, top, width, height, 22, focus ? button : current ? accent.WithAlpha(.12f) : soft,
                    current && !focus ? accent.WithAlpha(.55f) : clear, 2);
-        Flag(i, left + 21, top + 28.5f, 72);
+        const float cy = top + height * .5f;
+        Flag(locale.flag, left + 21, cy - 27, 72);
         const auto fg = focus ? base : ink;
         const auto sub = focus ? base.WithAlpha(.81f) : muted;
-        const float name_width = r.MeasureText(locale.native, 24, true);
-        const float size = 24 * std::min(1.f, 238.f / std::max(1.f, name_width));
-        Text(left + 112, top + 38, locale.native, size, fg, true, Left, 241);
-        Text(left + 112, top + 76, i ? locale.english : "United States", 18, sub, false, Left, 226);
+        Text(left + 112, cy - 17, locale.native, 24, fg, true, Left, width - 148);
+        Text(left + 112, cy + 20, locale.english, 18, sub, false, Left, width - 130);
         if (current) {
             Circle(left + width - 19, top + 18, 27, coral);
             Icon(Check, left + width - 19, top + 18, 17, white);
@@ -816,6 +822,7 @@ void MenuPainter::Row(float x, float cy, float w, int i, const char* title, Glyp
     const Color fg = danger ? H(0xee4961) : ink;
     r.DrawRect(x, cy - 34, w, 68, 20, focus ? paper : soft, focus ? ink : clear, focus ? 3 : 0);
     if (m.page_ == Page::Settings && i == 6) Flag(SafeInterface(c.interface_language), x + 17, cy - 15, 40);
+    else if (m.page_ == Page::Settings && i == 7) Flag(GameChoice(c.game_language).flag, x + 17, cy - 15, 40);
     else Icon(id, x + 37, cy, 27, fg);
     const bool slider = m.page_ == Page::Audio && (i == 2 || i == 4);
     const float spare = slider ? 516.f : std::max(215.f, 149.f + r.MeasureText(value.c_str(), 20, focus));
@@ -863,16 +870,28 @@ void MenuPainter::SettingsPanel() {
             break;
         case Page::Display: {
             title = words.display;
+            const char* fg_hint = "Adaptive frame generation disabled (native pacing).";
+            if (c.frame_gen_mode == FrameGenMode::MihawkGen) {
+                fg_hint = "Built-in neural adaptive frame generation. Works out of the box.";
+            } else if (c.frame_gen_mode == FrameGenMode::Lsfg4) {
+                fg_hint = m.lsfg4_info_.IsReady()
+                              ? "LSFG 4 DLL verified at /data/mariachii/framegen/Lossless.dll."
+                              : "LSFG 4 requires your Steam Lossless.dll in /data/mariachii/framegen/.";
+            }
             const char* hints[]{
-                c.vsync_locked_60 ? words.vsync_on
-                                  : words.vsync_off,
+                c.vsync_locked_60 ? words.vsync_on : words.vsync_off,
+                fg_hint,
+                "Pure adaptive target FPS (60-144). Automatically caps to your display refresh.",
+                "Step-by-step PC Steam -> PS5 setup guide and live DLL status for LSFG 4.",
                 words.bg_hint,
                 words.logo_hint,
                 words.time_hint,
                 c.offline ? words.privacy : words.events_hint,
                 c.offline ? words.privacy : words.download_hint,
                 words.privacy, words.clear_details};
-            note = hints[m.row_];
+            if (m.row_ >= 0 && m.row_ < static_cast<int>(std::size(hints))) {
+                note = hints[m.row_];
+            }
             break;
         }
         case Page::Controls:
@@ -900,10 +919,11 @@ void MenuPainter::SettingsPanel() {
         row(4, words.controls, Pad);
         row(5, words.profile, Player, c.player);
         row(6, words.language, Keyboard, kInterfaceLanguages[SafeInterface(c.interface_language)].native);
-        row(7, words.startup, Grid, tabs[c.start_page]);
-        row(8, words.access, Sun);
-        row(9, words.profiles, Player);
-        row(10, words.about, GitHub, "mihawk-99");
+        row(7, words.game_language, Pad, GameChoice(c.game_language).native);
+        row(8, words.startup, Grid, tabs[c.start_page]);
+        row(9, words.access, Sun);
+        row(10, words.profiles, Player);
+        row(11, words.about, GitHub, "mihawk-99");
         Scroller(x + w - 24, y + 123, visible * 79 - 11, first, visible, m.RowCount());
     } else if (m.page_ == Page::Access) {
         row(0, words.big_text, Keyboard, "", c.large_text);
@@ -937,14 +957,27 @@ void MenuPainter::SettingsPanel() {
         row(2, words.opacity, Sliders, Percent(c.overlay_opacity_pct));
         row(3, words.shortcut, Pad, shortcut[c.overlay_hotkey]);
     } else if (m.page_ == Page::Display) {
+        const std::string fg_val = (c.frame_gen_mode == FrameGenMode::Off)
+                                       ? std::string(words.off)
+                                       : std::string(MariachiiConfig::FrameGenModeName(c.frame_gen_mode));
+        const std::string target_val =
+            std::to_string(MariachiiConfig::SanitizeFrameGenTargetFps(c.frame_gen_target_fps)) + " FPS";
+        std::string lsfg_badge = gpu::Lsfg4StatusShortName(m.lsfg4_info_.status);
+        if (m.lsfg4_info_.IsReady() && !m.lsfg4_info_.file_version.empty()) {
+            lsfg_badge = "Ready (v" + m.lsfg4_info_.file_version + ")";
+        }
         row(0, "VSync", Display, "", c.vsync_locked_60);
-        row(1, words.backgrounds, Grid, "", c.background_art);
-        row(2, words.logos, Star, "", c.show_logos);
-        row(3, words.clock, Clock, "", c.clock24);
-        row(4, words.download_events, Star, "", c.download_events && !c.offline);
-        row(5, words.download, Sparkle, "", c.download_artwork && !c.offline);
-        row(6, words.offline, Muted, "", c.offline);
-        row(7, words.clear_art, Grid);
+        row(1, "Frame Generation", Sparkle, fg_val);
+        row(2, "Frame Generation Target", Sliders, target_val);
+        row(3, "LSFG 4 Setup (User DLL)", List, lsfg_badge);
+        row(4, words.backgrounds, Grid, "", c.background_art);
+        row(5, words.logos, Star, "", c.show_logos);
+        row(6, words.clock, Clock, "", c.clock24);
+        row(7, words.download_events, Star, "", c.download_events && !c.offline);
+        row(8, words.download, Sparkle, "", c.download_artwork && !c.offline);
+        row(9, words.offline, Muted, "", c.offline);
+        row(10, words.clear_art, Grid);
+        Scroller(x + w - 24, y + 123, visible * 79 - 11, first, visible, m.RowCount());
     } else if (m.page_ == Page::Controls) {
         row(0, words.explore, Pad, ModelName(m.view_.model));
         row(1, words.mapping, Sliders);
@@ -1093,6 +1126,66 @@ void MenuPainter::AboutPanel() {
     Text(553, 885, "© 2026 Mihawk  ·  GNU GPL v3", 21, ink, true, Left, 440);
     Text(553, 920, kFFmpegCredit, 19, muted, false, Left, 440);
     Hint(1367, 901, UiIcon::Square, words.licenses);
+}
+
+void MenuPainter::FrameGenSetupPanel() {
+    const float w = 1044.f, h = 842.f;
+    const float x = (1920.f - w) * .5f, y = (1080.f - h) * .5f;
+    Panel(x, y, w, h, "LSFG 4 Setup (User DLL)");
+
+    const auto& info = m.lsfg4_info_;
+    const bool ready = info.IsReady();
+    const bool old_v3 = (info.status == gpu::Lsfg4Status::OlderVersionLsfg3Only);
+    const Color status_col = ready ? H(0x1EE08A) : (old_v3 ? H(0xF59F00) : coral);
+
+    // Live DLL Detection Status Card
+    const float cx = x + 44.f, cw = w - 88.f;
+    r.DrawRect(cx, y + 114.f, cw, 112.f, 20.f, soft, status_col.WithAlpha(dark ? .65f : .55f), 2.f);
+    Circle(cx + 42.f, y + 170.f, 44.f, status_col.WithAlpha(.20f));
+    Icon(ready ? Check : Display, cx + 42.f, y + 170.f, 24.f, status_col);
+    const char* headline = ready
+                               ? "LSFG 4 Detected & Valid"
+                               : (old_v3 ? "Older Lossless.dll Detected (LSFG 3 Only)"
+                                         : (info.status == gpu::Lsfg4Status::Missing
+                                                ? "Lossless.dll Not Found on PS5"
+                                                : "Lossless.dll Invalid or Incomplete"));
+    Text(cx + 82.f, y + 150.f, headline, 25.f, ink, true, Left, cw - 104.f);
+    const std::string sub = !info.detail.empty()
+                                ? info.detail
+                                : std::string("Place your PC Steam Lossless.dll in /data/mariachii/framegen/");
+    Text(cx + 82.f, y + 188.f, sub.c_str(), 18.5f, muted, false, Left, cw - 104.f);
+
+    // Step-by-step Visual Instructions (3 numbered cards)
+    auto step_card = [&](float sy, const char* num, const char* heading,
+                         const char* line1, const char* code_path, bool accent_pill) {
+        r.DrawRect(cx, sy, cw, 134.f, 18.f, soft);
+        Circle(cx + 38.f, sy + 40.f, 34.f, accent);
+        Text(cx + 38.f, sy + 40.f, num, 19.f, white, true, Center);
+        Text(cx + 72.f, sy + 40.f, heading, 22.f, ink, true, Left, cw - 92.f);
+        Text(cx + 72.f, sy + 76.f, line1, 18.f, muted, false, Left, cw - 92.f);
+        if (code_path && *code_path) {
+            r.DrawRect(cx + 70.f, sy + 94.f, cw - 92.f, 30.f, 9.f,
+                       accent_pill ? accent.WithAlpha(dark ? .22f : .12f) : base.WithAlpha(.72f));
+            Text(cx + 84.f, sy + 109.f, code_path, 17.f, accent_pill ? accent : ink, true, Left, cw - 118.f);
+        }
+    };
+
+    step_card(y + 246.f, "1", "Find Lossless.dll on your PC (Steam)",
+              "In Steam: right-click Lossless Scaling (3.3+) -> Manage -> Browse local files",
+              "Steam\\steamapps\\common\\Lossless Scaling\\Lossless.dll", false);
+
+    const std::string target_path = gpu::DefaultLsfg4DllPath(c.data_root);
+    step_card(y + 396.f, "2", "Copy ONLY Lossless.dll to your PS5 Pro",
+              "Upload Lossless.dll via FTP or USB into Mariachii's framegen folder:",
+              target_path.c_str(), true);
+
+    step_card(y + 546.f, "3", "Re-scan & Select Adaptive LSFG 4",
+              "Press Cross to re-scan now, then select LSFG 4 and your Target FPS (60-144 FPS).",
+              "MihawkGen (built-in default) needs no DLL · Lossless.dll loads only at runtime", false);
+
+    r.DrawRect(cx, y + h - 102.f, cw, 1.f, 0.f, stroke);
+    Hint(cx + 190.f, y + h - 54.f, UiIcon::Cross, "Re-scan Folder");
+    Hint(cx + cw - 12.f, y + h - 54.f, UiIcon::Circle, words.back);
 }
 
 void MenuPainter::LicensesPanel() {
@@ -1436,10 +1529,11 @@ void MenuPainter::Draw() {
             r.DrawRect(0, 0, 1920, 1080, 0, H(0x0b1b34, dark ? .57f : .25f));
             const auto mark = r.Mark();
             if (m.page_ == Page::ClearArtwork) DownloadPanel(true);
-            else if (m.page_ == Page::Language) LanguagePanel();
+            else if (m.LanguagePicker()) LanguagePanel();
             else if (m.page_ == Page::Profile) ProfilePanel();
             else if (m.page_ == Page::Search || m.page_ == Page::Rename || m.page_ == Page::NewName) KeyboardPanel();
             else if (m.page_ >= Page::Shelves) MorePanels();
+            else if (m.page_ == Page::FrameGenSetup) FrameGenSetupPanel();
             else if (m.page_ == Page::About) AboutPanel();
             else if (m.page_ == Page::Licenses) LicensesPanel();
             else SettingsPanel();
@@ -1462,7 +1556,7 @@ void Menu::Draw(UiRenderer& renderer, float now) {
     if (!InStudio()) {
         renderer.CloseStudio();
         if (font_dirty_) {
-            renderer.PrepareTitles(library_, cfg_.interface_language, page_ == Page::Language);
+            renderer.PrepareTitles(library_, cfg_.interface_language, LanguagePicker(), cfg_.game_language);
             font_dirty_ = false;
         }
         if (jobs_.Current() != MenuJobs::Action::ClearArtwork) VisibleImages(renderer);

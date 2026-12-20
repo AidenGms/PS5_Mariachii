@@ -9,6 +9,7 @@
 #include "platform/ps5/flip_observer.h"
 #include "platform/ps5/log.h"
 #include "loader/nup_archive.h"
+#include "loader/title_language.h"
 #include "shader/lichii_sass_bridge.h"
 #include "ui/assets.h"
 #include "ui/config.h"
@@ -20,6 +21,7 @@
 #include <ps5platform/memory.h>
 
 #include <algorithm>
+#include <bit>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -586,6 +588,7 @@ void IpcHle::Init(uint8_t* fastmem_base, platform::VideoOut* video_out,
     vi2_layers_.clear();
     vi2_pending_flips_.clear();
     vi2_rel_seq_ = 0;
+    vi2_rel_overflow_count_ = 0;
     vi2_rel_issued_.store(0, std::memory_order_relaxed);
     vi2_rel_wait_seen_.store(false, std::memory_order_relaxed);
     std::fill(std::begin(vi2_rel_waiters_), std::end(vi2_rel_waiters_), Vi2RelWaiter{});
@@ -620,6 +623,7 @@ void IpcHle::Init(uint8_t* fastmem_base, platform::VideoOut* video_out,
         save_fds_[i] = -1;
     }
     save_dirs_.clear();
+    domain_save_roots_.clear();
     frame_open_ = false;
     InitDualSense();
     audio_out_.Init(
@@ -925,6 +929,8 @@ void IpcHle::Shutdown() {
     std::memset(domain_romfs_, 0, sizeof(domain_romfs_));
     nup_ = nullptr;
     display_version_ = "1.0.0";
+    system_language_ = 0;
+    supported_languages_ = 0;
     nv_fd_kind_.clear();
     nv_as_state_.clear();
     nv_nvmap_handles_.clear();
@@ -1778,37 +1784,88 @@ void IpcHle::EnsurePlFontsLoaded() {
                   pl_font_bytes_.size(), pl_builtin_font_mem_size_);
 }
 
-uint64_t IpcHle::ResolveDesiredLanguageCode(uint32_t supported_languages) {
-    // Horizon OS NACP SupportedLanguage bit order (offset 0x302C):
-    // 0=en-US, 1=en-GB, 2=ja, 3=fr, 4=de, 5=es-419, 6=es, 7=it, 8=nl,
-    // 9=fr-CA, 10=pt, 11=ru, 12=ko, 13=zh-Hant, 14=zh-Hans, 15=pt-BR.
-    static constexpr const char* kNacpLangCodes[16] = {
-        "en-US", "en-GB", "ja", "fr", "de", "es-419", "es", "it",
-        "nl", "fr-CA", "pt", "ru", "ko", "zh-Hant", "zh-Hans", "pt-BR",
+namespace {
+constexpr uint64_t PackLanguage(const char* code) {
+    uint64_t packed = 0;
+    for (unsigned i = 0; i < 8 && code[i]; ++i)
+        packed |= uint64_t(static_cast<unsigned char>(code[i])) << (8 * i);
+    return packed;
+}
+
+// Settings IDs have a different order from application control bits. The
+// enumeration includes both legacy Chinese aliases, but excludes Polish/Thai.
+constexpr uint64_t kSettingsCodes[] = {
+    PackLanguage("ja"), PackLanguage("en-US"), PackLanguage("fr"), PackLanguage("de"),
+    PackLanguage("it"), PackLanguage("es"), PackLanguage("zh-CN"), PackLanguage("ko"),
+    PackLanguage("nl"), PackLanguage("pt"), PackLanguage("ru"), PackLanguage("zh-TW"),
+    PackLanguage("en-GB"), PackLanguage("fr-CA"), PackLanguage("es-419"),
+    PackLanguage("zh-Hans"), PackLanguage("zh-Hant"), PackLanguage("pt-BR"),
+};
+} // namespace
+
+void IpcHle::SetSystemLanguage(unsigned slot) {
+    system_language_ = loader::SafeGameLanguage(slot);
+}
+
+uint64_t IpcHle::ResolveDesiredLanguageCode(uint32_t supported_languages, unsigned preferred) {
+    const unsigned slot = loader::SafeGameLanguage(preferred);
+    const uint32_t known = supported_languages & ((1u << loader::kControlSlots) - 1u);
+    // Missing metadata imposes no restriction. Prefer the same language in
+    // another region, then English, then the first supported control slot.
+    if (!known || (known & (1u << slot))) return PackLanguage(loader::kTitleLanguages[slot].game_code);
+    const unsigned related = loader::kTitleLanguages[slot].related;
+    if (known & (1u << related)) return PackLanguage(loader::kTitleLanguages[related].game_code);
+    return PackLanguage(loader::kTitleLanguages[std::countr_zero(known)].game_code);
+}
+
+bool IpcHle::ReplyLanguageQuery(uint32_t* tls, uint32_t cmd, const uint32_t* args, bool domain) {
+    const uint32_t type = tls[0] & 0xffffu;
+    uint32_t words[2]{};
+    uint32_t count = 1;
+    uint32_t result = kResultSuccess;
+    auto code = [&](uint64_t value) {
+        std::memcpy(words, &value, sizeof(value));
+        count = 2;
     };
-    auto pack = [](const char* s) -> uint64_t {
-        uint64_t v = 0ull;
-        for (size_t i = 0; i < 8u && s[i] != '\0'; ++i) {
-            v |= static_cast<uint64_t>(static_cast<uint8_t>(s[i])) << (i * 8u);
+    switch (cmd) {
+    case 0: // GetLanguageCode is independent of the application's supported mask.
+        code(PackLanguage(loader::kTitleLanguages[system_language_].game_code));
+        break;
+    case 2: { // MakeLanguageCode
+        const unsigned id = args[0];
+        if (id < std::size(kSettingsCodes)) code(kSettingsCodes[id]);
+        else if (id == 18 || id == 19) code(kSettingsCodes[id - 18]); // Legacy service aliases.
+        else result = kResultHipcNotSupported;
+        break;
+    }
+    case 1: case 5: // GetAvailableLanguageCodes / GetAvailableLanguageCodes2
+    case 3: case 6: { // Corresponding counts
+        const unsigned available = cmd < 5 ? 15u : std::size(kSettingsCodes);
+        if (cmd == 3 || cmd == 6) {
+            words[0] = available;
+            break;
         }
-        return v;
-    };
-    if (supported_languages == 0u || (supported_languages & (1u << 0)) != 0u) {
-        return pack("en-US");
+        uint64_t va = 0, size = 0;
+        if (!GetCmifRecvBuffer(tls, 0, &va, &size)) break;
+        const auto entries = std::min<uint64_t>(available, size / sizeof(uint64_t));
+        const size_t bytes = entries * sizeof(uint64_t);
+        if (!bytes || va < 0x100000 || va > memory::kFastmemSize - bytes ||
+            (guest_mem_ && !guest_mem_->EnsureFastmemRangeResident(va, bytes))) break;
+        std::memcpy(fastmem_base_ + va, kSettingsCodes, bytes);
+        cpu::MarkGuestDirtyPages(ActiveDirtyPages(), va, bytes);
+        words[0] = static_cast<uint32_t>(entries);
+        break;
     }
-    if ((supported_languages & (1u << 1)) != 0u) {
-        return pack("en-GB");
+    default: return false;
     }
-    for (uint32_t i = 0u; i < 16u; ++i) {
-        if ((supported_languages & (1u << i)) != 0u) {
-            return pack(kNacpLangCodes[i]);
-        }
-    }
-    return pack("en-US");
+    if (type >= 16) WriteTipcResponse(tls, type, result, 0, words, result ? 0 : count);
+    else WriteCmifResponse(tls, result, 0, words, result ? 0 : count, domain);
+    return true;
 }
 
 void IpcHle::MountNupArchive(const loader::NupArchive* nup) {
     nup_ = nup;
+    supported_languages_ = 0;
     if (nup_ != nullptr && nup_->IsOpen()) {
         if (!nup_->Selected().display_version.empty()) {
             display_version_ = nup_->Selected().display_version;
@@ -1816,7 +1873,7 @@ void IpcHle::MountNupArchive(const loader::NupArchive* nup) {
         }
         if (nup_->Selected().supported_languages != 0u) {
             supported_languages_ = nup_->Selected().supported_languages;
-            const uint64_t code = ResolveDesiredLanguageCode(supported_languages_);
+            const uint64_t code = ResolveDesiredLanguageCode(supported_languages_, system_language_);
             char cstr[9]{};
             std::memcpy(cstr, &code, 8u);
             platform::Log("am: NUP supported_languages=0x%08x -> desired=\"%s\"",
@@ -2234,6 +2291,10 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
             return (*out_addr != 0 && *out_sz > 0);
         };
 
+        if (svc == ServiceKind::Set && std::strcmp(handle_name_[slot], "set") == 0 &&
+            ReplyLanguageQuery(tls, tipc_cmd, tipc_args, false))
+            return kResultSuccess;
+
         if (svc == ServiceKind::Sm) {
             if (tipc_cmd == 0) { // sm::RegisterClient
                 platform::Log("ipc: [TIPC] sm::RegisterClient() -> OK");
@@ -2444,37 +2505,6 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 WriteTipcResponse(tls, msg_type, 0, 0, &id, 1);
                 return kResultSuccess;
             }
-            auto init_nv12_black = [&](uint64_t base_addr, uint64_t offset, bool is_gpu_va, const DecoderImageLayout& l) {
-                if (!l.is_nv12 || fastmem_base_ == nullptr || base_addr == 0 || l.chroma_offset >= l.size) return;
-                const uint64_t addr = base_addr + offset;
-                if ((!is_gpu_va || addr < memory::kFastmemSize) &&
-                    addr >= 0x100000ull && addr + l.size < memory::kFastmemSize) {
-                    std::memset(fastmem_base_ + addr, 0x10, static_cast<size_t>(l.chroma_offset));
-                    std::memset(fastmem_base_ + addr + l.chroma_offset, 0x80, static_cast<size_t>(l.size - l.chroma_offset));
-                    return;
-                }
-                uint64_t contig0 = 0;
-                const uint64_t cva0 = TranslateGpuVaSpanIpc(addr, &contig0);
-                if (cva0 != 0 && contig0 > 0) {
-                    uint64_t off = 0;
-                    while (off < l.size) {
-                        uint64_t contig = 0;
-                        const uint64_t cva = TranslateGpuVaSpanIpc(addr + off, &contig);
-                        if (cva == 0 || contig == 0) break;
-                        const uint64_t chunk = (l.size - off < contig) ? (l.size - off) : contig;
-                        if (off + chunk <= l.chroma_offset) {
-                            std::memset(fastmem_base_ + cva, 0x10, static_cast<size_t>(chunk));
-                        } else if (off >= l.chroma_offset) {
-                            std::memset(fastmem_base_ + cva, 0x80, static_cast<size_t>(chunk));
-                        } else {
-                            const uint64_t y_part = l.chroma_offset - off;
-                            std::memset(fastmem_base_ + cva, 0x10, static_cast<size_t>(y_part));
-                            std::memset(fastmem_base_ + cva + y_part, 0x80, static_cast<size_t>(chunk - y_part));
-                        }
-                        off += chunk;
-                    }
-                }
-            };
             if (tipc_cmd == 114 || tipc_cmd == 423) { // BindNativeMemory / BindNativeGpuMemory
                 const uint32_t id = tipc_args[0];
                 const uint64_t addr = static_cast<uint64_t>(tipc_args[1]) | (static_cast<uint64_t>(tipc_args[2]) << 32);
@@ -2498,11 +2528,6 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                     }
                 }
                 if (!found) native_mems_.push_back({id, addr, sz, parent, parent_off, is_gpu_va});
-                for (const auto& img : decoder_imgs_) {
-                    if (img.mem_id == id) {
-                        init_nv12_black(addr, img.offset, is_gpu_va, CalcDecoderImageLayout(img.pref));
-                    }
-                }
                 pthread_mutex_unlock(&vdec_img_mtx_);
                 WriteTipcResponse(tls, msg_type, 0, 0, nullptr, 0);
                 return kResultSuccess;
@@ -2528,7 +2553,6 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                     std::memcpy(e.pref, tipc_args, sizeof(e.pref));
                     e.gpu_read = false;
                     decoder_imgs_.push_back(e);
-                    if (mem_addr != 0) init_nv12_black(mem_addr, e.offset, mem_is_gpu, l);
                 }
                 pthread_mutex_unlock(&vdec_img_mtx_);
                 platform::Log("ipc: [TIPC] nx2:gsv 911 decoder images %u..%u %ux%u code=%u mem=%u addr=0x%llx gpuva=%u",
@@ -2827,6 +2851,11 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                     std::memcpy(handle_name_[h - 0x10000u], "nx2:vdecsvc", 12);
                     auto sess = GetOrCreateVdecSession(h);
                     sp = sess->syncpt;
+                    pthread_mutex_lock(&sess->ready_mtx);
+                    sess->ready_running = false;
+                    const uint32_t old_ev = sess->event_handle.load(std::memory_order_acquire);
+                    if (old_ev != 0u && clear_event_fn_) clear_event_fn_(signal_event_ctx_, old_ev);
+                    pthread_mutex_unlock(&sess->ready_mtx);
                     pthread_mutex_lock(&vdec_wait_mtx_);
                     sess->wait_slot = -1;
                     pthread_mutex_unlock(&vdec_wait_mtx_);
@@ -2901,6 +2930,11 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                         }
                     }
                 }
+                pthread_mutex_lock(&sess->ready_mtx);
+                sess->ready_running = false;
+                const uint32_t old_ev = sess->event_handle.load(std::memory_order_acquire);
+                if (old_ev != 0u && clear_event_fn_) clear_event_fn_(signal_event_ctx_, old_ev);
+                pthread_mutex_unlock(&sess->ready_mtx);
                 pthread_mutex_lock(&vdec_wait_mtx_);
                 sess->wait_slot = -1;
                 pthread_mutex_unlock(&vdec_wait_mtx_);
@@ -3039,9 +3073,33 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
             }
             if (tipc_cmd == 201) { // RequestSlotEvent(slot, ~syncpt, u64 value, mode)
                 const uint32_t slot_id = tipc_args[0];
+                const uint32_t widx_clr = slot_id & 31u;
                 const uint32_t ev = syncpt_event_for(slot_id);
                 const uint32_t sp = (~tipc_args[1]) % kMaxSyncpoints;
                 const uint32_t target = tipc_args[2];
+                // Disarm any stale waiter previously attached to this slot across all syncpoint
+                // backends before clearing and re-arming ev, preventing cross-syncpt spurious wakes.
+                pthread_mutex_lock(&vdec_sessions_mtx_);
+                pthread_mutex_lock(&vdec_wait_mtx_);
+                for (const auto& kv : vdec_sessions_) {
+                    if (kv.second && kv.second->wait_slot == static_cast<int32_t>(widx_clr)) {
+                        kv.second->wait_slot = -1;
+                    }
+                }
+                pthread_mutex_unlock(&vdec_wait_mtx_);
+                pthread_mutex_unlock(&vdec_sessions_mtx_);
+                pthread_mutex_lock(&gpu_mtx_);
+                if (syncpt1_waiters_[widx_clr].active) {
+                    syncpt1_waiters_[widx_clr].active = false;
+                    if (active_syncpt1_waiters_ > 0u) --active_syncpt1_waiters_;
+                }
+                pthread_mutex_unlock(&gpu_mtx_);
+                pthread_mutex_lock(&vi2_pace_mtx_);
+                if (vi2_rel_waiters_[widx_clr].active) {
+                    vi2_rel_waiters_[widx_clr].active = false;
+                    if (active_vi2_rel_waiters_ > 0u) --active_vi2_rel_waiters_;
+                }
+                pthread_mutex_unlock(&vi2_pace_mtx_);
                 if (clear_event_fn_) clear_event_fn_(signal_event_ctx_, ev);
                 if (sp >= kVdecSyncptBase && sp < kVdecSyncptBase + kVdecSyncptCount) {
                     std::shared_ptr<VdecSession> vsess;
@@ -3724,8 +3782,12 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                         // inside swapBuffer_() (outside draw-time measurement) sleep cleanly on the
                         // release fence at 60 Hz; engines that ignore the release fence fall back to
                         // tight 1-frame VBlank pacing here once startup probing finishes.
+                        // Only fall back to blocking inside PresentClientBuffer if the guest has
+                        // repeatedly overflowed the 4-frame pending-flip queue without ever waiting
+                        // on kVi2ReleaseSyncpt; slow boot frames must never lock a release-fence
+                        // engine out of non-blocking present pacing.
                         const bool guest_uses_rel =
-                            (present_count_ <= 8ull) || vi2_rel_wait_seen_.load(std::memory_order_acquire);
+                            vi2_rel_wait_seen_.load(std::memory_order_acquire) || (vi2_rel_overflow_count_ < 4u);
                         if (guest_uses_rel) {
                             for (;;) {
                                 uint64_t wait_vt = 0ull;
@@ -3746,6 +3808,10 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                                     }
                                 }
                                 if (layer_queued >= 4u && !vsync_stop_.load(std::memory_order_acquire)) {
+                                    if (!vi2_rel_wait_seen_.load(std::memory_order_acquire) &&
+                                        vi2_rel_overflow_count_ < 4u) {
+                                        ++vi2_rel_overflow_count_;
+                                    }
                                     wait_vt = layer_front_vt;
                                     pthread_mutex_unlock(&vi2_pace_mtx_);
                                     if (due_rel != 0u) AdvanceVi2ReleaseSyncpt(due_rel);
@@ -3844,10 +3910,10 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 }
                 uint32_t rel_tok = 0u, rel_mode = 0u, rel_lo = 0u;
                 if (tipc_cmd == 229) {
-                    (void)snap_guest_ticks;
                     const uint32_t recorder = tipc_args[16] & 0xFu;
                     if (recorder != 0u && recorder <= 15u) {
-                        vi2_recorded_ticks_[recorder - 1u] = GuestNowTicks();
+                        vi2_recorded_ticks_[recorder - 1u] =
+                            (snap_guest_ticks != 0ull) ? snap_guest_ticks : GuestNowTicks();
                         vi2_recorded_valid_[recorder - 1u] = true;
                     }
                     if (g_ounce_tipc_move_handles.load(std::memory_order_relaxed)) {
@@ -4052,6 +4118,7 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 domain_objs_[close_id] = DomainObjKind::Root;
                 domain_romfs_[close_id] = nullptr;
                 domain_obj_used_[close_id] = false;
+                domain_save_roots_.erase(close_id);
             }
             WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, true);
             return kResultSuccess;
@@ -5077,6 +5144,12 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
         }
         if (is_domain && (dom_kind == DomainObjKind::FspSaveFs || dom_kind == DomainObjKind::FspSdmcFs)) {
             const char* fs_root_dir = (dom_kind == DomainObjKind::FspSdmcFs) ? sdmc_dir_ : save_dir_;
+            if (dom_kind == DomainObjKind::FspSaveFs) {
+                auto rit = domain_save_roots_.find(in_dom_obj_id);
+                if (rit != domain_save_roots_.end() && !rit->second.empty()) {
+                    fs_root_dir = rit->second.c_str();
+                }
+            }
             constexpr uint64_t kFsPathNotFound = 0x202ull;      // mod=2, desc=1
             constexpr uint64_t kFsPathAlreadyExists = 0x402ull; // mod=2, desc=2
             constexpr uint64_t kFsDirectoryNotEmpty = 0x1002ull; // mod=2, desc=8
@@ -5241,6 +5314,11 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 pthread_mutex_unlock(&save_fs_mtx_);
                 pthread_mutex_lock(&ipc_mtx_);
                 if (fd < 0) {
+                    static int s_open_miss_log = 0;
+                    if (s_open_miss_log < 16) {
+                        ++s_open_miss_log;
+                        platform::Log("savefs: OpenFile miss \"%s\" (obj=%u mode=0x%x)", full, in_dom_obj_id, args[0]);
+                    }
                     if (dom_id >= 2u && dom_id < kMaxDomainObjs) {
                         domain_objs_[dom_id] = DomainObjKind::Root;
                         domain_obj_used_[dom_id] = false;
@@ -5600,28 +5678,76 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
             return kResultSuccess;
         }
         if (is_domain && dom_kind == DomainObjKind::Root && (cmd_id == 51 || cmd_id == 52 || cmd_id == 53)) {
-            // OpenSaveDataFileSystem -> real POSIX save directory on PS5 SSD (world-writable so FTP save sync works)
+            // OpenSaveDataFileSystem / OpenSaveDataFileSystemBySystemSaveDataId / OpenReadOnlySaveDataFileSystem
+            // Horizon ABI: u8 space_id (8B padded) + SaveDataAttribute { u64 prog_id, u128 uid, u64 sys_id, u8 type, u8 rank, u16 idx }
+            constexpr uint64_t kFsTargetNotFound = (1002ull << 9) | 2ull; // FileSys::ResultTargetNotFound (0x7D402)
+            const uint32_t space_id = args[0] & 0xFFu;
+            const uint64_t attr_prog_id = (sfci_pos + 14u < 64u)
+                                              ? (static_cast<uint64_t>(args[2]) | (static_cast<uint64_t>(args[3]) << 32))
+                                              : 0ull;
+            const uint64_t attr_sys_id = (sfci_pos + 14u < 64u)
+                                             ? (static_cast<uint64_t>(args[8]) | (static_cast<uint64_t>(args[9]) << 32))
+                                             : 0ull;
+            const uint32_t attr_type = (sfci_pos + 14u < 64u) ? (args[10] & 0xFFu) : 1u;
+            const uint32_t attr_rank = (sfci_pos + 14u < 64u) ? ((args[10] >> 8) & 0xFFu) : 0u;
+            const uint32_t attr_idx = (sfci_pos + 14u < 64u) ? ((args[10] >> 16) & 0xFFFFu) : 0u;
+            const bool foreign_prog = (attr_prog_id != 0ull && attr_prog_id != program_id_);
+            const bool is_bcat = (attr_type == 2u || attr_type == 6u);
             char sdir_copy[256]{};
-            std::snprintf(sdir_copy, sizeof(sdir_copy), "%s", save_dir_);
+            if (foreign_prog) {
+                const char* slash = std::strrchr(save_dir_, '/');
+                if (slash != nullptr && slash > save_dir_) {
+                    const size_t parent_len = static_cast<size_t>(slash - save_dir_);
+                    std::snprintf(sdir_copy, sizeof(sdir_copy), "%.*s/%016llX",
+                                  static_cast<int>(parent_len), save_dir_,
+                                  static_cast<unsigned long long>(attr_prog_id));
+                } else {
+                    std::snprintf(sdir_copy, sizeof(sdir_copy), "/data/mariachii/save/%016llX",
+                                  static_cast<unsigned long long>(attr_prog_id));
+                }
+            } else {
+                std::snprintf(sdir_copy, sizeof(sdir_copy), "%s", save_dir_);
+            }
+            platform::Log("savefs: open cmd=%u space=%u prog=%016llX sys=%016llX type=%u rank=%u idx=%u -> %s",
+                          cmd_id, space_id, static_cast<unsigned long long>(attr_prog_id),
+                          static_cast<unsigned long long>(attr_sys_id), attr_type, attr_rank, attr_idx, sdir_copy);
+            if (is_bcat) {
+                WriteCmifResponse(tls, kFsTargetNotFound, 0, nullptr, 0, true);
+                return kResultSuccess;
+            }
+            bool exists = true;
             pthread_mutex_unlock(&ipc_mtx_);
             pthread_mutex_lock(&save_fs_mtx_);
-            EnsureDirHierarchy(sdir_copy);
-            if (DIR* d = opendir(sdir_copy)) {
-                while (struct dirent* ent = readdir(d)) {
-                    if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0) continue;
-                    char child[512]{};
-                    std::snprintf(child, sizeof(child), "%s/%s", sdir_copy, ent->d_name);
-                    struct stat cst {};
-                    if (stat(child, &cst) == 0) {
-                        (void)chmod(child, S_ISDIR(cst.st_mode) ? 0777 : 0666);
+            if (foreign_prog) {
+                struct stat fst {};
+                exists = (stat(sdir_copy, &fst) == 0 && S_ISDIR(fst.st_mode));
+            } else {
+                EnsureDirHierarchy(sdir_copy);
+                if (DIR* d = opendir(sdir_copy)) {
+                    while (struct dirent* ent = readdir(d)) {
+                        if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0) continue;
+                        char child[512]{};
+                        std::snprintf(child, sizeof(child), "%s/%s", sdir_copy, ent->d_name);
+                        struct stat cst {};
+                        if (stat(child, &cst) == 0) {
+                            (void)chmod(child, S_ISDIR(cst.st_mode) ? 0777 : 0666);
+                        }
                     }
+                    closedir(d);
                 }
-                closedir(d);
             }
             pthread_mutex_unlock(&save_fs_mtx_);
             pthread_mutex_lock(&ipc_mtx_);
+            if (!exists) {
+                platform::Log("savefs: target not found for foreign prog=%016llX", static_cast<unsigned long long>(attr_prog_id));
+                WriteCmifResponse(tls, kFsTargetNotFound, 0, nullptr, 0, true);
+                return kResultSuccess;
+            }
             const uint32_t dom_id = alloc_dom_obj(DomainObjKind::FspSaveFs);
-            platform::Log("savefs: mounted %s (obj=%u)", save_dir_, dom_id);
+            if (dom_id >= 2u && dom_id < kMaxDomainObjs) {
+                domain_save_roots_[dom_id] = sdir_copy;
+            }
+            platform::Log("savefs: mounted %s (obj=%u)", sdir_copy, dom_id);
             WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, true, dom_id);
             return kResultSuccess;
         }
@@ -6905,8 +7031,8 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 WriteCmifResponse(tls, kResultSuccess, 0, neg1, 2, true);
                 return kResultSuccess;
             }
-            if (cmd_id == 21) { // GetDesiredLanguage (intersect system en-US with NACP SupportedLanguageFlag)
-                const uint64_t code = ResolveDesiredLanguageCode(supported_languages_);
+            if (cmd_id == 21) { // GetDesiredLanguage
+                const uint64_t code = ResolveDesiredLanguageCode(supported_languages_, system_language_);
                 const uint32_t lang[2] = {static_cast<uint32_t>(code & 0xFFFFFFFFull),
                                           static_cast<uint32_t>(code >> 32)};
                 WriteCmifResponse(tls, kResultSuccess, 0, lang, 2, true);
@@ -7258,7 +7384,13 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
         WriteCmifResponse(tls, kResultSuccess, 0, out, 4, is_domain);
         return kResultSuccess;
     } else if (svc == ServiceKind::Set) {
-        if ((cmd_id == 3 || cmd_id == 4) && std::strcmp(handle_name_[slot], "set:sys") == 0) {
+        const bool system = std::strcmp(handle_name_[slot], "set:sys") == 0;
+        if (!system && ReplyLanguageQuery(tls, cmd_id, args, is_domain)) return kResultSuccess;
+        if (system && cmd_id == 0) { // SetLanguageCode cannot change the player's preference.
+            WriteCmifResponse(tls, kResultHipcNotSupported, 0, nullptr, 0, is_domain);
+            return kResultSuccess;
+        }
+        if ((cmd_id == 3 || cmd_id == 4) && system) {
             // GetFirmwareVersion / GetFirmwareVersion2 -> 0x100-byte SetSysFirmwareVersion in B[0] or C[0]
             const uint32_t num_x = (tls[0] >> 16) & 0xFu;
             const uint32_t num_a = (tls[0] >> 20) & 0xFu;
@@ -7301,9 +7433,9 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
             WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, is_domain);
             return kResultSuccess;
         }
-        // cmd 0: GetLanguageCode -> "en-US\0\0\0"
-        const uint32_t lang[2] = {0x552d6e65u, 0x00000053u};
-        WriteCmifResponse(tls, kResultSuccess, 0, lang, 2, is_domain);
+        // GetRegionCode stays independent of language. Other settings remain unset.
+        const uint32_t reply[2] = {!system && cmd_id == 4 ? 1u : 0u, 0u};
+        WriteCmifResponse(tls, kResultSuccess, 0, reply, 2, is_domain);
         return kResultSuccess;
     } else if (svc == ServiceKind::AudOut) {
         static int s_aout_log = 0;
@@ -8795,6 +8927,10 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 }
                 WriteCmifResponse(tls, sub_h ? kResultSuccess : kResultInvalidHandle, sub_h, nullptr, 0, false);
             }
+            return kResultSuccess;
+        }
+        if (cmd_id == 50) { // CheckAddOnContentMountStatus (no inconsistent mount state).
+            WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, is_domain);
             return kResultSuccess;
         }
         if (cmd_id != 2 && cmd_id != 3 && cmd_id != 5) {
@@ -10703,7 +10839,8 @@ void IpcHle::DrainSlotReadbacks(uint32_t s, bool prof_log, double fence_ms, bool
             },
             prof_log, fence_ms, GuestNowNs(), drain_ssbos, concurrent_guest);
     }
-    if (slot_has_dma_rb_[s] && !drain_ssbos) {
+    const bool has_pending_ssbo = (recorder_ != nullptr && recorder_->HasPendingSsboReadbacks(s));
+    if ((slot_has_dma_rb_[s] || has_pending_ssbo) && !drain_ssbos) {
         // Hold readback fences (both GPU semaphores and channel syncpoints) until drain_ssbos==true
         // has actually landed this slot's GPU->CPU readback bytes in guest RAM.
         return;
@@ -10724,15 +10861,20 @@ void IpcHle::PollCompletedSlotSyncpt() {
     if (recorder_ == nullptr) return;
     const bool any_slot_work = (active_syncpt1_waiters_ > 0u) ||
                                (syncpt_mem_armed_mask_.load(std::memory_order_relaxed) != 0u) ||
-                               recorder_->HasPendingOccQueries(0u) || recorder_->HasPendingOccQueries(1u);
+                               recorder_->HasPendingOccQueries(0u) || recorder_->HasPendingOccQueries(1u) ||
+                               recorder_->HasPendingSsboReadbacks(0u) || recorder_->HasPendingSsboReadbacks(1u) ||
+                               !slot_pending_sems_[0].empty() || !slot_pending_sems_[1].empty();
     if (!any_slot_work) return;
+    const bool can_drain_ssbo = (frame_phase_ == FramePhase::Idle);
     for (uint32_t s = 0; s < 2u; ++s) {
-        bool slot_has = recorder_->HasPendingOccQueries(s);
+        bool slot_has = recorder_->HasPendingOccQueries(s) ||
+                        recorder_->HasPendingSsboReadbacks(s) ||
+                        !slot_pending_sems_[s].empty();
         for (uint32_t sp = kGpuSyncptBase; !slot_has && sp < kGpuSyncptEnd; ++sp) {
             if (slot_gpu_syncpt_[s][sp] > 0u) slot_has = true;
         }
         if (slot_has && recorder_->PollSlotFence(s)) {
-            DrainSlotReadbacks(s, false, 0.0, /*drain_ssbos=*/false);
+            DrainSlotReadbacks(s, false, 0.0, /*drain_ssbos=*/can_drain_ssbo, /*concurrent_guest=*/true);
         }
     }
 }

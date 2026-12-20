@@ -335,6 +335,7 @@ void IpcHle::PrepareVertices(uint32_t begin, uint32_t end, uint32_t wid, void* u
                 ? 1u
                 : 0u;
         ctx->out[di].needs_serial = 0u;
+        ctx->out[di].ib_has_minmax = ib_has_minmax ? 1u : 0u;
         if (pid == 0 && d.vs_gpu_va != 0) {
             ctx->cold_pipe_cnt->fetch_add(1u, std::memory_order_relaxed);
         }

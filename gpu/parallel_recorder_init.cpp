@@ -1,5 +1,6 @@
 #include "platform/ps5/flip_observer.h"
 #include "kernel/frame_timeline.h"
+#include "gpu/framegen/framegen_manager.h"
 #include "gpu/parallel_recorder_internal.h"
 #include "gpu/indirect_governor_spv.h"
 #include "gpu/mesh_dist_atomic_spv.h"
@@ -29,6 +30,7 @@ bool ParallelRecorder::Init(VkContext* ctx, uint64_t program_id) {
     ctx_ = ctx;
     rt_format_ = ctx_->has_swapchain ? ctx_->swapchain_format : VK_FORMAT_R8G8B8A8_UNORM;
     wsi_frames_presented_ = 0;
+    gpu_submit_seq_ = 0;
     for (auto& e : primary_buf_cache_) e = {};
 
     if (!CreateRenderTarget() || !CreateDepthTarget() || !CreatePipeline()) {
@@ -51,6 +53,9 @@ bool ParallelRecorder::Init(VkContext* ctx, uint64_t program_id) {
         const auto& p12 = ctx_->vk12_props;
         fc.separate_denorm = (p12.denormBehaviorIndependence == VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL);
         fc.separate_rounding = (p12.roundingModeIndependence == VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL);
+        fc.fp16_shared_with_fp64 =
+            (p12.denormBehaviorIndependence == VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_32_BIT_ONLY ||
+             p12.roundingModeIndependence == VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_32_BIT_ONLY);
         fc.fp16_independent_of_fp32 =
             (p12.denormBehaviorIndependence != VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE &&
              p12.roundingModeIndependence != VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE);
@@ -88,7 +93,12 @@ bool ParallelRecorder::Init(VkContext* ctx, uint64_t program_id) {
         !vtx_ring_.Init(ctx_, 512ull * 1024 * 1024,
                         VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                             VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, /*demand_sparse=*/true) ||
-        !desc_buf_.Init(ctx_, 48ull * 1024 * 1024,
+        !desc_buf_.Init(ctx_,
+#ifdef MARIACHII_HOST_BUILD
+                        48ull * 1024 * 1024,
+#else
+                        (ctx_->has_sparse_buffer ? 128ull : 48ull) * 1024 * 1024,
+#endif
                         VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
                             VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT, /*demand_sparse=*/true) ||
         !readback_buf_.Init(ctx_, readback_bytes,
@@ -115,7 +125,7 @@ bool ParallelRecorder::Init(VkContext* ctx, uint64_t program_id) {
                              (ctx_->has_transform_feedback
                                   ? static_cast<VkBufferUsageFlags>(VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT)
                                   : 0u), /*demand_sparse=*/true) ||
-        !mesh_counter_.Init(ctx_, kMeshCountersPerSlot * MeshCounterStride() * kFramesInFlight,
+        !mesh_counter_.Init(ctx_, MeshCounterSlotBytes() * kFramesInFlight,
                             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT) ||
         !copy_readback_.Init(ctx_, static_cast<size_t>(kCopyReadbackSlotBytes) * kFramesInFlight,
                              VK_BUFFER_USAGE_TRANSFER_DST_BIT) ||
@@ -626,7 +636,7 @@ bool ParallelRecorder::EnsureMeshArena() {
     if (!ctx_ || !ctx_->device) return false;
     if (!mesh_arena_.Init(ctx_, kMeshArenaBytes,
                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
-                              VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                              VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                           /*demand_sparse=*/true, /*gpu_only=*/true)) {
         return false;
     }
@@ -660,6 +670,7 @@ void ParallelRecorder::CompleteSlotFence(uint32_t s) {
                                   VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
         const auto busy_ns = static_cast<double>(ts[1] - ts[0]) * ctx_->timestamp_period_ns;
         last_gpu_busy_ms_ = busy_ns / 1e6;
+        if (framegen_ != nullptr) framegen_->ReportGameGpuBusyMs(last_gpu_busy_ms_);
         timeline::Set(seq, timeline::GpuStartTicks, ts[0]);
         timeline::Set(seq, timeline::GpuEndTicks, ts[1]);
         timeline::Set(seq, timeline::GpuBusyNs, static_cast<uint64_t>(busy_ns));
@@ -667,6 +678,7 @@ void ParallelRecorder::CompleteSlotFence(uint32_t s) {
 }
 
 void ParallelRecorder::Shutdown() {
+    if (framegen_) framegen_->WaitPendingFollowups();
     StopPresentThread();
     StopBgAcoWorkers();
     pthread_mutex_lock(&async_mtx_);
@@ -738,6 +750,7 @@ void ParallelRecorder::Shutdown() {
     }
     mesh_arena_.Shutdown();
     mesh_counter_.Shutdown();
+    for (uint32_t f = 0; f < kFramesInFlight; ++f) mesh_ind_fb_keys_[f].clear();
     copy_readback_.Shutdown();
     occ_readback_buf_.Shutdown();
     for (uint32_t f = 0; f < kFramesInFlight; ++f) pending_occ_queries_[f].clear();
@@ -1030,10 +1043,12 @@ void ParallelRecorder::StopPresentThread() {
 }
 
 bool ParallelRecorder::EnqueueAsyncPresent(uint32_t swap_idx, VkSemaphore wait_sem,
-                                           uint64_t pace_tick, uint64_t pres_seq) {
+                                           uint64_t pace_tick, uint64_t pres_seq,
+                                           uint32_t fg_batch_id, uint32_t fg_overlay_slot,
+                                           uint32_t fg_w, uint32_t fg_h) {
     EnsurePresentThreadStarted();
     if (!present_thread_running_) return false;
-    const size_t max_pending =
+    size_t max_pending =
         (ctx_ != nullptr && ctx_->swapchain_image_count > 1u)
             ? std::min<size_t>(kMaxPendingPresents, static_cast<size_t>(ctx_->swapchain_image_count - 1u))
             : 2u;
@@ -1046,7 +1061,38 @@ bool ParallelRecorder::EnqueueAsyncPresent(uint32_t swap_idx, VkSemaphore wait_s
         pthread_mutex_unlock(&present_mtx_);
         return false;
     }
-    present_queue_.push_back({swap_idx, wait_sem, pace_tick, pres_seq});
+    present_queue_.push_back({swap_idx, wait_sem, pace_tick, pres_seq,
+                              fg_batch_id, fg_overlay_slot, fg_w, fg_h, false, {}});
+    pthread_cond_signal(&present_work_cv_);
+    pthread_mutex_unlock(&present_mtx_);
+    return true;
+}
+
+bool ParallelRecorder::EnqueueAsyncPresentFused(const FrameGenManager::FusedSlot0Plan& fused_plan,
+                                                uint64_t pace_tick, uint64_t pres_seq) {
+    EnsurePresentThreadStarted();
+    if (!present_thread_running_) return false;
+    size_t max_pending =
+        (ctx_ != nullptr && ctx_->swapchain_image_count > 1u)
+            ? std::min<size_t>(kMaxPendingPresents, static_cast<size_t>(ctx_->swapchain_image_count - 1u))
+            : 2u;
+    pthread_mutex_lock(&present_mtx_);
+    while (!present_stop_ &&
+           (present_queue_.size() + (present_active_ ? 1u : 0u)) >= max_pending) {
+        pthread_cond_wait(&present_space_cv_, &present_mtx_);
+    }
+    if (present_stop_) {
+        pthread_mutex_unlock(&present_mtx_);
+        return false;
+    }
+    PendingPresent pp{};
+    pp.swap_idx = fused_plan.swap_idx;
+    pp.wait_sem = fused_plan.pres_sem;
+    pp.pace_tick = pace_tick;
+    pp.pres_seq = pres_seq;
+    pp.fg_fused = true;
+    pp.fg_fused_plan = fused_plan;
+    present_queue_.push_back(pp);
     pthread_cond_signal(&present_work_cv_);
     pthread_mutex_unlock(&present_mtx_);
     return true;
@@ -1080,25 +1126,47 @@ void ParallelRecorder::PresentThreadLoop() {
         if (present_pace_fn_ != nullptr && item.pace_tick != 0) {
             present_pace_fn_(item.pace_tick, present_pace_user_);
         }
-        const uint64_t t_qp0 = platform::NowNs();
-        VkPresentInfoKHR pi{};
-        pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
-        pi.waitSemaphoreCount = 1;
-        pi.pWaitSemaphores = &item.wait_sem;
-        pi.swapchainCount = 1;
-        pi.pSwapchains = &ctx_->swapchain;
-        pi.pImageIndices = &item.swap_idx;
-        ctx_->LockQueue();
-        platform::ExpectFlip(item.pres_seq, item.swap_idx);
-        const VkResult result = ctx_->QueuePresentKHR(ctx_->graphics_queue, &pi);
-        ctx_->UnlockQueue();
-        const bool queued = result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR;
-        if (!queued) platform::CancelFlip(item.pres_seq, item.swap_idx);
-        timeline::Set(item.pres_seq, timeline::PresentOk, queued);
-        const uint64_t t_qp1 = platform::NowNs();
-        const double pres_ms = static_cast<double>(t_qp1 - t_qp0) / 1e6;
-        if (queued && present_done_fn_ != nullptr) {
-            present_done_fn_(item.pres_seq, t_qp1, pres_ms, present_done_user_);
+        if (item.fg_fused && framegen_ != nullptr) {
+            uint64_t t_qp1 = 0;
+            double pres_ms = 0.0;
+            const bool queued = framegen_->PresentFusedSlot0(
+                item.fg_fused_plan, item.pres_seq, t_qp1, pres_ms);
+            if (queued && present_done_fn_ != nullptr) {
+                present_done_fn_(item.pres_seq, t_qp1, pres_ms, present_done_user_);
+            }
+        } else if (item.swap_idx == UINT32_MAX && item.fg_batch_id != UINT32_MAX && framegen_ != nullptr) {
+            uint64_t t_qp1 = 0;
+            double pres_ms = 0.0;
+            const bool queued = framegen_->PresentCapturedFrame(
+                item.fg_batch_id, item.wait_sem, item.pres_seq, perf_overlay_, item.fg_overlay_slot,
+                item.fg_w, item.fg_h, t_qp1, pres_ms);
+            if (queued && present_done_fn_ != nullptr) {
+                present_done_fn_(item.pres_seq, t_qp1, pres_ms, present_done_user_);
+            }
+        } else {
+            if (framegen_ != nullptr && framegen_->IsEnabled()) {
+                framegen_->CancelPendingFollowups(false);
+            }
+            const uint64_t t_qp0 = platform::NowNs();
+            VkPresentInfoKHR pi{};
+            pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+            pi.waitSemaphoreCount = 1;
+            pi.pWaitSemaphores = &item.wait_sem;
+            pi.swapchainCount = 1;
+            pi.pSwapchains = &ctx_->swapchain;
+            pi.pImageIndices = &item.swap_idx;
+            ctx_->LockQueue();
+            platform::ExpectFlip(item.pres_seq, item.swap_idx);
+            const VkResult result = ctx_->QueuePresentKHR(ctx_->graphics_queue, &pi);
+            ctx_->UnlockQueue();
+            const bool queued = result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR;
+            if (!queued) platform::CancelFlip(item.pres_seq, item.swap_idx);
+            timeline::Set(item.pres_seq, timeline::PresentOk, queued);
+            const uint64_t t_qp1 = platform::NowNs();
+            const double pres_ms = static_cast<double>(t_qp1 - t_qp0) / 1e6;
+            if (queued && present_done_fn_ != nullptr) {
+                present_done_fn_(item.pres_seq, t_qp1, pres_ms, present_done_user_);
+            }
         }
 
         pthread_mutex_lock(&present_mtx_);

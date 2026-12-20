@@ -516,7 +516,9 @@ int RunLocalContentSelfTest() {
             request(manager, root, cmd, 0);
             ok &= ReadSfcoWord(tls, 4) == 0 && !ReadCopyHandle(tls);
         }
-        for (uint32_t cmd : {7u, 11u, 12u, 50u, 110u, 999u}) request(manager, root, cmd, unsupported);
+        request(manager, root, 50u, 0);
+        ok &= !ReadCopyHandle(tls) && !ReadMoveHandle(tls);
+        for (uint32_t cmd : {7u, 11u, 12u, 110u, 999u}) request(manager, root, cmd, unsupported);
         for (uint32_t create : {100u, 101u}) {
             request(manager, root, create, 0);
             const uint32_t child = root ? ReadSfcoWord(tls, 4) : 0;
@@ -534,5 +536,115 @@ int RunLocalContentSelfTest() {
     }
     ipc->Shutdown();
     if (!ok) std::fprintf(stderr, "FAIL: local inventory and purchase event state\n");
+    return ok ? 0 : 1;
+}
+
+// Exercise the guest IPC interface, including the distinction between the
+// system setting and the application's negotiated launch language.
+int RunGameLanguageSelfTest() {
+    constexpr uint32_t tls_va = 0x1000, dest = 0x100000;
+    std::vector<uint8_t> ram(dest + 0x1000);
+    auto* tls = reinterpret_cast<uint32_t*>(ram.data() + tls_va);
+    auto ipc = std::make_unique<kernel::IpcHle>();
+    ipc->Init(ram.data(), nullptr, nullptr, nullptr, nullptr);
+    bool ok = true;
+    auto check = [&](bool passed, const char* name) {
+        if (!passed) std::fprintf(stderr, "Game language test failed: %s\n", name);
+        ok &= passed;
+    };
+    auto send = [&](uint32_t handle) {
+        check(ipc->SendSyncRequest(handle, tls_va) == 0 && ReadSfcoWord(tls, 2) == 0, "IPC reply");
+        return ReadSfcoWord(tls, 4);
+    };
+    uint32_t sm = 0;
+    std::memcpy(ram.data() + 0x2000, "sm:", 4);
+    check(!ipc->ConnectToNamedPort(&sm, 0x2000) && sm, "service manager");
+    auto open = [&](const char* name) {
+        uint32_t args[2]{};
+        std::memcpy(args, name, std::strlen(name));
+        BuildCmifReq(tls, 1, args, 2);
+        send(sm);
+        return ReadMoveHandle(tls);
+    };
+    const auto settings = open("set"), sys = open("set:sys"), app = open("appletOE");
+    auto domain = [&](uint32_t handle) {
+        BuildCmifReq(tls, 0, nullptr, 0);
+        tls[0] = 5;
+        return send(handle);
+    };
+    const auto root = domain(app);
+    BuildDomainReq(tls, root, 0, nullptr, 0);
+    const auto proxy = send(app);
+    BuildDomainReq(tls, proxy, 20, nullptr, 0);
+    const auto functions = send(app);
+    check(root && proxy && functions, "application functions");
+    auto matches = [&](uint32_t handle, const char* expected) {
+        const uint32_t words[] = {send(handle), ReadSfcoWord(tls, 5)};
+        char code[8]{};
+        std::memcpy(code, expected, std::strlen(expected));
+        check(std::memcmp(words, code, sizeof(code)) == 0, expected);
+    };
+    auto desired = [&](uint32_t mask, const char* expected) {
+        ipc->SetSupportedLanguages(mask);
+        BuildDomainReq(tls, functions, 21, nullptr, 0);
+        matches(app, expected);
+    };
+
+    desired(0, "en-US");
+    constexpr const char* codes[] = {
+        "en-US", "en-GB", "ja", "fr", "de", "es-419", "es", "it", "nl",
+        "fr-CA", "pt", "ru", "ko", "zh-Hant", "zh-Hans", "pt-BR", "pl", "th",
+    };
+    for (unsigned slot = 0; slot < std::size(codes); ++slot) {
+        ipc->SetSystemLanguage(slot);
+        desired(0, codes[slot]);
+        desired(1u | (1u << slot), codes[slot]);
+        desired(1u, "en-US");
+        BuildCmifReq(tls, 0, nullptr, 0);
+        matches(settings, codes[slot]);
+        std::memset(tls, 0, 256);
+        tls[0] = 16;
+        check(!ipc->SendSyncRequest(settings, tls_va) && tls[2] == 0 &&
+              std::strncmp(reinterpret_cast<const char*>(tls + 3), codes[slot], 8) == 0, "TIPC language");
+    }
+    ipc->SetSystemLanguage(9);
+    const uint32_t attempted_change[] = {'j' | ('a' << 8), 0};
+    BuildCmifReq(tls, 0, attempted_change, 2);
+    check(!ipc->SendSyncRequest(sys, tls_va) && ReadSfcoWord(tls, 2) != 0, "system setter unavailable");
+    desired(1u | (1u << 3), "fr");
+    desired(1u | (1u << 1), "en-US");
+    desired((1u << 1) | (1u << 4), "en-GB");
+    desired((1u << 2) | (1u << 4), "ja");
+    desired(1u << 31, "fr-CA");
+    ipc->SetSystemLanguage(6);
+    desired(1u | (1u << 5), "es-419");
+    ipc->SetSystemLanguage(10);
+    desired(1u | (1u << 15), "pt-BR");
+    ipc->SetSystemLanguage(999);
+    desired(0, "en-US");
+
+    // IDs for settings conversion are not application-mask bit indices.
+    for (uint32_t cmd : {3u, 6u}) {
+        BuildCmifReq(tls, cmd, nullptr, 0);
+        check(send(settings) == (cmd == 3 ? 15u : 18u), "available count");
+    }
+    const uint32_t id = 13;
+    BuildCmifReq(tls, 2, &id, 1);
+    matches(settings, "fr-CA");
+    const auto set_root = domain(settings);
+    std::memset(ram.data() + dest, 0xff, 256);
+    BuildDomainReq(tls, set_root, 5, nullptr, 0, 0, 0, 0, dest, 256);
+    check(send(settings) == 18 && !std::memcmp(ram.data() + dest, "ja\0", 3) &&
+          !std::memcmp(ram.data() + dest + 17 * 8, "pt-BR\0", 6) && ram[dest + 18 * 8] == 0xff,
+          "modern language list in receive buffer");
+    std::memset(ram.data() + dest, 0xff, 32);
+    BuildDomainReq(tls, set_root, 1, nullptr, 0);
+    const uint32_t c = 2 + tls[1];
+    tls[1] |= 3u << 10;
+    tls[c] = dest;
+    tls[c + 1] = 19u << 16;
+    check(send(settings) == 2 && !std::memcmp(ram.data() + dest + 8, "en-US\0", 6) &&
+          ram[dest + 16] == 0xff, "legacy list does not write partial codes");
+    ipc->Shutdown();
     return ok ? 0 : 1;
 }

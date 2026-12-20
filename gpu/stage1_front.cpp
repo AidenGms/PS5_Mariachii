@@ -235,6 +235,7 @@ void Stage1FrontEnd::Init(DeviceBumpBuffer* ubo_ring, size_t desc_stride) {
         kAmpereDrawFirstIndex, kAmpereDrawIndexCount,
         kAmpereDrawFirstVertex, kAmpereDrawVertexCount,
         kAmpereRootTableSelect, kAmpereRootTableLoad,
+        0x087u, 0x0A5u, 0x369u, 0x3DDu, 0x4A2u, 0x4CEu, 0x5A6u,
     };
     for (uint32_t m : shadow_excl_methods) shadow_excluded_[m] = 1;
     for (uint32_t m = kM3dMmeCodePtr; m <= kM3dMmeShadowRamControl; ++m) method_needs_action_[m] = 1;
@@ -243,7 +244,8 @@ void Stage1FrontEnd::Init(DeviceBumpBuffer* ubo_ring, size_t desc_stride) {
     // RT descriptors (0x200..0x27F) and kM3dRtControl are pure register writes tracked via kDirtyRt
     // and flushed lazily before draw / clear / zeta / compute / copy / EndFrame.
     const uint32_t action_methods[] = {
-        0x000u, 0x004u, 0x005u, 0x006u, 0x007u, 0x01Bu,
+        0x000u, 0x004u, 0x005u, 0x006u, 0x007u, 0x009u, 0x00Bu, 0x00Du, 0x01Bu, 0x01Eu,
+        0x044u, 0x05Au, 0x087u, 0x0A5u, 0x369u, 0x3DDu, 0x4A2u, 0x4CEu,
         kM3dProgramRegionLo, kM3dTscPoolLo, kM3dTicPoolLo,
         kM3dCbBindVs, kM3dCbBindTe, kM3dCbBindGs, kM3dCbBindFs,
         kM3dZetaAddrLo, kM3dZetaLayerOffset, kM3dClearSurface, kM3dSetZpassPixelCount, kM3dClearReportValue, kM3dSemReport,
@@ -1040,7 +1042,8 @@ void Stage1FrontEnd::Init(DeviceBumpBuffer* ubo_ring, size_t desc_stride) {
     for (uint32_t m = kM3dMmeCodePtr; m <= kM3dMmeBindData; ++m) compute_method_needs_action_[m] = 1;
     for (uint32_t m = 0x60u; m <= 0x6Du; ++m) compute_method_needs_action_[m] = 1;
     const uint32_t comp_action_methods[] = {
-        0x000u, 0x004u, 0x005u, 0x006u, 0x007u, 0x01Bu,
+        0x000u, 0x004u, 0x005u, 0x006u, 0x007u, 0x009u, 0x00Bu, 0x00Du, 0x01Bu, 0x01Eu,
+        0x044u, 0x05Au, 0x087u, 0x0A5u, 0x369u, 0x3DDu, 0x4A2u, 0x4CEu, 0x5A6u,
         0x0AFu, 0x0B0u, 0x107u, kM3dSemReport,
     };
     for (uint32_t m : comp_action_methods) compute_method_needs_action_[m] = 1;
@@ -1745,6 +1748,7 @@ void Stage1FrontEnd::SelectChannel(int32_t id) {
 
 void Stage1FrontEnd::SwitchChannel(uint32_t slot) {
     if (slot == cur_channel_) return;
+    MarkComputeBarrier(0u);
     ChannelState& o = channels_[cur_channel_];
     o.rem_words = rem_words_;
     o.rem_mode = rem_mode_;
@@ -2267,6 +2271,9 @@ void Stage1FrontEnd::BeginFrame(uint32_t frame_slot) {
     last_hle_cb_bank_ = 0u;
     std::fill_n(inline_scanned_, 128, InlineScan{});
     computes_.clear();
+    compute_barrier_pending_ = true;
+    compute_barrier_reason_ = 0u;
+    std::memset(prof_csbar_cnt_, 0, sizeof(prof_csbar_cnt_));
     gpu_copies_.clear();
     inline_copy_data_.clear();
     occ_spans_.clear();
@@ -2501,8 +2508,8 @@ void Stage1FrontEnd::UpdateActiveRt() {
             const uint32_t zh = regs_[kM3dZetaHeight];
             const uint32_t zd_raw = regs_[kM3dZetaDepth];
             const uint32_t zlayers = ((zd_raw >> 16) & 1u) ? 1u : ((zd_raw & 0xFFFFu) > 0u ? (zd_raw & 0xFFFFu) : 1u);
-            passes_.back().zeta_width = static_cast<uint16_t>(zw <= 4096u ? zw : 4096u);
-            passes_.back().zeta_height = static_cast<uint16_t>(zh <= 4096u ? zh : 4096u);
+            passes_.back().zeta_width = static_cast<uint16_t>(zw <= ParallelRecorder::kMaxRtDimW ? zw : ParallelRecorder::kMaxRtDimW);
+            passes_.back().zeta_height = static_cast<uint16_t>(zh <= ParallelRecorder::kMaxRtDimH ? zh : ParallelRecorder::kMaxRtDimH);
             passes_.back().zeta_layers = static_cast<uint16_t>(zlayers <= 8u ? zlayers : 8u);
             passes_.back().zeta_layer = static_cast<uint16_t>(regs_[kM3dZetaLayerOffset] & 0xFFFFu);
             if (rtw >= 1u && rth >= 1u) {
@@ -2598,8 +2605,8 @@ void Stage1FrontEnd::StartNewPass(bool clear_color, bool clear_depth) {
     const uint32_t zh = regs_[kM3dZetaHeight];
     const uint32_t zd_raw = regs_[kM3dZetaDepth];
     const uint32_t zlayers = ((zd_raw >> 16) & 1u) ? 1u : ((zd_raw & 0xFFFFu) > 0u ? (zd_raw & 0xFFFFu) : 1u);
-    pb.zeta_width = static_cast<uint16_t>(zw <= 4096u ? zw : 4096u);
-    pb.zeta_height = static_cast<uint16_t>(zh <= 4096u ? zh : 4096u);
+    pb.zeta_width = static_cast<uint16_t>(zw <= ParallelRecorder::kMaxRtDimW ? zw : ParallelRecorder::kMaxRtDimW);
+    pb.zeta_height = static_cast<uint16_t>(zh <= ParallelRecorder::kMaxRtDimH ? zh : ParallelRecorder::kMaxRtDimH);
     pb.zeta_layers = static_cast<uint16_t>(zlayers <= 8u ? zlayers : 8u);
     pb.zeta_layer = static_cast<uint16_t>(regs_[kM3dZetaLayerOffset] & 0xFFFFu);
     if (pb.rt_va == 0 && pb.zeta_va != 0 && zw >= 16u && zh >= 16u) {
@@ -2729,8 +2736,8 @@ void Stage1FrontEnd::EmitDrawPacket(uint32_t vertex_count, uint32_t instance_cou
             const uint32_t zh = regs_[kM3dZetaHeight];
             const uint32_t zd_raw = regs_[kM3dZetaDepth];
             const uint32_t zlayers = ((zd_raw >> 16) & 1u) ? 1u : ((zd_raw & 0xFFFFu) > 0u ? (zd_raw & 0xFFFFu) : 1u);
-            cur.zeta_width = static_cast<uint16_t>(zw <= 4096u ? zw : 4096u);
-            cur.zeta_height = static_cast<uint16_t>(zh <= 4096u ? zh : 4096u);
+            cur.zeta_width = static_cast<uint16_t>(zw <= ParallelRecorder::kMaxRtDimW ? zw : ParallelRecorder::kMaxRtDimW);
+            cur.zeta_height = static_cast<uint16_t>(zh <= ParallelRecorder::kMaxRtDimH ? zh : ParallelRecorder::kMaxRtDimH);
             cur.zeta_layers = static_cast<uint16_t>(zlayers <= 8u ? zlayers : 8u);
             cur.zeta_layer = static_cast<uint16_t>(regs_[kM3dZetaLayerOffset] & 0xFFFFu);
             if (cur.rt_va == 0 && zw >= 16u && zh >= 16u) {
@@ -2798,6 +2805,7 @@ void Stage1FrontEnd::EmitDrawPacket(uint32_t vertex_count, uint32_t instance_cou
     res.indirect_in_ssbo = false;
     res.ib_in_ssbo = false;
     res.has_vb_limits = false;
+    std::memset(res.vb_limit_bytes, 0, sizeof(res.vb_limit_bytes));
     res.is_maxwell_sass = maxwell_3d;
     res.pad_quad_ = 0u;
     res.quad_tri_count = 0u;
@@ -3698,6 +3706,7 @@ void Stage1FrontEnd::EmitDrawPacket(uint32_t vertex_count, uint32_t instance_cou
     }
     draws_.push_back(pkt);
     ++cur.draw_count;
+    MarkComputeBarrier(6u);
     // Subsequent instances can extend the newest packet. Publish only the
     // preceding full batches, backed by fixed-capacity storage until retirement.
     const uint32_t stable = static_cast<uint32_t>(draws_.size() - 1u);
@@ -3760,7 +3769,7 @@ void Stage1FrontEnd::QueueMacroWords(uint32_t method, const uint32_t* values, si
     }
 }
 
-void Stage1FrontEnd::EnqueueComputeQmd(const uint32_t qmd[64]) {
+void Stage1FrontEnd::EnqueueComputeQmd(const uint32_t qmd[64], bool force_barrier) {
     if (ubo_ring_ == nullptr || gpu_va_fn_ == nullptr) return;
     const uint64_t tp_q0 = prof_frame_ ? platform::NowNs() : 0ull;
     struct QmdProfGuard {
@@ -3769,6 +3778,24 @@ void Stage1FrontEnd::EnqueueComputeQmd(const uint32_t qmd[64]) {
     } qmd_prof{this, tp_q0};
     const bool maxwell_comp = IsMaxwellCompute();
     ComputeDispatchPacket cpkt{};
+    // Ampere QMD V03_00 (clc6c0qmd.h): only data-cache invalidates (qmd[5] bits 29:28 =
+    // INVALIDATE_SHADER_DATA_CACHE | INVALIDATE_TEXTURE_DATA_CACHE) or a non-zero QMD
+    // DEPENDENCE_COUNTER (qmd[4] bits 29:14) indicate an embedded pre-launch barrier.
+    // qmd[11] bits 17:16 is CWD_MEMBAR_TYPE (post-completion L1->L2 flush set on every QMD)
+    // and qmd[5] bits 31:30 are I-cache / C-cache invalidates — neither is a compute RAW barrier.
+    const bool qmd_emb_bar =
+        !maxwell_comp &&
+        (((qmd[5] & 0x30000000u) != 0u) || (((qmd[4] >> 14) & 0xFFFFu) != 0u));
+    const bool has_bar = compute_barrier_pending_ || force_barrier || qmd_emb_bar;
+    cpkt.barrier_flags = kCsBarrierTracked | (has_bar ? kCsBarrierBefore : 0u);
+    if (__builtin_expect(prof_frame_, 0)) {
+        if (has_bar) {
+            const uint8_t r = compute_barrier_pending_ ? compute_barrier_reason_ : 8u;
+            ++prof_csbar_cnt_[r < 9u ? r : 9u];
+        } else {
+            ++prof_csbar_cnt_[9u]; // elided
+        }
+    }
     cpkt.is_maxwell_sass = maxwell_comp;
     cpkt.tex_cb_slot = static_cast<uint8_t>(compute_tex_cb_index_ & 0x1Fu);
     if ((qmd[12] & 0xFFFF0000u) == 0x7E740000u) {
@@ -3839,6 +3866,7 @@ void Stage1FrontEnd::EnqueueComputeQmd(const uint32_t qmd[64]) {
         cpkt.tsc_pool_va = (ctsc >= 0x100000ull) ? ctsc : tsc_pool_va_;
         cpkt.before_pass_index = CurrentBeforePassIndex();
         EnqueueCompute(cpkt);
+        compute_barrier_pending_ = false;
         if (!passes_.empty() && cpkt.before_pass_index == passes_.size()) {
             current_rt_set_hash_ = 0; // force pass boundary so mid-pass compute runs before subsequent draws
         }
@@ -3846,6 +3874,7 @@ void Stage1FrontEnd::EnqueueComputeQmd(const uint32_t qmd[64]) {
     }
     if (!maxwell_comp) {
         static constexpr uint32_t kRelSlots[3] = {24u, 28u, 52u};
+        bool released_any = false;
         for (uint32_t base : kRelSlots) {
             const uint32_t fl = qmd[base + 1u];
             if ((fl & (1u << 23)) == 0) continue;
@@ -3878,6 +3907,10 @@ void Stage1FrontEnd::EnqueueComputeQmd(const uint32_t qmd[64]) {
                 if (SemaphoreWord(dst, &cur) && cur > pay) pay = cur;
             }
             ReleaseSemaphore(dst, pay, four_w);
+            released_any = true;
+        }
+        if (released_any) {
+            // QMD completion semaphore releases notify the CPU/ring without stalling subsequent SKED dispatches.
         }
     }
 }
@@ -3933,7 +3966,9 @@ void Stage1FrontEnd::SignalComputeQmd(uint64_t qmd_addr, uint32_t arg) {
                 const uint8_t* src = gpu_va_fn_(req.addr, gpu_va_user_);
                 if (!src) continue;
                 std::memcpy(qmd, src, sizeof(qmd));
-                st->deps = static_cast<int32_t>((qmd[4] >> 14) & 0xFFFFu) + st->deferred;
+                const int32_t init_deps = static_cast<int32_t>((qmd[4] >> 14) & 0xFFFFu);
+                st->waited_on_dep = (init_deps > 0);
+                st->deps = init_deps + st->deferred;
                 st->deferred = 0;
                 st->loaded = true;
                 st->completed = false;
@@ -3942,6 +3977,7 @@ void Stage1FrontEnd::SignalComputeQmd(uint64_t qmd_addr, uint32_t arg) {
         } else if (req.action == 7u || req.action == 12u) {
             const int32_t delta = (req.action == 7u) ? -static_cast<int32_t>(req.count)
                                                      : static_cast<int32_t>(req.count);
+            if (req.action == 7u) st->waited_on_dep = true;
             if (!st->loaded || st->completed) {
                 st->deferred += delta;
                 continue;
@@ -3957,7 +3993,8 @@ void Stage1FrontEnd::SignalComputeQmd(uint64_t qmd_addr, uint32_t arg) {
         if (!src) continue;
         std::memcpy(qmd, src, sizeof(qmd));
         st->completed = true;
-        EnqueueComputeQmd(qmd);
+        const bool dep_bar = (i > 0u) || st->waited_on_dep;
+        EnqueueComputeQmd(qmd, dep_bar);
         if ((qmd[16] & 1u) != 0u && pcount < 256u) {
             const uint32_t da = (qmd[16] >> 1) & 7u;
             if (da == 4u || da == 3u || da == 1u) {
@@ -4842,6 +4879,7 @@ void Stage1FrontEnd::WriteMethod(uint32_t method, uint32_t value, uint32_t subch
     }
     if (method == 0x7u) { // Puller SemaphoreOperation: 2 = release, 1 / 4 / 8 = acquire (equal, >=, mask)
         const uint32_t op = value & 0xFu;
+        if (op == 1u || op == 4u || op == 8u) MarkComputeBarrier(4u);
         if (op == 2u) {
             // Puller RELEASE_SIZE bit 24: 0 = 16-byte long report (with timestamp), 1 = 4-byte short release.
             ReleaseSemaphore(pull_sem_addr_, pull_sem_payload_, ((value >> 24) & 1u) == 0u);
@@ -4853,6 +4891,11 @@ void Stage1FrontEnd::WriteMethod(uint32_t method, uint32_t value, uint32_t subch
             ch.acq_value = pull_sem_payload_;
             suspend_now_ = true;
         }
+        return;
+    }
+    if (method == 0x9u || method == 0xBu || method == 0xDu || method == 0x1Eu) {
+        // Puller FB_FLUSH / MEM_OP_B / MEM_OP_D / NVC56F_WFI
+        MarkComputeBarrier(5u);
         return;
     }
     if (method == 0x1Bu) { // Puller SemaphoreRelease
@@ -5320,6 +5363,9 @@ void Stage1FrontEnd::WriteMethod(uint32_t method, uint32_t value, uint32_t subch
                     const bool skip_guest_copy =
                         queued_gpu_copy &&
                         IsInsideGpuWrittenSsbo(dma_src_addr_, dma_line_len_);
+                    if (skip_guest_copy && queued_gpu_copy && !gpu_copies_.empty()) {
+                        gpu_copies_.back().skip_cpu_copy = 1u;
+                    }
                     size_t done = skip_guest_copy ? dma_line_len_ : 0u;
                     if (!skip_guest_copy && gpu_va_span_fn_ != nullptr) {
                         while (done < dma_line_len_) {
@@ -5394,6 +5440,14 @@ void Stage1FrontEnd::WriteMethod(uint32_t method, uint32_t value, uint32_t subch
                         }
                         const bool skip_guest_ml =
                             queued_gpu_copy && IsInsideGpuWrittenSsbo(dma_src_addr_, ssz_pre);
+                        if (skip_guest_ml && queued_gpu_copy) {
+                            for (size_t gi = gpu_copies_.size(); gi > 0u; --gi) {
+                                auto& g = gpu_copies_[gi - 1u];
+                                if (g.kind != GpuCopyKind::DmaBufferCopy ||
+                                    g.before_compute_index != static_cast<uint32_t>(computes_.size())) break;
+                                g.skip_cpu_copy = 1u;
+                            }
+                        }
                         if (!skip_guest_ml) {
                             for (uint32_t ly = 0; ly < lines; ++ly) {
                                 const uint64_t sbase = dma_src_addr_ + static_cast<uint64_t>(ly) * dma_pitch_in_;
@@ -5889,11 +5943,29 @@ void Stage1FrontEnd::WriteMethod(uint32_t method, uint32_t value, uint32_t subch
             }
             return;
         }
-        if (method == kM3dSemReport &&
-            ((value & 3u) == 0u || ((value & 3u) == 2u && ((value >> 23) & 0x1Fu) == 0u))) {
-            const uint64_t sem_va = (static_cast<uint64_t>(compute_regs_[kM3dSemAddrHi]) << 32) |
-                                    compute_regs_[kM3dSemAddrLo];
-            ReleaseSemaphore(sem_va, compute_regs_[kM3dSemPayload], ((value >> 28) & 1u) == 0u);
+        if (method == 0x044u || method == 0x0A5u) {
+            MarkComputeBarrier(1u);
+            return;
+        }
+        if (method == 0x087u || method == 0x369u || method == 0x3DDu || method == 0x5A6u) {
+            MarkComputeBarrier(2u);
+            return;
+        }
+        if (method == 0x4A2u || method == 0x4CEu) {
+            MarkComputeBarrier(3u);
+            return;
+        }
+        if (method == 0x05Au) {
+            if ((value & 3u) == 1u) MarkComputeBarrier(4u); // Acquire only (Release/Report does not stall SKED)
+            return;
+        }
+        if (method == kM3dSemReport) {
+            if ((value & 3u) == 1u) MarkComputeBarrier(4u);
+            if ((value & 3u) == 0u || ((value & 3u) == 2u && ((value >> 23) & 0x1Fu) == 0u)) {
+                const uint64_t sem_va = (static_cast<uint64_t>(compute_regs_[kM3dSemAddrHi]) << 32) |
+                                        compute_regs_[kM3dSemAddrLo];
+                ReleaseSemaphore(sem_va, compute_regs_[kM3dSemPayload], ((value >> 28) & 1u) == 0u);
+            }
         }
         return;
     }
@@ -6013,8 +6085,8 @@ m3d_action_fast:
                 const uint32_t zh = regs_[kM3dZetaHeight];
                 const uint32_t zd_raw = regs_[kM3dZetaDepth];
                 const uint32_t zlayers = ((zd_raw >> 16) & 1u) ? 1u : ((zd_raw & 0xFFFFu) > 0u ? (zd_raw & 0xFFFFu) : 1u);
-                pb.zeta_width = static_cast<uint16_t>(zw <= 4096u ? zw : 4096u);
-                pb.zeta_height = static_cast<uint16_t>(zh <= 4096u ? zh : 4096u);
+                pb.zeta_width = static_cast<uint16_t>(zw <= ParallelRecorder::kMaxRtDimW ? zw : ParallelRecorder::kMaxRtDimW);
+                pb.zeta_height = static_cast<uint16_t>(zh <= ParallelRecorder::kMaxRtDimH ? zh : ParallelRecorder::kMaxRtDimH);
                 pb.zeta_layers = static_cast<uint16_t>(zlayers <= 8u ? zlayers : 8u);
                 pb.zeta_layer = static_cast<uint16_t>(regs_[kM3dZetaLayerOffset] & 0xFFFFu);
                 if (pb.rt_va == 0 && pb.zeta_va != 0 && zw >= 16u && zh >= 16u) {
@@ -6041,6 +6113,7 @@ m3d_action_fast:
     }
 
     case kM3dClearSurface: {
+        MarkComputeBarrier(6u);
         if (__builtin_expect(channel_rt_stale_, 0)) {
             jit_ctx_.state_dirty_mask &= ~kDirtyRt;
             UpdateActiveRt();
@@ -6160,8 +6233,8 @@ m3d_action_fast:
                 const uint32_t zh = regs_[kM3dZetaHeight];
                 const uint32_t zd_raw = regs_[kM3dZetaDepth];
                 const uint32_t zlayers = ((zd_raw >> 16) & 1u) ? 1u : ((zd_raw & 0xFFFFu) > 0u ? (zd_raw & 0xFFFFu) : 1u);
-                pb.zeta_width = static_cast<uint16_t>(zw <= 4096u ? zw : 4096u);
-                pb.zeta_height = static_cast<uint16_t>(zh <= 4096u ? zh : 4096u);
+                pb.zeta_width = static_cast<uint16_t>(zw <= ParallelRecorder::kMaxRtDimW ? zw : ParallelRecorder::kMaxRtDimW);
+                pb.zeta_height = static_cast<uint16_t>(zh <= ParallelRecorder::kMaxRtDimH ? zh : ParallelRecorder::kMaxRtDimH);
                 pb.zeta_layers = static_cast<uint16_t>(zlayers <= 8u ? zlayers : 8u);
                 pb.zeta_layer = static_cast<uint16_t>(regs_[kM3dZetaLayerOffset] & 0xFFFFu);
                 if (pb.rt_va == 0 && zw >= 16u && zh >= 16u) {
@@ -6275,8 +6348,26 @@ m3d_action_fast:
         break;
     }
 
+    case 0x044u: // WAIT_FOR_IDLE
+    case 0x0A5u: // WAIT_FOR_IDLE_SCG_TYPE
+        MarkComputeBarrier(1u);
+        break;
+    case 0x087u: // INVALIDATE_SHADER_CACHES
+    case 0x369u: // INVALIDATE_SHADER_CACHES_NO_WFI
+        MarkComputeBarrier(2u);
+        break;
+    case 0x3DDu: // INVALIDATE_TEXTURE_DATA_CACHE
+    case 0x4A2u: // INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI
+    case 0x4CEu: // INVALIDATE_TEXTURE_DATA_CACHE_ALT
+        MarkComputeBarrier(3u);
+        break;
+    case 0x05Au: // REPORT_SEMAPHORE_EXECUTE
+        if ((value & 3u) == 1u) MarkComputeBarrier(4u);
+        break;
+
     case kM3dSemReport: {
         const uint32_t op = value & 3u;
+        if (op == 1u) MarkComputeBarrier(4u);
         const uint32_t rpt = (value >> 23) & 0x1Fu;
         const bool long_rep = ((value >> 28) & 1u) == 0u;
         // Release, or ReportOnly of Report::Payload (GPU timestamps); short_query is bit 28.
@@ -7366,6 +7457,10 @@ void Stage1FrontEnd::EndFrame() {
                       kM3dMacroBase + top_sl[3] * 2u, prof_macro_slot_cnt_[top_sl[3]], static_cast<double>(top_ns[3]) / 1e6,
                       kM3dMacroBase + top_sl[4] * 2u, prof_macro_slot_cnt_[top_sl[4]], static_cast<double>(top_ns[4]) / 1e6,
                       kM3dMacroBase + top_sl[5] * 2u, prof_macro_slot_cnt_[top_sl[5]], static_cast<double>(top_ns[5]) / 1e6);
+        platform::Log("PROF_LIVE_CSBAR: elided=%u | frm=%u wfi=%u inv_sh=%u inv_tex=%u sem=%u puller=%u draw=%u copy=%u qmd_dep=%u",
+                      prof_csbar_cnt_[9], prof_csbar_cnt_[0], prof_csbar_cnt_[1], prof_csbar_cnt_[2],
+                      prof_csbar_cnt_[3], prof_csbar_cnt_[4], prof_csbar_cnt_[5], prof_csbar_cnt_[6],
+                      prof_csbar_cnt_[7], prof_csbar_cnt_[8]);
         prof_frame_ = false;
     }
     if (dbg_state_ && dbg_state_->flag_profile_once.load(std::memory_order_acquire) != 0u) {

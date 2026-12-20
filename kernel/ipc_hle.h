@@ -87,7 +87,8 @@ public:
         if (!ver.empty()) display_version_ = ver;
     }
     void SetSupportedLanguages(uint32_t mask) { supported_languages_ = mask; }
-    static uint64_t ResolveDesiredLanguageCode(uint32_t supported_languages);
+    void SetSystemLanguage(unsigned slot);
+    static uint64_t ResolveDesiredLanguageCode(uint32_t supported_languages, unsigned preferred = 0);
     void SetProgramId(uint64_t program_id);
     void SetSdmcDir(const char* path);
     const char* SdmcDir() const { return sdmc_dir_; }
@@ -207,6 +208,8 @@ private:
     const loader::NupArchive* nup_ = nullptr;
     std::string display_version_ = "1.0.0";
     uint32_t supported_languages_ = 0u;
+    unsigned system_language_ = 0;
+    bool ReplyLanguageQuery(uint32_t* tls, uint32_t cmd, const uint32_t* args, bool domain);
     uint64_t program_id_ = 0x0100000000010000ull;
     uint64_t vromfs_reads_ = 0;
     uint64_t overwritten_units_ = 0;
@@ -348,6 +351,7 @@ private:
         size_t cursor = 0;
     };
     std::unordered_map<uint32_t, SaveDirState> save_dirs_;
+    std::unordered_map<uint32_t, std::string> domain_save_roots_;
     struct LibraryAppletState {
         uint32_t applet_id = 0;
         uint32_t mode = 0;
@@ -554,7 +558,7 @@ private:
         uint32_t syncpt = kVdecSyncptBase;
         std::atomic<uint32_t> event_handle{0};
         pthread_mutex_t ready_mtx = PTHREAD_MUTEX_INITIALIZER;
-        bool ready_running = true;
+        bool ready_running = false;
         int32_t wait_slot = -1;
         uint32_t wait_val = 0;
         video::Nx2VideoEngine engine{};
@@ -641,6 +645,7 @@ private:
     };
     std::deque<Vi2PendingFlip> vi2_pending_flips_;
     uint32_t vi2_rel_seq_ = 0;
+    uint32_t vi2_rel_overflow_count_ = 0;
     std::atomic<uint32_t> vi2_rel_issued_{0};
     std::atomic<bool> vi2_rel_wait_seen_{false};
     struct Vi2RelWaiter {

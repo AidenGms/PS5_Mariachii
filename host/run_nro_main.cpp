@@ -122,6 +122,7 @@ bool ParseRgbExpect(const char* spec, RgbExpect* out) {
 int RunCoreSchedSelfTest();
 int RunMultiPadSelfTest();
 int RunLocalContentSelfTest();
+int RunGameLanguageSelfTest();
 
 int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--core-sched-self-test") == 0) {
@@ -132,6 +133,9 @@ int main(int argc, char** argv) {
     }
     if (argc >= 2 && std::strcmp(argv[1], "--local-content-self-test") == 0) {
         return RunLocalContentSelfTest();
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--game-language-self-test") == 0) {
+        return RunGameLanguageSelfTest();
     }
     if (argc < 2) {
         std::fprintf(stderr,
@@ -364,6 +368,7 @@ int main(int argc, char** argv) {
     kernel.Ipc().SetSdmcDir(sdmc_dir.c_str());
     kernel.Ipc().SetHeadlessFastPresent(true);
     kernel.Ipc().SetOunceHomebrewMode(loaded.is_ounce);
+    kernel.Ipc().SetSupportedLanguages(loaded.meta.supported_languages);
     (void)kernel.ConfigureHeapOverride(heap_bytes);
 
     loader::RomFsView nro_romfs;

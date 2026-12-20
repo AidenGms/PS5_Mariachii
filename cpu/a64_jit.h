@@ -63,7 +63,8 @@ public:
     // (<1.75 GiB free) or huge committed cache (>=448 MiB) so steady gameplay never freezes.
     size_t MaybeReclaimColdCache(uint64_t dm_free_bytes, bool on_scene_transition = false);
     // Unconditionally runs a quiescent-epoch cache reset + decommit (used by MaybeReclaimColdCache & tests).
-    size_t ReclaimColdCacheNow();
+    size_t ReclaimColdCacheNow(int restore_prio = 730);
+    size_t FlatTableEntries() const { return flat_table_entries_; }
     uint32_t JitEpoch() const { return jit_epoch_.load(std::memory_order_acquire); }
     size_t CommittedCodeBytes() const { return jit_mem_.CommittedBytes(); }
 
@@ -90,7 +91,10 @@ public:
 private:
     using TrampolineFn = void (*)(CpuState* state, void* rx_code);
     static constexpr uint64_t kFlatTableBase = 0x08000000ull;
-    static constexpr size_t kFlatTableEntries = 24u * 1024u * 1024u; // covers [0x08000000..0x0E000000), zero collisions!
+    static constexpr size_t kFlatTableMaxEntries = 64u * 1024u * 1024u; // covers [0x08000000..0x18000000) (main+subsdk+sdk), demand-paged!
+    static constexpr size_t kFlatTableFallbackEntries = 24u * 1024u * 1024u;
+    static constexpr size_t kFlatChunkShift = 18u; // 262,144 entries = 1 MiB per dirty tracking chunk
+    static constexpr size_t kFlatChunkCount = kFlatTableMaxEntries >> kFlatChunkShift;
 
     void EmitTrampoline();
     void EmitFastSvcStub();
@@ -109,9 +113,11 @@ private:
     std::atomic<FastSvcFn> fast_svc_fn_{nullptr};
     void* fast_svc_user_ = nullptr;
     size_t trampoline_end_offset_ = 0;
-    uint32_t* flat_table_ = nullptr; // 32-bit byte offset from jit_mem_.RxBase() (0 = uncompiled; 96 MiB vs 192 MiB)
+    uint32_t* flat_table_ = nullptr; // 32-bit byte offset from jit_mem_.RxBase() (0 = uncompiled; demand-paged)
+    size_t flat_table_entries_ = 0;
     bool flat_table_mmapped_ = false;
     size_t flat_table_hi_ = 0;
+    uint8_t flat_table_chunk_dirty_[kFlatChunkCount]{};
 
     static constexpr uint32_t kPreemptBitReclaim = 0x80000000u;
     struct alignas(64) CoreActiveSlot {

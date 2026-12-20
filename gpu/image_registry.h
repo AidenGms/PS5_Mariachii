@@ -89,6 +89,7 @@ public:
         uint64_t layer_stride = 0;
         uint64_t face_bytes = 0;
         uint64_t last_used_frame = 0;
+        uint64_t last_render_frame = 0;
         uint32_t width = 0;
         uint32_t height = 0;
         uint32_t depth = 1;
@@ -108,7 +109,8 @@ public:
 
     void AddRt(uint16_t slot, uint64_t gpu_va, uint32_t width, uint32_t height,
                VkFormat vk_fmt, bool is_srgb, uint64_t last_used_frame,
-               bool has_unorm, bool has_e5b9g9r9, bool has_r32_uint, bool supports_storage);
+               bool has_unorm, bool has_e5b9g9r9, bool has_r32_uint, bool supports_storage,
+               uint64_t last_render_frame = UINT64_MAX);
 
     void AddDepth(uint16_t slot, uint64_t gpu_va, uint32_t width, uint32_t height,
                   uint32_t layers, uint32_t mip_levels, uint64_t layer_stride,

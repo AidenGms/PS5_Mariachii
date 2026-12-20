@@ -14,26 +14,27 @@ struct TitleLanguage {
     const char* control;
     const char* tag;
     uint8_t related;
+    const char* game_code = nullptr; // Case-sensitive guest code for numbered control slots.
 };
 inline constexpr TitleLanguage kTitleLanguages[] = {
-    {"AmericanEnglish", "en", 1},
-    {"BritishEnglish", "en-gb", 0},
-    {"Japanese", "ja", 2},
-    {"French", "fr", 9},
-    {"German", "de", 4},
-    {"LatinAmericanSpanish", "es-419", 6},
-    {"Spanish", "es", 5},
-    {"Italian", "it", 7},
-    {"Dutch", "nl", 8},
-    {"CanadianFrench", "fr-ca", 3},
-    {"Portuguese", "pt", 15},
-    {"Russian", "ru", 11},
-    {"Korean", "ko", 12},
-    {"TraditionalChinese", "zh-hant", 13},
-    {"SimplifiedChinese", "zh-hans", 14},
-    {"BrazilianPortuguese", "pt-br", 10},
-    {"Polish", "pl", 16},
-    {"Thai", "th", 17},
+    {"AmericanEnglish", "en", 1, "en-US"},
+    {"BritishEnglish", "en-gb", 0, "en-GB"},
+    {"Japanese", "ja", 2, "ja"},
+    {"French", "fr", 9, "fr"},
+    {"German", "de", 4, "de"},
+    {"LatinAmericanSpanish", "es-419", 6, "es-419"},
+    {"Spanish", "es", 5, "es"},
+    {"Italian", "it", 7, "it"},
+    {"Dutch", "nl", 8, "nl"},
+    {"CanadianFrench", "fr-ca", 3, "fr-CA"},
+    {"Portuguese", "pt", 15, "pt"},
+    {"Russian", "ru", 11, "ru"},
+    {"Korean", "ko", 12, "ko"},
+    {"TraditionalChinese", "zh-hant", 13, "zh-Hant"},
+    {"SimplifiedChinese", "zh-hans", 14, "zh-Hans"},
+    {"BrazilianPortuguese", "pt-br", 10, "pt-BR"},
+    {"Polish", "pl", 16, "pl"},
+    {"Thai", "th", 17, "th"},
     // The remaining tags are for named records, not numbered control slots.
     {"Turkish", "tr", 18},
     {"Ukrainian", "uk", 19},
@@ -46,6 +47,14 @@ inline constexpr unsigned kLanguageCount = std::size(kTitleLanguages);
 inline constexpr unsigned kNeutralLanguage = kLanguageCount;
 inline constexpr unsigned kUnknownLanguage = 255;
 inline constexpr unsigned SafeLanguage(unsigned index) { return index < kLanguageCount ? index : 0; }
+
+inline constexpr unsigned SafeGameLanguage(unsigned slot) { return slot < kControlSlots ? slot : 0; }
+
+inline constexpr unsigned GameLanguageIndex(std::string_view code) {
+    for (unsigned i = 0; i < kControlSlots; ++i)
+        if (code == kTitleLanguages[i].game_code || code == kTitleLanguages[i].tag) return i;
+    return 0;
+}
 
 inline unsigned LanguageTag(std::string_view tag) {
     for (unsigned i = 0; i < kLanguageCount; ++i)

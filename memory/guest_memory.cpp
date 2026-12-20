@@ -3603,33 +3603,50 @@ void GuestMemory::PackWorkerLoop() {
         const bool transition = (scene_transition_reclaim_.load(std::memory_order_acquire) != 0u);
         const bool gameplay = !transition && !aggressive_pack && elapsed_sec >= 85u;
         constexpr uint64_t mib = 1ull << 20;
-        constexpr uint64_t kColdMaintWater = 6144ull * mib; // 6.0 GiB Fat/Slim-safe DM Free target
-        constexpr uint64_t kCleanRoWater = 6656ull * mib;   // 6.5 GiB target for zero-SSD-write Clean-RO discard
-        // Track 10s unpack & swap-refault rates to adapt cold_maint age without stalling cold reclaim
-        // during normal open-world streaming.
+        constexpr uint64_t kColdMaintWater = 6144ull * mib;    // 6.0 GiB boot/load headroom target
+        constexpr uint64_t kCleanRoWater = 6656ull * mib;      // 6.5 GiB boot/load Clean-RO target
+        constexpr uint64_t kGameplayColdWater = 2560ull * mib; // Stay asleep during active gameplay when DM free >= 2.5 GiB
+        // Track 10s swap-refault, unpack-fault, and demand-read rates to adapt cold_maint age
+        // and back off immediately whenever live working-set pages are being churned.
         static uint32_t s_gov_sec = 0u;
         static uint64_t s_gov_refaults = 0u;
+        static uint64_t s_gov_unpacks = 0u;
+        static uint64_t s_gov_reads = 0u;
         static uint32_t s_cold_maint_extra_age = 0u;
         static uint32_t s_swap_backoff_until = 0u;
+        static uint32_t s_cold_maint_backoff_until = 0u;
         if (now_sec < s_gov_sec) {
             s_gov_sec = now_sec;
             s_gov_refaults = residency_.refaults.load(std::memory_order_relaxed);
+            s_gov_unpacks = unpack_faults_.load(std::memory_order_relaxed);
+            s_gov_reads = residency_.reads.load(std::memory_order_relaxed);
             s_cold_maint_extra_age = 0u;
             s_swap_backoff_until = 0u;
+            s_cold_maint_backoff_until = 0u;
         } else if (now_sec >= s_gov_sec + 10u) {
             const uint64_t cur_ref = residency_.refaults.load(std::memory_order_relaxed);
+            const uint64_t cur_unp = unpack_faults_.load(std::memory_order_relaxed);
+            const uint64_t cur_rds = residency_.reads.load(std::memory_order_relaxed);
             const uint64_t delta_ref = (cur_ref >= s_gov_refaults) ? (cur_ref - s_gov_refaults) : 0u;
+            const uint64_t delta_unp = (cur_unp >= s_gov_unpacks) ? (cur_unp - s_gov_unpacks) : 0u;
+            const uint64_t delta_rds = (cur_rds >= s_gov_reads) ? (cur_rds - s_gov_reads) : 0u;
             s_gov_sec = now_sec;
             s_gov_refaults = cur_ref;
-            if (delta_ref > 8u) {
-                s_cold_maint_extra_age = std::min<uint32_t>(15u, s_cold_maint_extra_age + 10u);
-                s_swap_backoff_until = now_sec + 10u;
-            } else if (delta_ref > 4u) {
-                s_cold_maint_extra_age = std::min<uint32_t>(10u, s_cold_maint_extra_age + 5u);
-            } else if (delta_ref == 0u && s_cold_maint_extra_age > 0u) {
+            s_gov_unpacks = cur_unp;
+            s_gov_reads = cur_rds;
+            if (delta_ref > 8u || delta_unp > 32u || delta_rds > 8u) {
+                s_cold_maint_extra_age = std::min<uint32_t>(40u, s_cold_maint_extra_age + 15u);
+                s_swap_backoff_until = now_sec + 30u;
+                s_cold_maint_backoff_until = now_sec + 30u;
+            } else if (delta_ref > 4u || delta_unp > 12u || delta_rds > 3u) {
+                s_cold_maint_extra_age = std::min<uint32_t>(25u, s_cold_maint_extra_age + 5u);
+                if (s_swap_backoff_until < now_sec + 10u) s_swap_backoff_until = now_sec + 10u;
+            } else if (delta_ref == 0u && delta_unp == 0u && delta_rds == 0u && s_cold_maint_extra_age > 0u) {
                 s_cold_maint_extra_age = (s_cold_maint_extra_age >= 5u) ? (s_cold_maint_extra_age - 5u) : 0u;
             }
         }
+        const uint64_t eff_cold_maint_water = gameplay ? kGameplayColdWater : kColdMaintWater;
+        const uint64_t eff_clean_ro_water = gameplay ? kGameplayColdWater : kCleanRoWater;
         // Fragmentation alone justifies compaction, not parking the live working set.
         const uint64_t park_water = (transition ? 5120u : gameplay ? 320u : aggressive_pack ? 4096u : 2304u) * mib;
         const uint64_t pack_water = (transition ? 4096u : gameplay ? 320u : aggressive_pack ? 2048u : 1792u) * mib;
@@ -3662,21 +3679,22 @@ void GuestMemory::PackWorkerLoop() {
         uint64_t flex_hole_bytes = calc_flex_holes();
         const uint64_t flex_free_above_floor = (flex_avail_pre > 32ull * mib) ? (flex_avail_pre - 32ull * mib) : 0ull;
         uint64_t flex_headroom_bytes = flex_free_above_floor + flex_hole_bytes;
-        // Fat/Slim-safe Cold Maintenance Band (up to 5.5 GiB DM Free), plus zero-DM/zero-SSD
-        // FlexRAM pre-cooling once a title commits >= 3.5 GiB of boot heap so cold boot/title
-        // pages compress into free PS5 Flexible Memory before heavy gameplay levels load.
+        // Fat/Slim-safe Cold Maintenance Band (up to 6.0 GiB DM Free during boot/load, 2.5 GiB
+        // during active gameplay so live workloads stay completely free of background packing faults),
+        // plus zero-DM/zero-SSD FlexRAM pre-cooling during boot once heap commits >= 3.5 GiB.
         const bool boot_flex_precool =
-            have_ms && !emerg && !transition && elapsed_sec >= 15u &&
+            have_ms && !emerg && !transition && !gameplay && elapsed_sec >= 15u &&
             dm_blocks_live_.load(std::memory_order_relaxed) >= 1792u &&
             flex_avail_pre >= 128ull * mib;
         const bool cold_maint =
             have_ms && !emerg && !transition && elapsed_sec >= 8u &&
-            (ms.free_bytes < kCleanRoWater || boot_flex_precool);
+            now_sec >= s_cold_maint_backoff_until &&
+            (ms.free_bytes < eff_clean_ro_water || boot_flex_precool);
         const uint64_t flex_rot_thresh = (ms.free_bytes < (5376ull * mib)) ? (96ull * mib) : (80ull * mib);
         const bool need_flex_rotate =
             have_ms && !emerg && !transition &&
             swap_preallocated_.load(std::memory_order_relaxed) &&
-            ms.free_bytes < kColdMaintWater &&
+            ms.free_bytes < eff_cold_maint_water &&
             flex_headroom_bytes < flex_rot_thresh &&
             now_sec >= s_swap_backoff_until &&
             host_io_active_.load(std::memory_order_acquire) == 0u;
@@ -3948,7 +3966,7 @@ void GuestMemory::PackWorkerLoop() {
             for (size_t& pc : pack_cursors) pc = 0;
         }
         const uint32_t trans_sec = transition_start_sec_.load(std::memory_order_acquire);
-        const bool pure_boot_precool = boot_flex_precool && ms.free_bytes >= kColdMaintWater;
+        const bool pure_boot_precool = boot_flex_precool && ms.free_bytes >= eff_cold_maint_water;
         const uint32_t cold_maint_gen_age = (pure_boot_precool ? 25u : 10u) + s_cold_maint_extra_age;
         const uint32_t pack_age = (emerg || transition) ? 0u : (critical ? 5u : (cold_maint ? cold_maint_gen_age : (gameplay ? 50u : (urgent ? 8u : 15u))));
         const size_t max_attempts = transition ? 32768u : (emerg ? 4096u : (critical ? 2048u : (urgent ? 1024u : (cold_maint ? ((ms.free_bytes < (5376ull << 20)) ? 8192u : 4096u) : 384u))));
@@ -4214,7 +4232,7 @@ void GuestMemory::PackWorkerLoop() {
                     if (!cur_emerg && !cur_transition && !cold_maint && ms.free_bytes >= high_water) {
                         break;
                     }
-                    if (cold_maint && !cur_emerg && ms.free_bytes >= kCleanRoWater &&
+                    if (cold_maint && !cur_emerg && ms.free_bytes >= eff_clean_ro_water &&
                         flex_avail < 128ull * mib) {
                         break;
                     }
@@ -4460,7 +4478,7 @@ void GuestMemory::PackWorkerLoop() {
                             !texcold_flex_only && dm_cap_ok &&
                             (zsz <= kMaxFlexBlock &&
                              (cur_emerg || cur_transition ||
-                              (cold_maint && ms.free_bytes < kColdMaintWater && zsz <= cold_dm_max) ||
+                              (cold_maint && ms.free_bytes < eff_cold_maint_water && zsz <= cold_dm_max) ||
                               (ms.free_bytes < high_water &&
                                (ms.free_bytes >= 512ull * 1024 * 1024 || zsz <= 32768u))));
                         // Reserve the last 96 MiB of zero-DM Flex headroom exclusively for swap-protected
@@ -4635,7 +4653,7 @@ void GuestMemory::PackWorkerLoop() {
             const uint64_t pdm_cur = packed_dm_bytes_.load(std::memory_order_relaxed);
             const bool reads_quiet = (dm_last_rd == 0u || dm_now_ns < dm_last_rd ||
                                       dm_now_ns - dm_last_rd >= 50'000'000ull);
-            const bool do_flex = ms.free_bytes < kColdMaintWater &&
+            const bool do_flex = ms.free_bytes < eff_cold_maint_water &&
                                  flex_headroom_bytes < (80ull * mib);
             const bool allow_drain_now =
                 (reads_quiet || flex_headroom_bytes < (64ull * mib) || pdm_cur > (32ull * mib) ||

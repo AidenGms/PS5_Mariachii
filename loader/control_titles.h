@@ -4,6 +4,7 @@
 #include <zlib.h>
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <string_view>
@@ -22,10 +23,25 @@ struct ControlTitles {
         return std::string(v);
     }
     static uint32_t SupportedLanguages(const uint8_t* data, size_t bytes) {
-        if (bytes < 0x3030) return 0u;
+        if (!data || bytes < 0x3030) return 0u;
         uint32_t mask = 0u;
         std::memcpy(&mask, data + 0x302C, sizeof(mask));
         return mask;
+    }
+    // A shortcut may launch an extracted application without a library scan.
+    static uint32_t ExefsLanguages(std::string_view exefs) {
+        if (!exefs.ends_with("/exefs")) return 0;
+        const std::string root(exefs.substr(0, exefs.size() - 6));
+        for (const char* path : {"/control.nacp", "/control/control.nacp"}) {
+            FILE* fp = std::fopen((root + path).c_str(), "rb");
+            if (!fp) continue;
+            uint32_t mask = 0;
+            const bool found = std::fseek(fp, 0x302c, SEEK_SET) == 0 &&
+                               std::fread(&mask, sizeof(mask), 1, fp) == 1;
+            std::fclose(fp);
+            if (found && mask) return mask;
+        }
+        return 0;
     }
     std::vector<std::string> aliases;
     LocalizedTitles localized;

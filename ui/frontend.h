@@ -28,7 +28,7 @@ struct LaunchSelection {
     char monogram[4] = "NX";
 };
 
-enum class FrontendMode { Normal, TestLaunch, TestMenu, TestArtwork, TestMotion, TestHome, HomeOnce };
+enum class FrontendMode { Normal, TestLaunch, TestMenu, TestArtwork, TestMotion, TestHome, HomeOnce, TestLanguage };
 
 class MariachiiFrontend {
 public:

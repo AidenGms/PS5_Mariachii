@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gpu/framegen/lsfg4_loader.h"
 #include "ui/avatars.h"
 #include "ui/events.h"
 #include "ui/library.h"
@@ -39,10 +40,12 @@ enum class Page {
     Songs,
     Overlay,
     Display,
+    FrameGenSetup,
     ClearArtwork,
     Controls,
     Profile,
     Language,
+    GameLanguage,
     About,
     Licenses,
     Search,
@@ -105,6 +108,7 @@ public:
     }
     const TitleEntry* Selected() const;
     Page Current() const { return page_; }
+    bool LanguagePicker() const { return page_ == Page::Language || page_ == Page::GameLanguage; }
     MenuSound Sound() const { return sound_; }
     uint32_t PlayingSong() const {
         return SongIndex(page_ == Page::Songs ? static_cast<uint32_t>(row_) : cfg_.music_track);
@@ -127,6 +131,8 @@ public:
     void BeginArtworkClear(ArtworkService& artwork);
     unsigned AvatarTabs() const { return kPermanentGroups + unsigned(cfg_.christmas_gift && christmas_ready_); }
     unsigned AvatarCandidate() const { return candidate_; }
+    void RefreshLsfg4Status();
+    const gpu::Lsfg4Inspection& Lsfg4Info() const { return lsfg4_info_; }
     void ReleaseImages(UiRenderer& renderer, int32_t keep_cover = -1, int wheel = -1, int background = -1);
 
 private:
@@ -252,6 +258,7 @@ private:
     float deadline_ = 0;
     bool armed_ = false;
     Page studio_return_ = Page::Studio;
+    gpu::Lsfg4Inspection lsfg4_info_{};
 };
 
 } // namespace mariachii::ui

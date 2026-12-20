@@ -45,6 +45,7 @@ SOURCES = {
     "sce_sys/pic0.dds": "platform/ps5/sce_sys/pic0.dds",
     "sce_sys/pic1.dds": "platform/ps5/sce_sys/pic1.dds",
     "ui/LICENSE-Mariachii.txt": "LICENSE",
+    "framegen/network.fgw": "gpu/framegen/models/network.fgw",
     **{"ui/" + name: "ui/assets/" + name for name in STATIC_UI},
 }
 MEMBERS = tuple(sorted((*RUNTIME, *SOURCES)))

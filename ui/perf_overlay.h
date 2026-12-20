@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <pthread.h>
 
 namespace mariachii::ui {
 
@@ -33,8 +34,14 @@ class PerfOverlay {
 public:
     static constexpr uint32_t kHistoryLen = 120;
 
+    PerfOverlay();
+    ~PerfOverlay();
+    PerfOverlay(const PerfOverlay&) = delete;
+    PerfOverlay& operator=(const PerfOverlay&) = delete;
+
     void Configure(UiRenderer* renderer, const MariachiiConfig& cfg, const char* title_name);
     void PushFrameSample(const PerfFrameSample& s);
+    void SetFrameGenStatus(FrameGenMode mode, float base_fps, float output_fps, uint32_t target_fps);
 
     // Cycle overlay mode live in-game (Off -> Minimal -> Compact -> Full)
     void CycleMode();
@@ -72,6 +79,11 @@ private:
     uint64_t shader_active_until_ns_ = 0;
     uint32_t recent_shader_compiled_ = 0;
     float recent_shader_ms_ = 0.0f;
+    std::atomic<uint32_t> fg_mode_{0u};
+    std::atomic<uint32_t> fg_base_fps_x10_{0u};
+    std::atomic<uint32_t> fg_output_fps_x10_{0u};
+    std::atomic<uint32_t> fg_target_fps_{120u};
+    pthread_mutex_t mtx_{};
 };
 
 } // namespace mariachii::ui

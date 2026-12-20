@@ -839,16 +839,30 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
             if (best) chosen = best;
 #ifndef MARIACHII_HOST_BUILD
             // The driver lists 119.88 Hz modes only while the output runs at 119.88 Hz, and then flips on every
-            // vblank whatever mode the swapchain uses: hold each flip two vblanks so a ~60 Hz mode paces at ~60.
+            // vblank whatever mode the swapchain uses: default to holding two vblanks (60 Hz) for Frontend and
+            // native 60 FPS gameplay, and switch dynamically to rate=0 (119.88 Hz) when Adaptive FrameGen targets >60 FPS.
             bool fast_output = false;
-            for (const auto& m : mlist) fast_output |= m.parameters.refreshRate > 61000u;
+            uint32_t max_hz = chosen ? chosen->parameters.refreshRate : 60000u;
+            for (const auto& m : mlist) {
+                if (m.parameters.refreshRate > max_hz) max_hz = m.parameters.refreshRate;
+                fast_output |= m.parameters.refreshRate > 61000u;
+            }
+            display_supports_120hz = fast_output;
+            display_max_refresh_mhz = fast_output ? std::max(max_hz, 119880u) : (max_hz > 0u ? max_hz : 60000u);
+            high_refresh_output_active = false;
             if (chosen && fast_output && chosen->parameters.refreshRate <= 61000u) {
                 const int fr = wsi_videoout_set_flip_rate(1);
                 platform::SetFlipCadence(119880u, fr == 0 ? 2u : 0u);
-                platform::Log("vk_wsi: 119.88 Hz output, %u mHz mode: flip rate 1 (rc=%d)", chosen->parameters.refreshRate, fr);
+                platform::Log("vk_wsi: 119.88 Hz display ready (max=%u mHz), %u mHz base mode: flip rate 1 (rc=%d)",
+                              display_max_refresh_mhz, chosen->parameters.refreshRate, fr);
             } else if (chosen) {
                 platform::SetFlipCadence(chosen->parameters.refreshRate, 1u);
             }
+#else
+            display_max_refresh_mhz = chosen && chosen->parameters.refreshRate > 0u
+                                          ? chosen->parameters.refreshRate
+                                          : 60000u;
+            display_supports_120hz = (display_max_refresh_mhz > 61000u);
 #endif
             if (chosen) {
                 VkDisplaySurfaceCreateInfoKHR dsci{};
@@ -996,6 +1010,26 @@ void VkContext::Shutdown() {
         DestroyInstance(instance, nullptr);
         instance = VK_NULL_HANDLE;
     }
+}
+
+bool VkContext::SetHighRefreshOutput(bool enable) {
+    const bool want = enable && display_supports_120hz;
+    if (high_refresh_output_active == want) return want;
+#ifndef MARIACHII_HOST_BUILD
+    const int rate = want ? 0 : 1;
+    const int rc = wsi_videoout_set_flip_rate(rate);
+    if (rc == 0) {
+        high_refresh_output_active = want;
+        platform::UpdateFlipDivisor(want ? 1u : 2u);
+        platform::Log("vk_wsi: output flip rate -> %d (%s)",
+                      rate, want ? "119.88 Hz Adaptive FrameGen" : "59.94 Hz Native");
+    } else {
+        platform::Log("vk_wsi: WARN wsi_videoout_set_flip_rate(%d) failed (rc=%d)", rate, rc);
+    }
+#else
+    high_refresh_output_active = want;
+#endif
+    return high_refresh_output_active;
 }
 
 uint32_t VkContext::FindMemoryType(uint32_t type_bits, VkMemoryPropertyFlags required) const {

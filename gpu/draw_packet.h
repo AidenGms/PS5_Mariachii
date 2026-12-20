@@ -451,6 +451,11 @@ struct DrawFrameArenas {
     }
 };
 
+// ComputeDispatchPacket::barrier_flags bits (uses the 4-byte alignment padding at offset 44..47,
+// preserving exact .mframe binary layout; legacy captures leave this 0 and use hazard overlap).
+constexpr uint32_t kCsBarrierTracked = 1u << 0;
+constexpr uint32_t kCsBarrierBefore  = 1u << 1;
+
 // KeplerCompute QMD dispatch packet interleaved with graphics PassBatches.
 struct ComputeDispatchPacket {
     uint64_t code_va = 0;
@@ -459,6 +464,7 @@ struct ComputeDispatchPacket {
     uint32_t shared_mem = 0xC000;
     uint32_t local_mem = 0;
     uint32_t cbuf_mask = 0;
+    uint32_t barrier_flags = 0;     // kCsBarrierTracked | kCsBarrierBefore
     uint64_t cbuf_gpu_va[8]{};      // host ubo_ring_ snapshot GPU VA
     uint32_t cbuf_size[8]{};
     uint64_t guest_cbuf_va[8]{};    // guest GPU VA for TIC/SSBO lookup
@@ -480,6 +486,9 @@ struct ComputeDispatchPacket {
     bool is_maxwell_sass = false;
     uint8_t tex_cb_slot = 2u;
 };
+static_assert(offsetof(ComputeDispatchPacket, barrier_flags) == 44u &&
+                  offsetof(ComputeDispatchPacket, cbuf_gpu_va) == 48u,
+              "ComputeDispatchPacket::barrier_flags must occupy the 4B padding before cbuf_gpu_va");
 
 // Ordered GPU-to-GPU blit/copy/clear packet emitted by Fermi2D (0x902D) and MaxwellDMA (0xB0B5/0xC0B5)
 // so live VRAM render targets, volumes, depth maps, and GPU-written buffers stay 100% coherent on GPU!
@@ -499,7 +508,8 @@ struct GpuCopyPacket {
     uint8_t src_rt_fmt = 0;
     uint8_t dst_rt_fmt = 0;
     uint8_t filter_linear = 0;
-    uint8_t dst_linear = 0;   // pitch-linear destination: guest buffer the CPU can read back
+    uint8_t dst_linear = 0;    // pitch-linear destination: guest buffer the CPU can read back
+    uint8_t skip_cpu_copy = 0; // Stage1Front skipped fastmem memcpy (src was GPU-written)
     uint32_t dst_pitch = 0;
     uint16_t src_layer = 0;   // 2D-array / volume slice index (Fermi2D src.layer / DMA src_params.layer)
     uint16_t dst_layer = 0;   // destination slice index (Fermi2D dst.layer / DMA dst_params.layer)

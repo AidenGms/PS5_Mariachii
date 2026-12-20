@@ -96,6 +96,7 @@ bool Players::Switch(MariachiiConfig& cfg, unsigned slot, const std::string& nam
         next.data_root = cfg.data_root;
         next.offline = cfg.offline;
         next.interface_language = cfg.interface_language;
+        next.game_language = cfg.game_language;
         next.profile = slot;
         next.player = name;
         next.avatar = slot;

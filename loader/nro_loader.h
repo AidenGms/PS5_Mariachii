@@ -47,6 +47,7 @@ struct NroMetadata {
     std::vector<std::string> alternate_titles;
     LocalizedTitles localized_titles;
     std::string version;
+    uint32_t supported_languages = 0;
     uint64_t program_id = 0;
     uint64_t library_id = 0; // Only for builds without a module ID.
     uint64_t file_size = 0;

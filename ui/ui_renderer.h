@@ -65,6 +65,9 @@ public:
     static constexpr uint32_t kVirtualW = 1920;
     static constexpr uint32_t kVirtualH = 1080;
     static constexpr uint32_t kFrameSlots = 2;
+    // Extra dedicated instance-buffer slots (index 2 for FrameGen Slot 0, index 3 for follow-ups)
+    // so concurrent primary / Slot 0 / follow-up overlay draws never alias GPU vertex buffers.
+    static constexpr uint32_t kOverlaySlots = kFrameSlots + 2u;
     static constexpr uint32_t kMaxInstances = 4096;
     // Keep two adjacent shelves warm through rapid reversals. Each has seven
     // visible tiles and two neighbors at each end. Pin both sides of a dissolve.
@@ -141,7 +144,7 @@ public:
 
     // Noto Sans in medium, bold and large display sizes.
     void PrepareTitles(const GameLibrary& lib, unsigned interface_language,
-                       bool show_language_picker = false);
+                       bool show_language_picker = false, unsigned game_language = 0);
     bool HasTitleGlyph(uint32_t codepoint) const;
     bool HasGlyphs(const char* text) const;
     float MeasureText(const char* text, float px_size, bool bold = false) const;
@@ -196,14 +199,14 @@ private:
     VkSampler sampler_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout dsl_ = VK_NULL_HANDLE;
     VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
-    VkDescriptorSet desc_sets_[kFrameSlots][kMaxTextures]{};
+    VkDescriptorSet desc_sets_[kOverlaySlots][kMaxTextures]{};
 
     VkPipelineLayout bg_layout_ = VK_NULL_HANDLE;
     VkPipeline bg_pipe_ = VK_NULL_HANDLE;
     VkPipelineLayout quad_layout_ = VK_NULL_HANDLE;
     VkPipeline quad_pipe_ = VK_NULL_HANDLE;
 
-    gpu::DeviceBumpBuffer inst_buf_[kFrameSlots]{};
+    gpu::DeviceBumpBuffer inst_buf_[kOverlaySlots]{};
     GpuTex textures_[kMaxTextures]{};
     TitleFont title_font_;
     uint32_t next_free_tex_ = kFirstDynamic, first_cover_ = kFirstDynamic;

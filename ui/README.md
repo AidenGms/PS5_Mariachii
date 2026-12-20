@@ -12,7 +12,7 @@ The launcher and controller viewer run directly on the application's Vulkan devi
 | Launch a game or confirm a choice | Cross |
 | Return or cancel | Circle |
 | Add or remove a favorite | Triangle on a game |
-| Choose a language before adding games | Triangle on empty Home |
+| Choose the interface language before adding games | Triangle on empty Home |
 | Scan for games again | Cross on empty Home |
 | Open game options | Square |
 | Open Settings | Options |
@@ -48,7 +48,11 @@ Each profile that opens Home with the pack installed from December 1 through Jan
 
 When Home has no games, it displays setup instructions on a plain background. Put supported game files in `/data/mariachii/roms` and press Cross to refresh the library. The recommended format is `.nup`. Homebrew applications in `.nro` format are also supported. These formats require no separate system files.
 
-Open **Settings → Language** or press Triangle on empty Home. Use the directional buttons to highlight a language. Cross applies it to menus and available game titles together. Circle cancels. English is the default. The grid follows the 20 most common gaming languages in the November 2026 [Steam survey](https://store.steampowered.com/hwsurvey/?l=english). Each language has a native name, an English label and a regional flag.
+Open **Settings → Interface Language** or press Triangle on empty Home. Use the directional buttons to highlight a language. Cross applies it to menus and available game titles together. Circle cancels. English is the default. The grid follows the 20 most common gaming languages in the November 2026 [Steam survey](https://store.steampowered.com/hwsurvey/?l=english). Each language has a native name, an English label and a regional flag.
+
+Open **Settings → System/Game Language** to choose the preferred language for games on this profile. The 18 options include regional variants, Polish and Thai. Cross saves your choice for the next launch. Circle cancels. The default is English (US). New profiles inherit both language choices and can change them independently.
+
+A game may have its own language setting. When a game asks for a supported language, Mariachii first tries the selected language, then a related regional variant, then US or UK English, then the first language the game lists. If the game lists no languages, it receives your preference. The [application language slots](https://switchbrew.org/wiki/NACP_Format) and [system language codes](https://switchbrew.org/wiki/Settings_services) use different orders.
 
 The footers display GitHub and X credits. The QR code on the About screen is for GitHub. All credits are display-only on the console.
 
@@ -69,7 +73,7 @@ Select **Settings → Controllers → Explore controllers**. L1 and R1 switch mo
 
 ## Mariachii GameDB
 
-The shared **Language** setting determines the displayed names in Home and Library, including sorting and search. Changing it preserves the selected game, artwork identity, in-game language and saves.
+The **Interface Language** setting determines the displayed names in Home and Library, including sorting and search. Changing it preserves the selected game, artwork identity, in-game language and saves.
 
 Home first checks the application's embedded names, including compressed language tables. For missing translations, it looks up the application ID in the bundled [Wikidata CC0 catalog](assets/GameDB.txt) (`gamedb.cc0`). An update can use its base application’s record. A cached Switchbrew entry can supply a public name when the package has only an internal label.
 

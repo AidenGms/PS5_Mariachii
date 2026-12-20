@@ -173,9 +173,11 @@ void Menu::GoTo(Page page, int row) {
         draft_ = page == Page::Search ? query_ : cfg_.player;
         caps_ = true;
     }
+    if (page == Page::Display || page == Page::FrameGenSetup) RefreshLsfg4Status();
     if (page == Page::Diary) ResolveDiaryPage();
-    if (page == Page::Language) {
-        row_ = static_cast<int>(SafeInterface(cfg_.interface_language));
+    if (LanguagePicker()) {
+        row_ = int(page == Page::Language ? SafeInterface(cfg_.interface_language)
+                                          : GameLanguageCell(cfg_.game_language));
         font_dirty_ = true;
     }
     if (page == Page::Studio) {
@@ -187,10 +189,10 @@ void Menu::GoTo(Page page, int row) {
 void Menu::Back() {
     switch (page_) {
         case Page::Themes: GoTo(Page::Settings); break;
-        case Page::Access: GoTo(Page::Settings, 8); break;
+        case Page::Access: GoTo(Page::Settings, 9); break;
         case Page::Players:
             if (!cfg_.profile_ready) { Notify(Words(cfg_.interface_language).profile_error); break; }
-            if (players_from_settings_) GoTo(Page::Settings, 9);
+            if (players_from_settings_) GoTo(Page::Settings, 10);
             else GoTo(Page::Profile);
             break;
         case Page::Saves: GoTo(Page::Options, 1); break;
@@ -216,17 +218,19 @@ void Menu::Back() {
         case Page::Songs: GoTo(Page::Audio); break;
         case Page::Overlay: GoTo(Page::Settings, 2); break;
         case Page::Display: GoTo(Page::Settings, 3); break;
+        case Page::FrameGenSetup: GoTo(Page::Display, 3); break;
         case Page::Controls:
             if (controls_from_game_) { controls_from_game_ = false; GoTo(Page::Options, 4); }
             else GoTo(Page::Settings, 4);
             break;
+        case Page::GameLanguage: GoTo(Page::Settings, 7); break;
         case Page::Language:
             if (settings_origin_) GoTo(Page::Settings, 6);
             else GoTo(Page::Browse);
             break;
         case Page::Licenses: GoTo(Page::About); break;
         case Page::About:
-            if (settings_origin_) GoTo(Page::Settings, 10);
+            if (settings_origin_) GoTo(Page::Settings, 11);
             else GoTo(Page::Browse);
             break;
         case Page::Profile:
@@ -253,7 +257,7 @@ void Menu::Back() {
 int Menu::RowCount() const {
     switch (page_) {
         case Page::Options: return Selected() && Selected()->ready_to_launch ? 7 : 6;
-        case Page::Settings: return 11;
+        case Page::Settings: return 12;
         case Page::Access: return 3;
         case Page::Themes: return MariachiiConfig::kThemes;
         case Page::Players: return std::max(1, int(players_.size()) + int(free_player_ != 0));
@@ -266,7 +270,7 @@ int Menu::RowCount() const {
         case Page::Overlay: return 4;
         case Page::Audio: return 5;
         case Page::Songs: return static_cast<int>(kMenuSongs.size());
-        case Page::Display: return 8;
+        case Page::Display: return 11;
         case Page::Controls: return 6;
         case Page::Sort: return 4;
         case Page::Decision: return 2;
@@ -290,7 +294,7 @@ void Menu::ChangeOption(int step) {
     };
     if (page_ == Page::Settings) {
         if (row_ == 0) ChooseTheme(cycle(cfg_.Theme(), MariachiiConfig::kThemes));
-        else if (row_ == 7) cfg_.start_page = cycle(cfg_.start_page, 3);
+        else if (row_ == 8) cfg_.start_page = cycle(cfg_.start_page, 3);
         else return;
     } else if (page_ == Page::Access) {
         if (row_ == 0) toggle(cfg_.large_text);
@@ -311,20 +315,31 @@ void Menu::ChangeOption(int step) {
         if (row_ == 3) cfg_.overlay_hotkey = cycle(cfg_.overlay_hotkey, 3);
     } else if (page_ == Page::Display) {
         if (row_ == 0) toggle(cfg_.vsync_locked_60);
-        if (row_ == 1) toggle(cfg_.background_art);
-        if (row_ == 2) toggle(cfg_.show_logos);
-        if (row_ == 3) toggle(cfg_.clock24);
-        if (row_ == 4 || row_ == 5) {
-            if (cfg_.offline) { Notify(Words(cfg_.interface_language).privacy); return; }
-            toggle(row_ == 4 ? cfg_.download_events : cfg_.download_artwork);
-            if (row_ == 5 && cfg_.download_artwork) artwork_paused_ = false;
+        if (row_ == 1) {
+            cfg_.frame_gen_mode = static_cast<FrameGenMode>(
+                cycle(static_cast<uint32_t>(cfg_.frame_gen_mode), static_cast<int>(FrameGenMode::Count)));
+            if (cfg_.frame_gen_mode == FrameGenMode::Lsfg4) RefreshLsfg4Status();
         }
-        if (row_ == 6) {
+        if (row_ == 2) {
+            const uint32_t next_idx = cycle(MariachiiConfig::FrameGenTargetIndex(cfg_.frame_gen_target_fps),
+                                            static_cast<int>(MariachiiConfig::kFrameGenTargetCount));
+            cfg_.frame_gen_target_fps = MariachiiConfig::kFrameGenTargetPresets[next_idx];
+        }
+        if (row_ == 3) return;
+        if (row_ == 4) toggle(cfg_.background_art);
+        if (row_ == 5) toggle(cfg_.show_logos);
+        if (row_ == 6) toggle(cfg_.clock24);
+        if (row_ == 7 || row_ == 8) {
+            if (cfg_.offline) { Notify(Words(cfg_.interface_language).privacy); return; }
+            toggle(row_ == 7 ? cfg_.download_events : cfg_.download_artwork);
+            if (row_ == 8 && cfg_.download_artwork) artwork_paused_ = false;
+        }
+        if (row_ == 9) {
             if (Players::SetOffline(cfg_, !cfg_.offline))
                 sound_ = cfg_.offline ? MenuSound::Enable : MenuSound::Disable;
             else Notify("Couldn't save settings");
         }
-        if (row_ == 1 || row_ == 2) {
+        if (row_ == 4 || row_ == 5) {
             artwork_key_.clear();
             scene_ = outgoing_ = {};
         }
@@ -398,16 +413,23 @@ MenuAction Menu::Confirm() {
                 settings_origin_ = 1;
                 GoTo(Page::Language);
                 break;
-            case 8: GoTo(Page::Access); break;
-            case 9: OpenPlayers(true); break;
-            case 10:
+            case 7: GoTo(Page::GameLanguage); break;
+            case 9: GoTo(Page::Access); break;
+            case 10: OpenPlayers(true); break;
+            case 11:
                 settings_origin_ = 1;
                 GoTo(Page::About);
                 break;
             default: ChangeOption(1); break;
         }
-    } else if (page_ == Page::Language) {
-        if (cfg_.interface_language != unsigned(row_)) {
+    } else if (LanguagePicker()) {
+        if (page_ == Page::GameLanguage) {
+            const unsigned choice = kGameGrid[row_];
+            if (cfg_.game_language != choice) {
+                cfg_.game_language = choice;
+                dirty_ = true;
+            }
+        } else if (cfg_.interface_language != unsigned(row_)) {
             cfg_.interface_language = SafeInterface(row_);
             for (auto& item : library_.Entries()) item.SelectLanguage(cfg_.CatalogLanguage());
             RefreshTitles();
@@ -435,11 +457,29 @@ MenuAction Menu::Confirm() {
         Back();
         sound_ = MenuSound::Confirm;
         Notify("Avatar updated");
-    } else if (page_ == Page::Display && row_ == 7) {
+    } else if (page_ == Page::Display && row_ == 3) {
+        RefreshLsfg4Status();
+        GoTo(Page::FrameGenSetup);
+    } else if (page_ == Page::FrameGenSetup) {
+        RefreshLsfg4Status();
+        if (lsfg4_info_.IsReady()) {
+            sound_ = MenuSound::Confirm;
+            Notify("LSFG 4 DLL detected and verified");
+        } else {
+            sound_ = MenuSound::Notice;
+            Notify(lsfg4_info_.status == gpu::Lsfg4Status::OlderVersionLsfg3Only
+                       ? "Update Lossless Scaling to 3.3+ for LSFG 4"
+                       : "Lossless.dll not found in framegen folder");
+        }
+    } else if (page_ == Page::Display && row_ == 10) {
         GoTo(Page::ClearArtwork);
     } else if (page_ == Page::About || page_ == Page::Licenses) Back();
     else ChangeOption(1);
     return MenuAction::None;
+}
+
+void Menu::RefreshLsfg4Status() {
+    lsfg4_info_ = gpu::InspectLsfg4Directory(cfg_.data_root);
 }
 
 MenuAction Menu::UpdateKeyboard(const MenuInput& in) {
@@ -689,7 +729,7 @@ MenuAction Menu::HandleInput(const MenuInput& in, float now) {
         return MenuAction::None;
     }
     if (page_ == Page::ClearArtwork) {
-        if (in.Tap(1)) GoTo(Page::Display, 7);
+        if (in.Tap(1)) GoTo(Page::Display, 10);
         else if (in.Tap(3)) return MenuAction::ClearArtwork;
         return MenuAction::None;
     }
@@ -726,9 +766,11 @@ MenuAction Menu::HandleInput(const MenuInput& in, float now) {
     if (page_ != Page::Browse) {
         if (in.Tap(1)) Back();
         else if (page_ == Page::About && in.Tap(2)) GoTo(Page::Licenses);
-        else if (page_ == Page::Language) {
+        else if (LanguagePicker()) {
             if (in.Tap(0)) return Confirm();
-            row_ = browse::Move(row_, dx, dy, kInterfaceCount, 4);
+            if (page_ == Page::GameLanguage)
+                row_ = browse::Move(row_, dx, dy, std::size(kGameGrid), kGameColumns);
+            else row_ = browse::Move(row_, dx, dy, kInterfaceCount, 4);
         } else if (page_ == Page::Profile) {
             const int shift = int(in.Tap(5)) - int(in.Tap(4));
             const int group = candidate_ / kAvatarsPerGroup;
@@ -1050,7 +1092,7 @@ void Menu::UpdateDownloads(UiRenderer& ren, ArtworkService& artwork) {
     if (Launching() || !cfg_.profile_ready || cfg_.NeedsDownloadNotice()) return;
     UpdateEvents(ren);
     if (artwork_paused_) return;
-    const bool updated = artwork.Update(library_, cfg_, ArtworkTarget(), page_ == Page::Language);
+    const bool updated = artwork.Update(library_, cfg_, ArtworkTarget(), LanguagePicker());
     UpdateArtwork(updated, artwork.Progress());
 }
 

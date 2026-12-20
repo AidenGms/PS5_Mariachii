@@ -408,11 +408,11 @@ inline bool CheckGeneratedTargets(gpu::ParallelRecorder& recorder) {
         });
     };
     if (!add(1, 320, 240, 17) || !add(2, 512, 512, now - 600) || !add(3, 512, 512, now - 601) ||
-        !recorder.RestoreImageHistory(source)) return false;
+        !add(4, 4096, 50, 17) || !recorder.RestoreImageHistory(source)) return false;
     auto verify = [&](uint32_t expected) {
         uint32_t mask = 0;
         return recorder.CaptureImageHistory([](void* cookie, const H& h, const uint8_t* data, size_t bytes) {
-            if (h.slot > 3 || h.kind != H::Color || bytes != size_t{h.width} * h.height * 2) return false;
+            if (h.slot > 4 || h.kind != H::Color || bytes != size_t{h.width} * h.height * 2) return false;
             *static_cast<uint32_t*>(cookie) |= 1u << h.slot;
             return std::all_of(data, data + bytes, [&](uint8_t v) { return v == h.slot; });
         }, &mask) && mask == expected;
@@ -420,16 +420,20 @@ inline bool CheckGeneratedTargets(gpu::ParallelRecorder& recorder) {
     std::vector<gpu::PassBatch> passes;
     std::vector<gpu::DrawResources> resources;
     recorder.ResolveDrawTextures(&guest, passes, {}, resources, translate, nullptr);
-    if (!verify((1u << 1) | (1u << 2))) return false;
+    if (!verify((1u << 1) | (1u << 2) | (1u << 4))) return false;
     recorder.PurgeForSceneTransition(&guest, translate, nullptr);
-    if (!verify(1u << 1)) return false;
+    if (!verify((1u << 1) | (1u << 4))) return false;
     const uint64_t va = source[0].header.gpu_va;
     const std::pair<uint64_t, uint64_t> adjacent{va + source[0].data.size(), 4096};
     const std::pair<uint64_t, uint64_t> remap{va + 65536, 65536};
+    const uint64_t strip_va = 0x8000000ull + 4ull * 0x100000ull;
+    const std::pair<uint64_t, uint64_t> strip_unmap{strip_va, 4096};
     recorder.InvalidateTextureRanges(&adjacent, 1, true);
     recorder.InvalidateTextureRanges(&remap, 1);
-    if (!verify(1u << 1)) return false;
+    if (!verify((1u << 1) | (1u << 4))) return false;
     recorder.InvalidateTextureRanges(&remap, 1, true);
+    if (!verify(1u << 4)) return false;
+    recorder.InvalidateTextureRanges(&strip_unmap, 1, true);
     return verify(0);
 }
 

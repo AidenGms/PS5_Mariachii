@@ -4,10 +4,12 @@
 
 #include "cpu/a64_jit.h"
 #include "gpu/debug_server.h"
+#include "gpu/framegen/framegen_manager.h"
 #include "gpu/parallel_recorder.h"
 #include "gpu/stage1_front.h"
 #include "gpu/vk_context.h"
 #include "kernel/microkernel.h"
+#include "loader/control_titles.h"
 #include "loader/multi_nso_loader.h"
 #include "loader/nro_loader.h"
 #include "loader/pfs0_romfs.h"
@@ -15,6 +17,7 @@
 #include "loader/nup_archive.h"
 #include "loader/virtual_romfs.h"
 #include "platform/memory_account.h"
+#include "platform/ps5/flip_observer.h"
 #include "platform/ps5/log.h"
 #include "ui/perf_overlay.h"
 
@@ -149,6 +152,7 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
         }
     }
     auto recorder = std::make_unique<gpu::ParallelRecorder>();
+    auto framegen = std::make_unique<gpu::FrameGenManager>();
     auto stage1 = std::make_unique<gpu::Stage1FrontEnd>();
     auto perf_overlay = std::make_unique<ui::PerfOverlay>();
     auto debug_server = std::make_unique<gpu::DebugServer>();
@@ -177,6 +181,26 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
             if (ui_ren && ui_ren->IsReady() && ui_cfg) {
                 perf_overlay->Configure(ui_ren, *ui_cfg, title_name);
                 recorder->SetPerfOverlay(perf_overlay.get());
+            }
+            if (vk_ctx->has_swapchain) {
+                gpu::FrameGenManager::InitParams fg_params{};
+                fg_params.ctx = vk_ctx;
+                fg_params.mode = ui_cfg ? ui_cfg->frame_gen_mode : ui::FrameGenMode::MihawkGen;
+                fg_params.target_fps = ui_cfg ? ui_cfg->frame_gen_target_fps : 120u;
+                fg_params.vsync_enabled = !ui_cfg || ui_cfg->vsync_locked_60;
+                fg_params.width = vk_ctx->swapchain_extent.width ? vk_ctx->swapchain_extent.width : 1920u;
+                fg_params.height = vk_ctx->swapchain_extent.height ? vk_ctx->swapchain_extent.height : 1080u;
+                fg_params.data_root = ui_cfg ? ui_cfg->data_root : std::string("/data/mariachii");
+                std::string fg_err;
+                if (framegen->Init(fg_params, &fg_err) && framegen->IsEnabled()) {
+                    recorder->SetFrameGenManager(framegen.get());
+                    if (perf_overlay) {
+                        perf_overlay->SetFrameGenStatus(framegen->ActiveMode(), 0.0f, 0.0f,
+                                                        framegen->TargetFps());
+                    }
+                } else if (fg_params.mode != ui::FrameGenMode::Off && !fg_err.empty()) {
+                    platform::Log("bringup: framegen disabled (%s)", fg_err.c_str());
+                }
             }
             stage1->Init(&recorder->UboRing(), recorder->DescriptorStride());
             stage1->SetDebugState(debug_server->State());
@@ -268,6 +292,12 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
                       static_cast<unsigned long long>(jit->GuestCounterHz()),
                       is_switch2 ? "Switch 2" : "Switch 1");
     }
+
+    // Apply the active profile once, before any guest language query. NUPs
+    // supply their selected version's language mask when mounted below.
+    if (ui_cfg) kernel->Ipc().SetSystemLanguage(ui_cfg->game_language);
+    if (is_nro) kernel->Ipc().SetSupportedLanguages(loaded_nro.meta.supported_languages);
+    else if (!is_nup) kernel->Ipc().SetSupportedLanguages(loader::ControlTitles::ExefsLanguages(exefs_dir));
 
     // Resolve the player only after the loader has selected the actual application.
     const auto save_id = kernel->ProgramId();
@@ -543,6 +573,34 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
                 const uint64_t after = platform::NowNs();
                 if (next_tick_ns + kFrameNs < after) {
                     next_tick_ns = after + kFrameNs;
+                } else {
+                    // Gently PLL-lock the software VSync ticker to the real PS5 hardware HDMI VBlank
+                    // (targeting 2.5 ms after hardware VBlank so queued flips never straddle the HDMI
+                    // vblank edge or drift against the crystal over long 60 FPS sessions).
+                    uint64_t hw_vb_ns = 0, hw_per_ns = 0;
+                    if (platform::GetLastHardwareVblank(&hw_vb_ns, &hw_per_ns)) {
+                        // When Adaptive FrameGen flips at 119.88 Hz (8.34 ms vblank), lock the
+                        // emulated 60 Hz Switch 2 guest ticker to every 2nd hardware vblank (16.68 ms).
+                        if (hw_per_ns >= 7'800'000ull && hw_per_ns <= 8'800'000ull) {
+                            hw_per_ns *= 2ull;
+                        }
+                    }
+                    if (hw_vb_ns != 0ull &&
+                        hw_per_ns >= 16'000'000ull && hw_per_ns <= 17'200'000ull &&
+                        after >= hw_vb_ns && (after - hw_vb_ns) < hw_per_ns * 2ull) {
+                        const uint64_t anchor = hw_vb_ns + 2'500'000ull;
+                        const uint64_t rem = (next_tick_ns >= anchor)
+                                                 ? ((next_tick_ns - anchor) % hw_per_ns)
+                                                 : (hw_per_ns - ((anchor - next_tick_ns) % hw_per_ns)) % hw_per_ns;
+                        const int64_t err = (rem > hw_per_ns / 2ull)
+                                                ? (static_cast<int64_t>(rem) - static_cast<int64_t>(hw_per_ns))
+                                                : static_cast<int64_t>(rem);
+                        int64_t nudge = -(err / 16);
+                        constexpr int64_t kMaxNudgeNs = 25'000;
+                        if (nudge > kMaxNudgeNs) nudge = kMaxNudgeNs;
+                        else if (nudge < -kMaxNudgeNs) nudge = -kMaxNudgeNs;
+                        next_tick_ns = static_cast<uint64_t>(static_cast<int64_t>(next_tick_ns) + nudge);
+                    }
                 }
                 ctx->ipc->TickVsync();
                 ctx->kern->PulseTimeSliceQuantum();
@@ -827,6 +885,8 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
     if (gpu_ready) {
         recorder->SetDebugState(nullptr);
         recorder->SetPerfOverlay(nullptr);
+        recorder->SetFrameGenManager(nullptr);
+        framegen->Shutdown();
         recorder->Shutdown();
         if (owned_vk_ctx) {
             owned_vk_ctx->Shutdown();

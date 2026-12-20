@@ -111,7 +111,7 @@ LaunchSelection Preview(GameLibrary& lib, UiRenderer& renderer, MenuAudio& audio
             return;
         }
         if (test_art) {
-            const bool changed = artwork.Update(lib, cfg, menu.Selected(), menu.Current() == Page::Language);
+            const bool changed = artwork.Update(lib, cfg, menu.Selected(), menu.LanguagePicker());
             menu.UpdateArtwork(changed, artwork.Progress());
         }
         audio.Update(cfg, menu.Sound(), menu.PlayingSong());
@@ -162,6 +162,37 @@ LaunchSelection Preview(GameLibrary& lib, UiRenderer& renderer, MenuAudio& audio
         platform::Log("ui_sample: %s presents=%d rate=%.2f p50=%.2f p95=%.2f max=%.2f over25ms=%u", name, count,
                       1e9 * count / (prev - t0), times[45] * 1e-6, times[85] * 1e-6, times[89] * 1e-6, late);
     };
+    if (mode == FrontendMode::TestLanguage) {
+        // This preview uses a temporary profile and no library. Exercise the
+        // same confirm, cancel and reopen actions as a player on the console.
+        frame(9);
+        for (int i = 0; i < 7; ++i) frame(13);
+        frame(0);
+        frame(14);
+        frame(1);
+        ok &= menu.Current() == Page::Settings && cfg.game_language == 0;
+        for (const unsigned slot : kGameGrid) {
+            frame(0);
+            if (slot != 0) frame(15);
+            frame(0);
+            ok &= menu.Current() == Page::Settings && cfg.game_language == slot && !cfg.interface_language;
+        }
+        frame(0);
+        for (int i = 0; i < 3; ++i) frame(15);
+        frame(0);
+        ok &= cfg.game_language == loader::GameLanguageIndex("ja") && !cfg.interface_language;
+        sample("language_settings");
+        frame(-1, "lang_choice");
+        frame(0);
+        ok &= menu.Current() == Page::GameLanguage;
+        sample("language_picker");
+        frame(-1, "lang_picker");
+        ok &= renderer.HasTitleGlyph(U'日') && renderer.HasTitleGlyph(U'語');
+        renderer.WaitIdle();
+        menu.ReleaseImages(renderer);
+        platform::Log("ui_preview: %s game languages=%u launch=0", ok ? "PASS" : "FAIL", loader::kControlSlots);
+        return {};
+    }
     if (motion) {
         auto shot = [&](const char* name, float dt, int button = -1) { frame(button, name, 0, dt); };
         auto wait_art = [&] {
@@ -491,6 +522,7 @@ FrontendMode MariachiiFrontend::ReadMode() {
 #ifdef MARIACHII_PUBLIC_BUILD
     return FrontendMode::Normal;
 #else
+    if (std::strcmp(mode, "menu-language") == 0) return FrontendMode::TestLanguage;
     if (std::strcmp(mode, "menu-art") == 0) return FrontendMode::TestArtwork;
     if (std::strcmp(mode, "menu-motion") == 0) return FrontendMode::TestMotion;
     if (std::strcmp(mode, "menu-experience") == 0) return FrontendMode::TestHome;
@@ -596,6 +628,15 @@ LaunchSelection MariachiiFrontend::Run(gpu::VkContext* vk, UiRenderer* ren, Mari
     const bool once = mode == FrontendMode::HomeOnce;
     const auto start_page = cfg.start_page;
     GameLibrary library;
+#ifndef MARIACHII_PUBLIC_BUILD
+    if (mode == FrontendMode::TestLanguage) {
+        MariachiiConfig preview;
+        preview.offline = true;
+        preview.downloads_explained = true;
+        auto silent = std::make_unique<MenuAudio>();
+        return Preview(library, *ren, *silent, preview, mode);
+    }
+#endif
     library.Scan(cfg);
 #ifndef MARIACHII_PUBLIC_BUILD
     if (mode == FrontendMode::TestHome) {

@@ -34,6 +34,13 @@ enum class SortMode : uint32_t {
     Count = 4
 };
 
+enum class FrameGenMode : uint32_t {
+    Off = 0,
+    MihawkGen = 1,
+    Lsfg4 = 2,
+    Count = 3
+};
+
 struct Collection {
     std::string name;
     std::vector<std::string> games;
@@ -76,9 +83,51 @@ struct MariachiiConfig {
 
     // Graphics & Display
     bool vsync_locked_60 = true;
+    FrameGenMode frame_gen_mode = FrameGenMode::MihawkGen; // Default: built-in adaptive MihawkGen
+    uint32_t frame_gen_target_fps = 120;                   // Pure adaptive target FPS (60/75/90/120/144)
     uint32_t tex_cache_mib = 2750;     // 2500 (Base PS5), 2750 (PS5 Pro), 3000 (High)
     uint32_t anisotropy_mode = 0;      // 0=Auto, 1=4x, 2=8x, 3=16x
     bool shader_disk_cache = true;
+
+    static constexpr uint32_t kFrameGenTargetPresets[] = {60u, 75u, 90u, 120u, 144u};
+    static constexpr uint32_t kFrameGenTargetCount = 5u;
+    static constexpr const char* kFrameGenDirRel = "framegen";
+    static constexpr const char* kLsfg4DllName = "Lossless.dll";
+
+    static const char* FrameGenModeName(FrameGenMode mode) {
+        switch (mode) {
+            case FrameGenMode::Off: return "Off";
+            case FrameGenMode::MihawkGen: return "MihawkGen";
+            case FrameGenMode::Lsfg4: return "LSFG 4";
+            default: return "MihawkGen";
+        }
+    }
+
+    static uint32_t SanitizeFrameGenTargetFps(uint32_t fps) {
+        for (uint32_t p : kFrameGenTargetPresets) {
+            if (fps == p) return p;
+        }
+        if (fps < 60u) return 60u;
+        if (fps > 144u) return 144u;
+        uint32_t best = 120u;
+        uint32_t best_diff = 1000u;
+        for (uint32_t p : kFrameGenTargetPresets) {
+            const uint32_t d = (fps > p) ? (fps - p) : (p - fps);
+            if (d < best_diff) {
+                best_diff = d;
+                best = p;
+            }
+        }
+        return best;
+    }
+
+    static uint32_t FrameGenTargetIndex(uint32_t fps) {
+        const uint32_t s = SanitizeFrameGenTargetFps(fps);
+        for (uint32_t i = 0; i < kFrameGenTargetCount; ++i) {
+            if (kFrameGenTargetPresets[i] == s) return i;
+        }
+        return 3u; // 120 FPS
+    }
 
     // Memory & System
     uint32_t guest_mem_mode = 0;       // 0=9809 MiB (NX2 Default), 1=Auto Fit, 2=8192 MiB (Base PS5)
@@ -146,6 +195,7 @@ struct MariachiiConfig {
     uint32_t finishes[3]{};
     uint32_t avatar = 0, volume = 45, start_page = 0;
     uint32_t interface_language = 0;
+    uint32_t game_language = 0; // Control-data slot, independent of Home and the library.
     unsigned CatalogLanguage() const {
         return loader::SafeLanguage(loader::LanguageTag(kInterfaceLanguages[SafeInterface(interface_language)].tag));
     }

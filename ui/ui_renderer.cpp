@@ -147,7 +147,7 @@ bool UiRenderer::Init(gpu::VkContext* ctx) {
     }
 
     // 3. Descriptor pool & sets
-    const uint32_t total_sets = kFrameSlots * kMaxTextures;
+    const uint32_t total_sets = kOverlaySlots * kMaxTextures;
     VkDescriptorPoolSize pool_sizes[2]{
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, total_sets},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, total_sets},
@@ -161,7 +161,7 @@ bool UiRenderer::Init(gpu::VkContext* ctx) {
         Shutdown();
         return false;
     }
-    for (uint32_t s = 0; s < kFrameSlots; ++s) {
+    for (uint32_t s = 0; s < kOverlaySlots; ++s) {
         std::vector<VkDescriptorSetLayout> layouts(kMaxTextures, dsl_);
         VkDescriptorSetAllocateInfo ds_ai{};
         ds_ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
@@ -174,9 +174,9 @@ bool UiRenderer::Init(gpu::VkContext* ctx) {
         }
     }
 
-    // 4. Double-buffered instance SSBOs
+    // 4. Triple-buffered instance SSBOs (0..1 for primary frames, 2 for FrameGen follow-up)
     const size_t ibuf_bytes = static_cast<size_t>(kMaxInstances) * sizeof(UiInstance);
-    for (uint32_t s = 0; s < kFrameSlots; ++s) {
+    for (uint32_t s = 0; s < kOverlaySlots; ++s) {
         if (!inst_buf_[s].Init(ctx_, ibuf_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
             Shutdown();
             return false;
@@ -407,8 +407,10 @@ void UiRenderer::Shutdown() {
         if (textures_[i].memory) ctx_->FreeMemory(ctx_->device, textures_[i].memory, nullptr);
         textures_[i] = {};
     }
-    for (uint32_t s = 0; s < kFrameSlots; ++s) {
+    for (uint32_t s = 0; s < kOverlaySlots; ++s) {
         inst_buf_[s].Shutdown();
+    }
+    for (uint32_t s = 0; s < kFrameSlots; ++s) {
         if (fences_[s]) ctx_->DestroyFence(ctx_->device, fences_[s], nullptr);
         if (img_avail_sems_[s]) ctx_->DestroySemaphore(ctx_->device, img_avail_sems_[s], nullptr);
         if (cmd_pools_[s]) ctx_->DestroyCommandPool(ctx_->device, cmd_pools_[s], nullptr);
@@ -601,7 +603,7 @@ bool UiRenderer::UploadTexture(int32_t slot_id, const uint8_t* pixels, uint32_t 
 void UiRenderer::UpdateDescriptorForTex(int32_t tex_id) {
     if (!ctx_ || tex_id < 0 || static_cast<uint32_t>(tex_id) >= kMaxTextures) return;
     if (!textures_[tex_id].view) return;
-    for (uint32_t s = 0; s < kFrameSlots; ++s) {
+    for (uint32_t s = 0; s < kOverlaySlots; ++s) {
         VkDescriptorBufferInfo bi{inst_buf_[s].Handle(), 0, inst_buf_[s].Capacity()};
         VkDescriptorImageInfo ii{sampler_, textures_[tex_id].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkWriteDescriptorSet w[2]{};
@@ -1094,7 +1096,7 @@ bool UiRenderer::HasGlyphs(const char* text) const {
 }
 
 void UiRenderer::PrepareTitles(const GameLibrary& lib, unsigned interface_language,
-                               bool show_language_picker) {
+                               bool show_language_picker, unsigned game_language) {
     const auto& locale = kInterfaceLanguages[SafeInterface(interface_language)];
     const auto ui = loader::LanguageTag(locale.tag);
     TitleFont next;
@@ -1113,9 +1115,12 @@ void UiRenderer::PrepareTitles(const GameLibrary& lib, unsigned interface_langua
         }
     };
     collect(locale.native);
+    collect(GameChoice(game_language).native);
     EachLabel(interface_language, collect);
-    if (show_language_picker)
+    if (show_language_picker) {
         for (const auto& lang : kInterfaceLanguages) collect(lang.native);
+        for (unsigned i = 0; i < loader::kControlSlots; ++i) collect(GameChoice(i).native);
+    }
     for (const auto& t : lib.Entries()) collect(t.title.c_str());
     for (const auto& t : lib.Entries()) {
         collect(t.publisher.c_str());
@@ -1242,7 +1247,7 @@ void UiRenderer::FlushInstancesToSlot(
 void UiRenderer::RecordOverlayPass(VkCommandBuffer cb, VkImageView target_view,
                                    uint32_t target_w, uint32_t target_h, uint32_t frame_slot) {
     if (!initialized_ || !cb || !target_view || queued_.empty()) return;
-    const uint32_t slot = frame_slot % kFrameSlots;
+    const uint32_t slot = frame_slot % kOverlaySlots;
     std::vector<std::pair<int32_t, std::pair<uint32_t, uint32_t>>> runs;
     FlushInstancesToSlot(slot, runs);
     if (runs.empty()) return;

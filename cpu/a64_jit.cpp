@@ -3190,21 +3190,32 @@ bool A64Jit::Init(uint8_t* fastmem_base, size_t cache_bytes) {
     SetGuestCounterHz(kSwitch2CounterHz);
     cntpct_base_ = __rdtsc();
 
-    void* ft = mmap(nullptr, kFlatTableEntries * sizeof(uint32_t), PROT_READ | PROT_WRITE,
+    void* ft = mmap(nullptr, kFlatTableMaxEntries * sizeof(uint32_t), PROT_READ | PROT_WRITE,
                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (ft != MAP_FAILED) {
         flat_table_ = static_cast<uint32_t*>(ft);
+        flat_table_entries_ = kFlatTableMaxEntries;
         flat_table_mmapped_ = true;
     } else {
-        flat_table_ = static_cast<uint32_t*>(std::calloc(kFlatTableEntries, sizeof(uint32_t)));
-        flat_table_mmapped_ = false;
+        ft = mmap(nullptr, kFlatTableFallbackEntries * sizeof(uint32_t), PROT_READ | PROT_WRITE,
+                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (ft != MAP_FAILED) {
+            flat_table_ = static_cast<uint32_t*>(ft);
+            flat_table_entries_ = kFlatTableFallbackEntries;
+            flat_table_mmapped_ = true;
+        } else {
+            flat_table_ = static_cast<uint32_t*>(std::calloc(kFlatTableFallbackEntries, sizeof(uint32_t)));
+            flat_table_entries_ = flat_table_ ? kFlatTableFallbackEntries : 0u;
+            flat_table_mmapped_ = false;
+        }
     }
     if (flat_table_ == nullptr) {
         platform::Log("a64_jit: FAIL | flat dispatch table alloc(%zu MiB) failed (low memory?)",
-                      static_cast<size_t>(kFlatTableEntries * sizeof(uint32_t) / (1024 * 1024)));
+                      static_cast<size_t>(kFlatTableFallbackEntries * sizeof(uint32_t) / (1024 * 1024)));
         jit_mem_.Shutdown();
         return false;
     }
+    std::memset(flat_table_chunk_dirty_, 0, sizeof(flat_table_chunk_dirty_));
     // Reserve Page 0 (4 KiB) exclusively for shared RIP-relative loop-safepoint flag
     // so code starts on Page 1+ (zero Zen 2 SMC cross-page penalty, 1-uop safepoints!).
     {
@@ -3236,8 +3247,8 @@ bool A64Jit::Init(uint8_t* fastmem_base, size_t cache_bytes) {
     quiet_sample_ns_ = init_ns_;
     quiet_sample_compiles_ = 0;
     initialized_ = true;
-    platform::Log("a64_jit: init OK (6-reg pinned + CMP/B.cond fusion + 24M flat zero-collision dispatch) | trampoline=%p",
-                  reinterpret_cast<void*>(trampoline_));
+    platform::Log("a64_jit: init OK (6-reg pinned + CMP/B.cond fusion + %zuM flat zero-collision dispatch) | trampoline=%p",
+                  flat_table_entries_ >> 20, reinterpret_cast<void*>(trampoline_));
     return true;
 }
 
@@ -3246,12 +3257,13 @@ void A64Jit::Shutdown() {
     jit_mem_.Shutdown();
     if (flat_table_) {
         if (flat_table_mmapped_) {
-            munmap(flat_table_, kFlatTableEntries * sizeof(uint32_t));
+            munmap(flat_table_, flat_table_entries_ * sizeof(uint32_t));
         } else {
             std::free(flat_table_);
         }
     }
     flat_table_ = nullptr;
+    flat_table_entries_ = 0;
     flat_table_mmapped_ = false;
     preempt_mask_rw_ = nullptr;
     preempt_mask_rx_ = nullptr;
@@ -3342,7 +3354,7 @@ void A64Jit::EmitTrampoline() {
     e.Load64(RAX, R14, kOffPc);
     e.SubImm32(RAX, static_cast<int32_t>(kFlatTableBase), true);
     e.ShrImm(RAX, 2, true);
-    e.CmpImm32(RAX, static_cast<int32_t>(kFlatTableEntries), true);
+    e.CmpImm32(RAX, static_cast<int32_t>(flat_table_entries_), true);
     const size_t j_exit2 = e.JccRel32Placeholder(CC_AE);
 
     e.ShlImm(RAX, 2, true);
@@ -3467,7 +3479,7 @@ void A64Jit::EmitFastSvcStub() {
 void* A64Jit::GetOrCompile(uint64_t guest_pc) {
     const uintptr_t rx_base = reinterpret_cast<uintptr_t>(jit_mem_.RxBase());
     const bool in_flat = (flat_table_ != nullptr && guest_pc >= kFlatTableBase &&
-                          ((guest_pc - kFlatTableBase) >> 2) < kFlatTableEntries);
+                          ((guest_pc - kFlatTableBase) >> 2) < flat_table_entries_);
     const uint64_t flat_idx = in_flat ? ((guest_pc - kFlatTableBase) >> 2) : 0ull;
     if (in_flat) {
         if (const uint32_t off = __atomic_load_n(&flat_table_[flat_idx], __ATOMIC_ACQUIRE); off != 0u) {
@@ -3499,6 +3511,8 @@ void* A64Jit::GetOrCompile(uint64_t guest_pc) {
                 std::atomic_thread_fence(std::memory_order_release);
                 __atomic_store_n(&flat_table_[flat_idx], static_cast<uint32_t>(rel_off), __ATOMIC_RELEASE);
                 if (flat_idx + 1u > flat_table_hi_) flat_table_hi_ = static_cast<size_t>(flat_idx + 1u);
+                const size_t cidx = static_cast<size_t>(flat_idx >> kFlatChunkShift);
+                if (cidx < kFlatChunkCount) flat_table_chunk_dirty_[cidx] = 1u;
                 jit_mem_.NotePublishedBlock();
                 published_flat = true;
                 auto pit = pending_patches_.find(static_cast<uint32_t>(flat_idx));
@@ -3533,6 +3547,7 @@ void* A64Jit::GetOrCompile(uint64_t guest_pc) {
 
 HaltReason A64Jit::RunUntilHalt(CpuState& state) {
     uint64_t prev_pc = state.pc;
+    uint64_t reclaim_retry_pc = ~0ull;
     for (;;) {
         if (state.pc == 0 || (state.pc & 3ull) != 0 || state.pc < 0x08000000ull || state.pc >= 0x40000000ull) {
             platform::Log("a64_jit: BAD PC=0x%llx from prev_pc=0x%llx lr=0x%llx sp=0x%llx fp=0x%llx core=%u",
@@ -3587,6 +3602,13 @@ HaltReason A64Jit::RunUntilHalt(CpuState& state) {
         void* code = GetOrCompile(state.pc);
         if (code == nullptr) {
             active_slot.fetch_sub(1u, std::memory_order_acq_rel);
+            if (jit_mem_.IsLazyVrange() && reclaim_retry_pc != state.pc) {
+                reclaim_retry_pc = state.pc;
+                const size_t freed = ReclaimColdCacheNow(600);
+                if (freed > 0u || jit_mem_.UsedBytes() < (128ull << 20)) {
+                    continue;
+                }
+            }
             state.halt_reason = static_cast<uint32_t>(HaltReason::InvalidInsn);
             return HaltReason::InvalidInsn;
         }
@@ -3603,13 +3625,15 @@ HaltReason A64Jit::RunUntilHalt(CpuState& state) {
     }
 }
 
-size_t A64Jit::ReclaimColdCacheNow() {
+size_t A64Jit::ReclaimColdCacheNow(int restore_prio) {
     if (!initialized_ || preempt_mask_rw_ == nullptr || trampoline_end_offset_ == 0u) return 0u;
     pthread_mutex_lock(&reclaim_mtx_);
 #ifndef MARIACHII_HOST_BUILD
-    // Temporarily lift monitor priority above guest cores (600) while staying below GPU (384)
+    // Temporarily lift caller priority above guest cores (600) while staying below GPU (384)
     // so PS5 SCHED_FIFO never stalls the ~1.5 ms quiesced clear + decommit.
     scePthreadSetprio(pthread_self(), 595);
+#else
+    (void)restore_prio;
 #endif
     reclaim_requested_.store(true, std::memory_order_seq_cst);
     preempt_mask_rw_->fetch_or(kPreemptBitReclaim, std::memory_order_seq_cst);
@@ -3634,7 +3658,18 @@ size_t A64Jit::ReclaimColdCacheNow() {
         pthread_mutex_lock(&compile_mutex_);
         if (!AnyJitCoreActive()) {
             if (flat_table_ != nullptr && flat_table_hi_ > 0u) {
-                std::memset(flat_table_, 0, flat_table_hi_ * sizeof(uint32_t));
+                const size_t chunk_entries = size_t{1} << kFlatChunkShift;
+                for (size_t c = 0; c < kFlatChunkCount; ++c) {
+                    if (!flat_table_chunk_dirty_[c]) continue;
+                    const size_t off = c << kFlatChunkShift;
+                    if (off < flat_table_entries_) {
+                        const size_t n = (flat_table_entries_ - off < chunk_entries)
+                                             ? (flat_table_entries_ - off)
+                                             : chunk_entries;
+                        std::memset(flat_table_ + off, 0, n * sizeof(uint32_t));
+                    }
+                    flat_table_chunk_dirty_[c] = 0u;
+                }
                 flat_table_hi_ = 0u;
             }
             pending_patches_.clear();
@@ -3651,7 +3686,7 @@ size_t A64Jit::ReclaimColdCacheNow() {
     preempt_mask_rw_->fetch_and(~kPreemptBitReclaim, std::memory_order_seq_cst);
     reclaim_requested_.store(false, std::memory_order_seq_cst);
 #ifndef MARIACHII_HOST_BUILD
-    scePthreadSetprio(pthread_self(), 730);
+    scePthreadSetprio(pthread_self(), restore_prio);
 #endif
     if (freed > 0u) {
         last_reclaim_ns_ = platform::NowNs();
@@ -4067,7 +4102,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             fixups.push_back({e.JccRel32Placeholder(cc), static_cast<size_t>(tidx)});
         } else if (rel_insns > 0 && flat_table_ != nullptr && slice.rx != nullptr && target_pc >= kFlatTableBase) {
             const uint64_t fidx = (target_pc - kFlatTableBase) >> 2;
-            if (fidx < kFlatTableEntries) {
+            if (fidx < flat_table_entries_) {
                 if (const uint32_t off = flat_table_[fidx]; off != 0u) {
                     const intptr_t existing = static_cast<intptr_t>(reinterpret_cast<uint64_t>(jit_mem_.RxBase()) + off);
                     const intptr_t cur_next = reinterpret_cast<intptr_t>(slice.rx) + static_cast<intptr_t>(e.Size()) + 6;
@@ -4125,7 +4160,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                 emit_safepoint_pc(target_pc);
             }
             EmitFastChainExit(e, slice.rw, slice.rx, flat_table_,
-                              reinterpret_cast<uint64_t>(jit_mem_.RxBase()), kFlatTableBase, kFlatTableEntries,
+                              reinterpret_cast<uint64_t>(jit_mem_.RxBase()), kFlatTableBase, flat_table_entries_,
                               target_pc, &local_patches, &cold_stubs);
         }
     };
@@ -4498,12 +4533,12 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                         fixups.push_back({e.CallRel32Placeholder(), static_cast<size_t>(tidx)});
                     } else {
                         EmitFastChainCall(e, slice.rw, slice.rx, flat_table_,
-                                          reinterpret_cast<uint64_t>(jit_mem_.RxBase()), kFlatTableBase, kFlatTableEntries,
+                                          reinterpret_cast<uint64_t>(jit_mem_.RxBase()), kFlatTableBase, flat_table_entries_,
                                           target_pc, &local_patches, &cold_stubs);
                     }
                     if (idx + 1 == count) {
                         EmitFastChainExit(e, slice.rw, slice.rx, flat_table_,
-                                          reinterpret_cast<uint64_t>(jit_mem_.RxBase()), kFlatTableBase, kFlatTableEntries,
+                                          reinterpret_cast<uint64_t>(jit_mem_.RxBase()), kFlatTableBase, flat_table_entries_,
                                           pc + 4, &local_patches, &cold_stubs);
                     }
                     continue;
@@ -4549,12 +4584,12 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                     e.CallReg(RCX);
                     if (idx + 1 == count) {
                         EmitFastChainExit(e, slice.rw, slice.rx, flat_table_,
-                                          reinterpret_cast<uint64_t>(jit_mem_.RxBase()), kFlatTableBase, kFlatTableEntries,
+                                          reinterpret_cast<uint64_t>(jit_mem_.RxBase()), kFlatTableBase, flat_table_entries_,
                                           pc + 4, &local_patches, &cold_stubs);
                     }
                 } else {
                     EmitFastChainDynamicExit(e, flat_table_, reinterpret_cast<uint64_t>(jit_mem_.RxBase()),
-                                             kFlatTableBase, kFlatTableEntries, R10, &cold_stubs);
+                                             kFlatTableBase, flat_table_entries_, R10, &cold_stubs);
                 }
             } else if (is_ret) {
                 // 0-cycle Hardware Zen 2 RAS return: validate top frame [RSP+8] == X30, then RET 8!
@@ -4567,7 +4602,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                 // 1-uop RIP-relative safepoint at indirect BR (per-core check + exit in cold tail).
                 emit_safepoint_reg();
                 EmitFastChainDynamicExit(e, flat_table_, reinterpret_cast<uint64_t>(jit_mem_.RxBase()),
-                                         kFlatTableBase, kFlatTableEntries, R10, &cold_stubs);
+                                         kFlatTableBase, flat_table_entries_, R10, &cold_stubs);
             }
             continue;
         }
@@ -8974,7 +9009,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
     const uint64_t jit_rx_base = reinterpret_cast<uint64_t>(jit_mem_.RxBase());
     const size_t compiled_count = idx;
     insn_x64_off[compiled_count] = e.Size();
-    EmitFastChainExit(e, slice.rw, slice.rx, flat_table_, jit_rx_base, kFlatTableBase, kFlatTableEntries,
+    EmitFastChainExit(e, slice.rw, slice.rx, flat_table_, jit_rx_base, kFlatTableBase, flat_table_entries_,
                       entry_pc + compiled_count * 4, &local_patches);
 
     auto retry_after_overflow = [&](const char* phase) -> void* {
@@ -9000,7 +9035,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             e.PatchRel32(f.patch_off, insn_x64_off[f.target_idx]);
         } else {
             const size_t stub_off = e.Size();
-            EmitFastChainExit(e, slice.rw, slice.rx, flat_table_, jit_rx_base, kFlatTableBase, kFlatTableEntries, entry_pc + f.target_idx * 4, &local_patches);
+            EmitFastChainExit(e, slice.rw, slice.rx, flat_table_, jit_rx_base, kFlatTableBase, flat_table_entries_, entry_pc + f.target_idx * 4, &local_patches);
             e.PatchRel32(f.patch_off, stub_off);
         }
     }
@@ -9026,17 +9061,17 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                 EmitExit(e, cs.pc, HaltReason::SliceDone);
                 e.PatchRel32(j_no, e.Size());
             }
-            EmitFastChainExit(e, slice.rw, slice.rx, flat_table_, jit_rx_base, kFlatTableBase, kFlatTableEntries, cs.pc, &local_patches);
+            EmitFastChainExit(e, slice.rw, slice.rx, flat_table_, jit_rx_base, kFlatTableBase, flat_table_entries_, cs.pc, &local_patches);
             break;
         case ColdStub::FlatLookupOnly:
-            EmitFlatLookupFallback(e, flat_table_, jit_rx_base, kFlatTableBase, kFlatTableEntries, cs.pc);
+            EmitFlatLookupFallback(e, flat_table_, jit_rx_base, kFlatTableBase, flat_table_entries_, cs.pc);
             break;
         case ColdStub::DynJump: {
             // In: R10 = guest target PC, RAX = icache byte offset (slot * 16)
             e.Mov(RDX, R10, true);
             e.SubImm32(RDX, static_cast<int32_t>(kFlatTableBase), true);
             e.ShrImm(RDX, 2, true);
-            e.CmpImm32(RDX, static_cast<int32_t>(kFlatTableEntries), true);
+            e.CmpImm32(RDX, static_cast<int32_t>(flat_table_entries_), true);
             const size_t j_m1 = e.JccRel32Placeholder(CC_AE);
             e.ShlImm(RDX, 2, true);
             e.MovImm64(RCX, reinterpret_cast<uint64_t>(flat_table_));
@@ -9059,7 +9094,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             e.Mov(R8, R10, true);
             e.SubImm32(R8, static_cast<int32_t>(kFlatTableBase), true);
             e.ShrImm(R8, 2, true);
-            e.CmpImm32(R8, static_cast<int32_t>(kFlatTableEntries), true);
+            e.CmpImm32(R8, static_cast<int32_t>(flat_table_entries_), true);
             const size_t j_m1 = e.JccRel32Placeholder(CC_AE);
             e.ShlImm(R8, 2, true);
             e.MovImm64(RCX, reinterpret_cast<uint64_t>(flat_table_));
@@ -9119,7 +9154,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                 e.Mov(RDX, R10, true);
                 e.SubImm32(RDX, static_cast<int32_t>(kFlatTableBase), true);
                 e.ShrImm(RDX, 2, true);
-                e.CmpImm32(RDX, static_cast<int32_t>(kFlatTableEntries), true);
+                e.CmpImm32(RDX, static_cast<int32_t>(flat_table_entries_), true);
                 const size_t j_m1 = e.JccRel32Placeholder(CC_AE);
                 e.ShlImm(RDX, 2, true);
                 e.MovImm64(RCX, reinterpret_cast<uint64_t>(flat_table_));

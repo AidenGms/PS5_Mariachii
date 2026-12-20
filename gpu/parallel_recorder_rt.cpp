@@ -185,7 +185,7 @@ bool ParallelRecorder::CaptureImageHistory(ImageHistorySink sink, void* user) {
         // Scratch resources have no guest address. A never-transitioned
         // allocation has no defined prior contents to preserve.
         if (!h.gpu_va || h.layout == VK_IMAGE_LAYOUT_UNDEFINED) return true;
-        h.frame = wsi_frames_presented_;
+        h.frame = gpu_submit_seq_;
         const bool ok = ForEachImageHistoryChunk(h, [&](const ImageHistory& chunk, size_t bytes) {
             return transfer.Append(image, chunk, bytes);
         });
@@ -248,7 +248,7 @@ bool ParallelRecorder::CaptureImageHistory(ImageHistorySink sink, void* user) {
         h.layer_used_mask = vl.layer_used_mask;
         h.mip_written_mask = vl.mip_written_mask;
         h.last_used_frame = vl.last_used_frame;
-        if (vl.tex_type == 5u && vl.mip_levels > 1u) {
+        if ((vl.tex_type == 5u || vl.tex_type == 1u || vl.tex_type == 7u) && vl.mip_levels > 1u) {
             std::memcpy(h.mip_offsets, vl.cube_offsets, sizeof(h.mip_offsets));
         }
         if (!capture(vl.image, h)) return false;
@@ -276,6 +276,7 @@ bool ParallelRecorder::RestoreImageHistory(const std::vector<ImageHistoryRecord>
             sl.ever_rendered = (h.flags & ImageHistory::Rendered) != 0;
             sl.last_used_frame = h.last_used_frame;
             sl.last_render_frame = h.last_render_frame;
+            sl.scheduled_render_frame = 0;
             return sl.image;
         }
         if (h.kind == ImageHistory::Depth) {
@@ -309,7 +310,8 @@ bool ParallelRecorder::RestoreImageHistory(const std::vector<ImageHistoryRecord>
         vl.layer_used_mask = static_cast<uint16_t>(h.layer_used_mask);
         vl.mip_written_mask = static_cast<uint8_t>(h.mip_written_mask);
         vl.last_used_frame = h.last_used_frame;
-        if (vl.tex_type == 5u && vl.mip_levels > 1u && h.mip_offsets[1] != 0u) {
+        if ((vl.tex_type == 5u || vl.tex_type == 1u || vl.tex_type == 7u) && vl.mip_levels > 1u &&
+            h.mip_offsets[1] != 0u) {
             std::memcpy(vl.cube_offsets, h.mip_offsets, sizeof(vl.cube_offsets));
         }
         return vl.image;
@@ -333,6 +335,7 @@ bool ParallelRecorder::RestoreImageHistory(const std::vector<ImageHistoryRecord>
     // Delay aging until the last allocation so the arena cannot reclaim a
     // frozen snapshot while a later image is still being restored.
     wsi_frames_presented_ = records.front().header.frame;
+    gpu_submit_seq_ = wsi_frames_presented_;
     return true;
 }
 
@@ -383,7 +386,7 @@ void ParallelRecorder::FreeRtMemory(VkDeviceMemory mem, int32_t arena_id,
         // when DM is tight < 2 GiB), preventing rapid alloc/free thrashing on transient scenes.
         if (ctx_ && ctx_->device && arena_id >= 2 &&
             ar.mem != VK_NULL_HANDLE && ar.alloc.UsedBytes() == 0ull && ar.large_count == 0u) {
-            const uint64_t cf = wsi_frames_presented_ + 1ull;
+            const uint64_t cf = gpu_submit_seq_ + 1ull;
             if (ar.empty_since_frame == 0ull) ar.empty_since_frame = cf;
             uint64_t dm_free_bytes = 0;
             const bool urgent_dm = platform::GetCachedDmStats(&dm_free_bytes) && dm_free_bytes < (2048ull << 20);
@@ -697,7 +700,7 @@ bool ParallelRecorder::AllocRtMemory(uint64_t size, uint64_t align, uint32_t mem
     if (try_existing()) return true;
 
     // Reclaim any GPU-quiescent (+3 frames, > kFramesInFlight=2) retired arena images with zero stalls.
-    const uint64_t cf = wsi_frames_presented_ + 1ull;
+    const uint64_t cf = gpu_submit_seq_ + 1ull;
     ReapQuiescentRtArenaImages(cf);
     if (try_existing()) return true;
 
@@ -889,7 +892,7 @@ bool ParallelRecorder::EnsureRtSlotSize(uint32_t s, uint32_t w, uint32_t h, VkFo
         rr.view_unorm = sl.view_unorm;
         rr.image = sl.image;
         rr.mem = sl.mem;
-        rr.retire_frame = wsi_frames_presented_ + 1ull;
+        rr.retire_frame = gpu_submit_seq_ + 1ull;
         rr.extra_view1 = sl.view_e5b9g9r9;
         rr.extra_view2 = sl.view_r32_uint;
         rr.width = sl.width;
@@ -928,7 +931,7 @@ bool ParallelRecorder::EnsureRtSlotSize(uint32_t s, uint32_t w, uint32_t h, VkFo
 
     // Fast path: recycle an identical GPU-quiescent RT image from retired_rts_ with zero Vulkan allocs
     // (eliminates Direct Memory fragmentation & vkAllocateMemory latency during dynamic-res shifts!).
-    const uint64_t cur_rt_frame = wsi_frames_presented_ + 1ull;
+    const uint64_t cur_rt_frame = gpu_submit_seq_ + 1ull;
     const VkFormat unorm_alias = want_srgb ? tegra::SrgbToUnormAlias(slot_fmt) : VK_FORMAT_UNDEFINED;
     const VkFormat img_base_fmt = (want_srgb && unorm_alias != VK_FORMAT_UNDEFINED) ? unorm_alias : slot_fmt;
     const bool want_storage = tegra::RtVkFormatSupportsStorage(img_base_fmt);
@@ -1028,7 +1031,7 @@ bool ParallelRecorder::EnsureRtSlotSize(uint32_t s, uint32_t w, uint32_t h, VkFo
         return (ctx_->AllocateMemory(ctx_->device, &ai, nullptr, &sl.mem) == VK_SUCCESS);
     };
     if (!try_alloc_rt_mem()) {
-        const uint64_t cf = wsi_frames_presented_ + 1ull;
+        const uint64_t cf = gpu_submit_seq_ + 1ull;
         auto reap_all_retired_rts = [&]() {
             if (!retired_rts_.empty()) {
                 for (auto& rr : retired_rts_) {
@@ -1297,8 +1300,11 @@ bool ParallelRecorder::EnsureDepthSlot(uint32_t s, uint32_t w, uint32_t h, uint3
     if (s >= kMaxDepthSlots) return false;
     if (w < 16u) w = kDefaultRtDimW;
     if (h < 16u) h = kDefaultRtDimH;
-    if (w > 4096u) w = 4096u;
-    if (h > 4096u) h = 4096u;
+    const uint32_t hw_max_dim = (ctx_ && ctx_->max_image_dim_2d >= 4096u) ? ctx_->max_image_dim_2d : 4096u;
+    const uint32_t max_w = (kMaxRtDimW < hw_max_dim) ? kMaxRtDimW : hw_max_dim;
+    const uint32_t max_h = (kMaxRtDimH < hw_max_dim) ? kMaxRtDimH : hw_max_dim;
+    if (w > max_w) w = max_w;
+    if (h > max_h) h = max_h;
     if (layers < 1u) layers = 1u;
     if (layers > 8u) layers = 8u;
     const VkFormat eff_fmt = (vk_fmt == VK_FORMAT_D16_UNORM) ? VK_FORMAT_D16_UNORM : VK_FORMAT_D32_SFLOAT_S8_UINT;
@@ -1318,7 +1324,7 @@ bool ParallelRecorder::EnsureDepthSlot(uint32_t s, uint32_t w, uint32_t h, uint3
         dl.layer_mip_views.clear();
         rd.image = dl.image;
         rd.mem = dl.mem;
-        rd.retire_frame = wsi_frames_presented_ + 1ull;
+        rd.retire_frame = gpu_submit_seq_ + 1ull;
         rd.width = dl.width;
         rd.height = dl.height;
         rd.layers = dl.layers;
@@ -1351,7 +1357,7 @@ bool ParallelRecorder::EnsureDepthSlot(uint32_t s, uint32_t w, uint32_t h, uint3
     dl.arena_id = -1; dl.arena_off = 0; dl.arena_sz = 0;
 
     // Fast path: recycle an identical GPU-quiescent D32S8 depth image from retired_depths_.
-    const uint64_t cur_rt_frame = wsi_frames_presented_ + 1ull;
+    const uint64_t cur_rt_frame = gpu_submit_seq_ + 1ull;
     for (size_t ri = 0; ri < retired_depths_.size(); ++ri) {
         auto& rd = retired_depths_[ri];
         if (rd.retire_frame + 3ull <= cur_rt_frame &&
@@ -1419,7 +1425,7 @@ bool ParallelRecorder::EnsureDepthSlot(uint32_t s, uint32_t w, uint32_t h, uint3
         return (ctx_->AllocateMemory(ctx_->device, &ai, nullptr, &dl.mem) == VK_SUCCESS);
     };
     if (!try_alloc_dp_mem()) {
-        const uint64_t cf = wsi_frames_presented_ + 1ull;
+        const uint64_t cf = gpu_submit_seq_ + 1ull;
         auto reap_all_retired_rts = [&]() {
             if (!retired_rts_.empty()) {
                 for (auto& rr : retired_rts_) {
@@ -1627,7 +1633,7 @@ uint32_t ParallelRecorder::AcquireDepthSlot() {
     // Reclaim only idle transient images. Keep depth arrays and all bindings
     // of this frame intact, including those referenced by earlier draws.
     uint32_t candidate = scratch;
-    uint64_t oldest = wsi_frames_presented_ > kFramesInFlight ? wsi_frames_presented_ - kFramesInFlight : 0;
+    uint64_t oldest = gpu_submit_seq_ > kFramesInFlight ? gpu_submit_seq_ - kFramesInFlight : 0;
     for (uint32_t s = 0; s < depth_pool_active_; ++s) {
         const auto& d = depth_pool_[s];
         if (d.layers == 1 && d.mip_levels == 1 && d.layer_mip_views.empty() && d.last_used_frame < oldest) {
@@ -1651,7 +1657,7 @@ int ParallelRecorder::EnsureGpuDepthArraySlot(uint64_t base_va, uint32_t w, uint
         if (depth_pool_[s].zeta_va == base_va && depth_pool_[s].width == w && depth_pool_[s].height == h &&
             depth_pool_[s].layers == layers && depth_pool_[s].mip_levels == mips &&
             depth_pool_[s].image != VK_NULL_HANDLE) {
-            depth_pool_[s].last_used_frame = wsi_frames_presented_ + 1ull;
+            depth_pool_[s].last_used_frame = gpu_submit_seq_ + 1ull;
             return static_cast<int>(s);
         }
     }
@@ -1727,7 +1733,7 @@ int ParallelRecorder::CreateDepthArraySlot(uint32_t s, uint64_t base_va, uint32_
     dl.att_view = VK_NULL_HANDLE;
     dl.zeta_va = base_va;
     dl.layer_stride = layer_stride;
-    dl.last_used_frame = wsi_frames_presented_ + 1ull;
+    dl.last_used_frame = gpu_submit_seq_ + 1ull;
     dl.width = w;
     dl.height = h;
     dl.layers = layers;
@@ -2040,6 +2046,23 @@ ParallelRecorder::VolumeTarget ParallelRecorder::FindVolumeTarget(
                     }
                 }
             }
+        } else if ((vl.tex_type == 1u || vl.tex_type == 7u) && vl.mip_levels > 1u &&
+                   vl.mip_views[0] != VK_NULL_HANDLE && rva >= vl.gpu_va) {
+            const uint64_t rel = rva - vl.gpu_va;
+            const uint32_t bpp = VkFormatTexelBpp(fmt);
+            const uint32_t nm = std::min(vl.mip_levels, 8u);
+            for (uint32_t m = 0u; m < nm; ++m) {
+                if (rel != vl.cube_offsets[m]) continue;
+                const uint32_t mw = std::max(1u, vl.width >> m);
+                const uint32_t mh = std::max(1u, vl.height >> m);
+                if (GobPaddedDimScore(w, h, mw, mh, bpp) < 256u &&
+                    vl.mip_views[m] != VK_NULL_HANDLE) {
+                    target.slot = static_cast<int>(vs);
+                    target.layer = 0u;
+                    target.mip = m;
+                    return target;
+                }
+            }
         } else if ((vl.tex_type == 8u || vl.tex_type == 3u) &&
                    vl.cube_face_mip_views[0][0] != VK_NULL_HANDLE) {
             const auto cube_side = CubeSide(w, h, VkFormatTexelBpp(fmt));
@@ -2078,7 +2101,7 @@ int ParallelRecorder::FindOrAllocVolSlot(uint64_t gpu_va, uint32_t w, uint32_t h
                                          uint64_t stride, uint32_t req_mips) {
     if (gpu_va < 0x100000ull || w == 0 || h == 0 || depth == 0) return -1;
     if (w > 4096u || h > 4096u || depth > 512u) return -1;
-    const uint64_t cur_vf = wsi_frames_presented_ + 1ull;
+    const uint64_t cur_vf = gpu_submit_seq_ + 1ull;
     uint32_t free_slot = kMaxVolSlots;
     for (uint32_t s = 0; s < vol_pool_active_; ++s) {
         if (vol_pool_[s].image == VK_NULL_HANDLE) {
@@ -2099,16 +2122,31 @@ int ParallelRecorder::FindOrAllocVolSlot(uint64_t gpu_va, uint32_t w, uint32_t h
                 (fmt != VK_FORMAT_UNDEFINED && slot.format != fmt) ||
                 (req_mips > 1u && slot.mip_levels < req_mips) ||
                 (stride && slot.layer_stride && slot.layer_stride != stride)) continue;
-        } else if ((tex_type == 1u || tex_type == 7u) &&
-                   (slot.width != w || slot.height != h ||
-                    (req_mips > 1u && slot.mip_levels < req_mips))) {
-            continue;
+        } else if (tex_type == 1u || tex_type == 7u || slot.tex_type == 1u || slot.tex_type == 7u) {
+            if (slot.tex_type != tex_type || slot.width != w || slot.height != h ||
+                (fmt != VK_FORMAT_UNDEFINED && slot.format != fmt) ||
+                (req_mips > 1u && slot.mip_levels < req_mips)) continue;
         }
         slot.last_used_frame = cur_vf;
         return static_cast<int>(s);
     }
     uint32_t s = (free_slot < kMaxVolSlots) ? free_slot : vol_pool_active_;
-    if (s >= kMaxVolSlots) return -1;
+    if (s >= kMaxVolSlots) {
+        // Reclaim the oldest idle vol_pool_ slot (> 16 frames unused) instead of failing allocation.
+        uint32_t oldest_slot = kMaxVolSlots;
+        uint64_t oldest_frame = UINT64_MAX;
+        for (uint32_t i = 0u; i < vol_pool_active_; ++i) {
+            const auto& slot = vol_pool_[i];
+            if (slot.image == VK_NULL_HANDLE) continue;
+            if (slot.last_used_frame + 16ull < cur_vf && slot.last_used_frame < oldest_frame) {
+                oldest_frame = slot.last_used_frame;
+                oldest_slot = i;
+            }
+        }
+        if (oldest_slot >= kMaxVolSlots) return -1;
+        RetireVolSlot(oldest_slot, cur_vf);
+        s = oldest_slot;
+    }
     return CreateVolSlot(s, gpu_va, w, h, depth, tex_type, fmt, req_mips);
 }
 
@@ -2221,14 +2259,14 @@ int ParallelRecorder::CreateVolSlot(uint32_t s, uint64_t gpu_va, uint32_t w, uin
     vs.tex_type = tex_type;
     vs.format = ici.format;
     vs.face_bytes = 0;
-    if (is_cube || is_cube_arr || (is_2d_arr && mip_levels > 1u)) {
+    if (is_cube || is_cube_arr || (is_2d_arr && mip_levels > 1u) || is_2d_mip) {
         TegraMipLevelInfo mi[16];
         ComputeTegraMipLayout(w, h, 1u, 1u, 1u, VkFormatTexelBpp(ici.format), 16u, 1u, 0u, mip_levels, false, mi, nullptr);
         for (uint32_t m = 0; m < mip_levels && m < 8u; ++m) vs.cube_offsets[m] = static_cast<uint32_t>(mi[m].src_offset);
         vs.face_bytes = mi[mip_levels - 1u].src_offset + mi[mip_levels - 1u].src_bytes;
     }
     vs.layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    vs.last_used_frame = wsi_frames_presented_ + 1ull;
+    vs.last_used_frame = gpu_submit_seq_ + 1ull;
     vs.layer_used_mask = 0;
     vs.tex = {};
     vs.tex.gpu_va = gpu_va; vs.tex.width = w; vs.tex.height = h;
@@ -2638,8 +2676,11 @@ bool ParallelRecorder::CreateDepthTarget() {
 bool ParallelRecorder::EnsureDefaultDepthSize(uint32_t w, uint32_t h) {
     if (w < kDefaultRtDimW) w = kDefaultRtDimW;
     if (h < kDefaultRtDimH) h = kDefaultRtDimH;
-    if (w > 4096u) w = 4096u;
-    if (h > 4096u) h = 4096u;
+    const uint32_t hw_max_dim = (ctx_ && ctx_->max_image_dim_2d >= 4096u) ? ctx_->max_image_dim_2d : 4096u;
+    const uint32_t max_w = (kMaxRtDimW < hw_max_dim) ? kMaxRtDimW : hw_max_dim;
+    const uint32_t max_h = (kMaxRtDimH < hw_max_dim) ? kMaxRtDimH : hw_max_dim;
+    if (w > max_w) w = max_w;
+    if (h > max_h) h = max_h;
     if (depth_image_ != VK_NULL_HANDLE && depth_width_ >= w && depth_height_ >= h) {
         return true;
     }
@@ -2728,7 +2769,7 @@ void ParallelRecorder::PurgeForSceneTransition(const uint8_t* fastmem_base,
     freed_vol += static_cast<uint32_t>(retired_vols_.size());
     ReapAllRetiredVols();
 
-    const uint64_t cur_rt_frame = wsi_frames_presented_ + 1ull;
+    const uint64_t cur_rt_frame = gpu_submit_seq_ + 1ull;
     const uint32_t max_rt_evict = (rt_pool_active_ < kMaxRtSlots - 11u) ? rt_pool_active_ : (kMaxRtSlots - 11u);
     auto destroy_rt_slot = [&](uint32_t rs) {
         DestroyRtSlotImmediate(rs);
