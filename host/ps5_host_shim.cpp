@@ -8,6 +8,7 @@
 #include <ps5platform/memory.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -23,6 +24,7 @@
 namespace {
 
 constexpr uint64_t kUnitBytes = PS5_KERNEL_PAGE_SIZE;
+std::atomic<void*> g_fail_next_map_at{nullptr};
 constexpr uint64_t kMaxDmBytes = 16ull << 30; // 16 GiB max physical window
 constexpr size_t kMaxDmUnits = static_cast<size_t>(kMaxDmBytes / kUnitBytes);
 constexpr size_t kBitmapWords = kMaxDmUnits / 64u;
@@ -230,9 +232,16 @@ int32_t sceKernelReserveVirtualRange(void** address, size_t length, int flags, s
     return 0;
 }
 
+void mariachii_host_fail_next_map_at(void* address) {
+    g_fail_next_map_at.store(address);
+}
+
 int32_t sceKernelMapDirectMemory(void** address, size_t length, int protection, int flags,
                                  int64_t direct_start, size_t alignment) {
     if (address == nullptr || length == 0 || direct_start < 0) return -1;
+    void* failure = g_fail_next_map_at.load(std::memory_order_relaxed);
+    if (failure && failure == *address &&
+        g_fail_next_map_at.compare_exchange_strong(failure, nullptr)) return -1;
     pthread_mutex_lock(&g_dm_mtx);
     const bool ok_fd = EnsureDmFdLocked();
     const int fd = g_dm_fd;

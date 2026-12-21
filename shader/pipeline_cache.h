@@ -17,6 +17,10 @@ namespace mariachii::shader {
 
 struct CompiledPipeline {
     uint64_t key = 0;
+    uint64_t vs_gpu_va = 0;
+    uint64_t gs_gpu_va = 0;
+    uint64_t fs_gpu_va = 0;
+    uint64_t cs_gpu_va = 0;
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkDescriptorSetLayout desc_layout = VK_NULL_HANDLE;
@@ -244,6 +248,9 @@ public:
                                                     uint64_t gs_gpu_va = 0, uint64_t fs_gpu_va = 0,
                                                     bool async_tag = false, bool* out_is_new = nullptr);
     void DestroyCompiledPipeline(CompiledPipeline& e) const;
+    // Invalidates cached pipelines matching `gpu_va` (or all pipelines if `gpu_va == UINT64_MAX`).
+    // Caller must drain in-flight GPU fences and background ACO workers before calling.
+    uint32_t InvalidateShaderByVa(uint64_t gpu_va);
 
 private:
     mutable std::atomic<uint64_t> compile_ns_{0};

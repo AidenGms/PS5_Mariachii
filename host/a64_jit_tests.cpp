@@ -2,7 +2,10 @@
 // compares the register file with A64 semantics computed natively.
 #include "cpu/a64_jit.h"
 #include "cpu/x64_emitter.h"
+#include "gpu/ssbo_read_watch.h"
+#include "platform/hot_config.h"
 
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -23,7 +26,8 @@ struct Harness {
     uint8_t* map = nullptr;
     uint8_t* fastmem = nullptr;
     A64Jit jit;
-    uint64_t next_pc = kGuestBase;
+    // Keep generated blocks separate from fixed test PCs and data buffers.
+    uint64_t next_pc = kGuestBase + (6u << 20);
     uint32_t failures = 0, checks = 0;
 
     bool Init() {
@@ -225,6 +229,223 @@ void TestConversions(Harness& h) {
     }
 }
 
+void TestIntegerFlags(Harness& h) {
+    for (uint32_t flags = 0; flags < 16; ++flags) {
+        const bool n = flags & 8u, z = flags & 4u, c = flags & 2u, v = flags & 1u;
+        const bool truth[] = {z, !z, c, !c, n, !n, v, !v, c && !z, !c || z, n == v, n != v,
+                              !z && n == v, z || n != v, true, true};
+        for (uint32_t cond = 0; cond < 16; ++cond) {
+            CpuState st{};
+            st.x[0] = flags << 28;
+            st.x[1] = 23;
+            st.x[2] = 47;
+            const uint32_t sel = 0x9A820023u | (cond << 12); // csel x3, x1, x2, cond
+            const uint32_t branch = 0x54000040u | cond;       // b.cond +8
+            h.Run({0xD51B4200u, sel, branch, 0x91000421u}, st);
+            h.Expect("flags_select", st.x[3], truth[cond] ? 23 : 47, sel);
+            h.Expect("flags_branch", st.x[1], truth[cond] ? 23 : 24, branch);
+            h.Expect("flags_kept", st.nzcv, flags << 28, branch);
+        }
+    }
+    for (unsigned width : {32u, 64u}) {
+        const uint64_t sign = 1ull << (width - 1u);
+        const uint64_t mask = sign | (sign - 1u);
+        const uint64_t values[] = {0, 1, 0xF5, sign - 1, sign, sign + 1, mask};
+        for (auto a : values) for (auto b : values) {
+            for (uint32_t bits = 0; bits < 8; ++bits) {
+                const bool sub = bits & 4u, set = bits & 2u;
+                const unsigned carry_in = bits & 1u;
+                const uint64_t rhs = sub ? (~b & mask) : b;
+                const __uint128_t sum = static_cast<__uint128_t>(a) + rhs + carry_in;
+                const uint64_t value = static_cast<uint64_t>(sum) & mask;
+                const bool ov = (~(a ^ rhs) & (a ^ value) & sign) != 0;
+                const uint32_t flags = ((value & sign) ? 8u : 0u) | (!value ? 4u : 0u) |
+                                       ((sum >> width) ? 2u : 0u) | (ov ? 1u : 0u);
+                const uint32_t op = 0x1a010002u | ((bits & 6u) << 28) | (width == 64 ? 1u << 31 : 0u);
+                CpuState st{};
+                st.x[0] = a;
+                st.x[1] = b;
+                st.x[3] = (9u | (carry_in << 1)) << 28;
+                h.Run({0xd51b4203u, op}, st);
+                h.Expect("carry_value", st.x[2], value, op);
+                h.Expect("carry_nzcv", st.nzcv, set ? flags << 28 : st.x[3], op);
+            }
+            for (uint32_t op : {0x2B010002u, 0x6B010002u, 0x6A010002u}) {
+                const bool sub = op == 0x6B010002u;
+                const bool logical = op == 0x6A010002u;
+                const uint64_t result = (logical ? (a & b) : sub ? a - b : a + b) & mask;
+                const bool carry = !logical && (sub ? a >= b : result < a);
+                const bool ov = !logical && ((a ^ result) & (sub ? a ^ b : ~(a ^ b)) & sign);
+                const uint32_t flags = ((result & sign) ? 8u : 0u) | (!result ? 4u : 0u) |
+                                       (carry ? 2u : 0u) | (ov ? 1u : 0u);
+                CpuState st{};
+                st.x[0] = a;
+                st.x[1] = b;
+                if (width == 64) op |= 1u << 31;
+                h.Run({op}, st);
+                h.Expect("alu_value", st.x[2], result, op);
+                h.Expect("alu_nzcv", st.nzcv, flags << 28, op);
+                if (logical) continue;
+                const bool n = flags & 8u, z = flags & 4u, c = flags & 2u, v = flags & 1u;
+                const bool truth[] = {z, !z, c, !c, n, !n, v, !v, c && !z, !c || z,
+                                      n == v, n != v, !z && n == v, z || n != v};
+                const uint32_t cmp = op | 31u;
+                for (uint32_t cond = 0; cond < 14; ++cond) {
+                    const uint32_t branch = 0x54000040u | cond;
+                    for (bool imm : {false, true}) {
+                        if (imm && b > 4095) continue;
+                        const uint32_t update = imm ? ((op & 0xc0000000u) | 0x31000000u |
+                                                       (static_cast<uint32_t>(b) << 10))
+                                                    : ((op & ~31u) | 7u);
+                        CpuState test{};
+                        test.x[0] = a;
+                        test.x[1] = b;
+                        h.Run({update, branch, 0x91000442u, 0xd53b4203u}, test);
+                        h.Expect("update_value", test.x[imm ? 0 : 7], result, update);
+                        h.Expect("update_branch", test.x[2], !truth[cond], branch);
+                        h.Expect("update_nzcv", test.x[3], flags << 28, update);
+                    }
+                    if (!sub) continue;
+                    const uint32_t sel = 0x9a810002u | (cond << 12); // csel x2, x0, x1, cond
+                    st.x[2] = 0;
+                    h.Run({cmp, branch, 0x91000442u, 0xd53b4203u}, st);
+                    h.Expect("cmp_branch", st.x[2], !truth[cond], branch);
+                    h.Expect("branch_mrs", st.x[3], flags << 28, branch);
+                    h.Run({cmp, sel, 0xd53b4203u}, st);
+                    h.Expect("cmp_select", st.x[2], truth[cond] ? a : b, sel);
+                    h.Expect("select_mrs", st.x[3], flags << 28, sel);
+                }
+            }
+        }
+    }
+}
+
+void TestFastSvcFlags(Harness& h) {
+    uint32_t observed = 0;
+    h.jit.SetFastSvcCallback([](CpuState* s, uint32_t svc, void* p) {
+        *static_cast<uint32_t*>(p) = s->nzcv | svc;
+        s->nzcv = 0x90000000u;
+        return true;
+    }, &observed);
+    CpuState st{};
+    // cmp x0,x1; csel x2,x0,x1,eq; svc #0xc; mrs x3,nzcv
+    constexpr uint32_t svc = 0xd4000181u;
+    h.Run({0xeb01001fu, 0x9a810002u, svc, 0xd53b4203u}, st);
+    h.Expect("svc_in", observed, 0x6000000cu, svc);
+    h.Expect("svc_out", st.x[3], 0x90000000u, svc);
+    h.Expect("svc_exit", st.nzcv, 0x90000000u, svc);
+    h.jit.SetFastSvcCallback(nullptr, nullptr);
+}
+
+void TestGprForwarding(Harness& h) {
+    // Mixed W/X chains exercise pinned and spilled registers, overlapping
+    // destinations and stale aliases. Check every live register at exit.
+    uint32_t seed = 0x452af5d3u;
+    const auto pick = [&]() {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        return seed;
+    };
+    for (unsigned case_no = 0; case_no < 128; ++case_no) {
+        uint32_t code[49];
+        uint64_t expected[31];
+        CpuState state{};
+        h.jit.InitState(state, 0, h.next_pc, kGuestBase + (8u << 20));
+        for (unsigned i = 0; i < 31; ++i) {
+            const uint64_t hi = pick();
+            state.x[i] = expected[i] = (hi << 32) | pick();
+        }
+        uint32_t last = pick() % 31;
+        for (int i = 0; i < 48; ++i) {
+            const auto dst = pick() % 31;
+            const auto a = (pick() & 1) ? last : pick() % 31;
+            const auto b = (pick() & 1) ? last : pick() % 31;
+            const auto bit = pick() & 0x80000000u;
+            const auto op = pick() % 5;
+            const auto shift = pick() % 4;
+            uint32_t word = bit | (a << 5) | dst;
+            if (op < 2) {
+                const auto imm = pick() & 4095;
+                word |= (op == 0 ? 0x11000000u : 0x51000000u) | (imm << 10);
+                expected[dst] = op == 0 ? expected[a] + imm : expected[a] - imm;
+            } else {
+                word |= (b << 16) | (shift << 10);
+                const auto rhs = expected[b] << shift;
+                if (op == 2) { word |= 0x0b000000u; expected[dst] = expected[a] + rhs; }
+                if (op == 3) { word |= 0x4b000000u; expected[dst] = expected[a] - rhs; }
+                if (op == 4) { word |= 0x4a000000u; expected[dst] = expected[a] ^ rhs; }
+            }
+            if (!bit) expected[dst] &= 0xffffffffull;
+            code[i] = word;
+            last = dst;
+        }
+        code[48] = kEnd;
+        std::memcpy(h.fastmem + h.next_pc, code, sizeof(code));
+        h.next_pc += 256;
+        h.Expect("copy_exit", static_cast<uint64_t>(h.jit.RunUntilHalt(state)),
+                 static_cast<uint64_t>(HaltReason::Svc), code[0]);
+        for (unsigned i = 0; i < 31; ++i) h.Expect("copy_chain", state.x[i], expected[i], code[0]);
+    }
+    {
+        using namespace mariachii::cpu;
+        uint8_t block[512]{};
+        X64Emitter e(block, sizeof(block));
+        e.RememberGpr(7, RCX);
+        e.StoreGpr(4, RAX, 0);
+        e.LoadIndexed32(RDX, R15, RCX, 16);
+        e.Lea(R8, RDX, 32, true);
+        h.Expect("survive_load", e.ForwardGpr(7, RDX, true), true, 0);
+        h.Expect("survive_lea", e.ForwardGpr(4, R8, true), true, 0);
+        e.AddImm32(RCX, 1, false);
+        h.Expect("clobber_low", e.ForwardGpr(7, RDX, true), false, 0);
+        e.RememberGpr(4, RCX);
+        e.Load64(RCX, R14, 32);
+        h.Expect("no_old_alias", e.ForwardGpr(4, RDX, true), false, 0);
+        e.RememberGpr(5, RAX);
+        e.Emit8(0x90);
+        e.Mov(R8, RDX, true);
+        h.Expect("raw_barrier", e.ForwardGpr(5, RCX, false), false, 0);
+        e.RememberGpr(6, RCX);
+        e.ForgetGpr();
+        e.RememberGpr(9, RAX);
+        h.Expect("join_barrier", e.ForwardGpr(6, RDX, true), false, 0);
+        e.Store64(R14, 0, R8);
+        h.Expect("state_barrier", e.ForwardGpr(9, R8, true), false, 0);
+        e.RememberGpr(5, RAX);
+        e.RememberGpr(6, R8);
+        e.RememberGpr(7, R10);
+        e.StoreIndexed8(R15, RCX, 3, RAX);
+        e.MovdquStoreIndexed(R15, RDX, 8, XMM0);
+        e.CallDirtyTracker(0);
+        h.Expect("dirty_addr_clobber", e.ForwardGpr(6, RDX, true), false, 0);
+        h.Expect("dirty_tmp_clobber", e.ForwardGpr(7, RDX, true), false, 0);
+        h.Expect("store_src_live", e.ForwardGpr(5, RAX, true), true, 0);
+        h.Expect("noop_src_live", e.ForwardGpr(5, RDX, true), true, 0);
+        e.StoreIndexed64(R14, RCX, 0, RAX);
+        h.Expect("indexed_state_barrier", e.ForwardGpr(5, RDX, true), false, 0);
+        e.RememberGpr(8, RDX);
+        e.CallRel32Imm(0);
+        e.CallDirtyTracker(0);
+        h.Expect("unmodelled_call", e.ForwardGpr(8, RAX, true), false, 0);
+    }
+    for (uint32_t take : {0u, 1u}) {
+        CpuState st{};
+        st.x[0] = take;
+        st.x[1] = 0x20000001bull;
+        // mov x4,#17; cbz x0,+8; add x4,x1,#1; add x2,x4,#5
+        h.Run({0xd2800224u, 0xb4000040u, 0x91000424u, 0x91001482u}, st);
+        h.Expect("copy_join", st.x[2], take ? st.x[1] + 6 : 22, 0xb4000040u);
+        h.Expect("copy_stored", st.x[4], take ? st.x[1] + 1 : 17, 0x91000424u);
+        // An unpinned 32-bit result must be extended before a 64-bit read.
+        h.Run({0x11000424u, 0x91001482u}, st);
+        h.Expect("copy_w_x", st.x[2], 33, 0x11000424u);
+        h.Run({0x91000424u, 0x11001482u}, st);
+        h.Expect("copy_x_w", st.x[2], 33, 0x11001482u);
+        h.Expect("copy_preserve", st.x[4], st.x[1] + 1, 0x11001482u);
+    }
+}
+
 void TestCompare(Harness& h) {
     for (double a : {1.0, 2.0, -0.0, std::numeric_limits<double>::quiet_NaN()}) {
         for (double b : {1.0, 2.0, 0.0, std::numeric_limits<double>::quiet_NaN()}) {
@@ -244,6 +465,77 @@ void TestCompare(Harness& h) {
 }
 
 } // namespace
+
+void TestPackedInteger(Harness& h) {
+    using Bytes = std::array<uint8_t, 16>;
+    auto load = [](const void* p, unsigned offset, unsigned bytes) {
+        uint64_t result = 0;
+        std::memcpy(&result, static_cast<const uint8_t*>(p) + offset, bytes);
+        return result;
+    };
+    auto check = [&](const char* what, uint32_t op, CpuState& st, Bytes result) {
+        h.Run({op}, st);
+        for (unsigned j = 0; j < 2; ++j)
+            h.Expect(what, st.v[op & 31u][j], load(result.data(), 8 * j, 8), op);
+    };
+    auto init = [](CpuState& st) {
+        for (unsigned v = 0; v < 32; ++v) {
+            st.v[v][0] = 0xffff80007fff0041ull ^ (v * 0x5010040401ull);
+            st.v[v][1] = 0x80018080ff00ff7full + v * 0x100101ull;
+        }
+    };
+    for (unsigned sz = 0; sz < 3; ++sz) {
+        const unsigned bytes = 1u << sz;
+        for (unsigned q : {0u, 1u}) for (unsigned u : {0u, 1u}) for (unsigned rd : {0u, 17u}) {
+            for (unsigned sh = 0; sh <= 8 * bytes; ++sh) {
+                CpuState st{};
+                init(st);
+                if (rd == 17u) st.v[0][1] = UINT64_MAX;
+                Bytes out{};
+                if (q) std::memcpy(out.data(), st.v[rd], 8);
+                const uint32_t op = sh ? 0x0f008400u | ((16 * bytes - sh) << 16) | (u << 11) :
+                                         0x0e212800u | (sz << 22);
+                for (unsigned j = 0; j < 8; j += bytes) {
+                    const uint64_t x = load(st.v[0], 2 * j, bytes * 2);
+                    const uint64_t y = (x + (u && sh ? 1ull << (sh - 1) : 0ull)) >> sh;
+                    std::memcpy(out.data() + q * 8 + j, &y, bytes);
+                }
+                check("narrow", op | (q << 30) | rd, st, out);
+            }
+            for (unsigned acc : {0u, 1u}) {
+                CpuState st{};
+                init(st);
+                Bytes out{};
+                const unsigned op = 0x0e202800u | (sz << 22) | (u << 29) | (q << 30) | (acc << 14) | rd;
+                for (unsigned j = 0; j < (q ? 16u : 8u); j += 2 * bytes) {
+                    uint64_t x = acc ? load(st.v[rd], j, 2 * bytes) : 0u;
+                    for (unsigned off : {j, j + bytes}) {
+                        uint64_t elem = load(st.v[0], off, bytes);
+                        if (!u && (elem >> (8 * bytes - 1))) elem |= UINT64_MAX << (8 * bytes);
+                        x += elem;
+                    }
+                    std::memcpy(out.data() + j, &x, 2 * bytes);
+                }
+                check("pair_long", op, st, out);
+            }
+        }
+    }
+    for (unsigned len = 1; len <= 4; ++len) for (unsigned keep : {0u, 1u})
+        for (unsigned q : {0u, 1u}) for (unsigned rd : {0u, 31u, 23u, 7u}) {
+            CpuState st{};
+            init(st);
+            const Bytes index{0, 15, 16, 31, 32, 47, 48, 63, 64, 65, 127, 128, 255, 12, 56, 27};
+            std::memcpy(st.v[7], index.data(), 16);
+            Bytes out{};
+            for (unsigned j = 0; j < (q ? 16u : 8u); ++j) {
+                const unsigned idx = index[j];
+                if (idx < len * 16)
+                    out[j] = load(st.v[(31u + idx / 16) & 31u], idx & 15u, 1);
+                else if (keep) out[j] = load(st.v[rd], j, 1);
+            }
+            check("table", 0x0e0703e0u | (q << 30) | ((len - 1) << 13) | (keep << 12) | rd, st, out);
+        }
+}
 
 void TestDirtyPageTracking(Harness& h) {
     // Dedicated JIT instance with an 8 MiB dirty-page table attached BEFORE block compilation.
@@ -446,6 +738,48 @@ void TestDirtyPageTracking(Harness& h) {
         rjit.RunUntilHalt(st);
         h.Expect("rdp_t1_hit", d1[pg_idx(a1)], 1u, 0xF9000001u);
         h.Expect("rdp_t0_clean", d0[pg_idx(a1)], 0u, 0xF9000001u);
+        // Two byte stores form a variable-width span. Exercise the shared
+        // dirty stubs from a nested guest call and rotate tables without
+        // recompiling that call. Include the first inline-only width.
+        auto& cfg = mariachii::hot::GlobalHotConfig();
+        for (unsigned compact = 0; compact <= 1; ++compact) {
+            if (!cfg.StageTransaction({{"jit_compact_marks", compact ? "1" : "0"}}) ||
+                !cfg.CommitAtFrameBoundary(compact + 1)) {
+                h.Fail("rdp_toggle", 0, 1, 0);
+                break;
+            }
+            for (uint32_t width = 1; width <= 65; ++width) {
+                const auto entry = rpc + 64u * (width + compact * 128u);
+                const uint32_t code[] = {
+                    0x94000002u, kEnd,  // bl +8
+                    0x39000001u, 0x39000002u | ((width - 1u) << 10), // strb w1/w2
+                    0xD65F03C0u, // ret
+                };
+                std::memcpy(h.fastmem + entry, code, sizeof(code));
+                for (uint32_t cross = 0; cross < 2; ++cross) {
+                    const auto boundary = data_base + (17ull << kSh);
+                    const size_t next = pg_idx(boundary);
+                    const auto start = boundary - width + cross;
+                    auto& table = cross ? d1 : d0;
+                    auto& other = cross ? d0 : d1;
+                    table[next - 1] = 2;
+                    table[next] = other[next - 1] = other[next] = 0;
+                    active_dp.store(table.data(), std::memory_order_release);
+                    rjit.InitState(st, 0, entry, kGuestBase + (8u << 20));
+                    st.x[0] = start;
+                    st.x[1] = 0x55;
+                    st.x[2] = 0xAA;
+                    const auto halt = rjit.RunUntilHalt(st);
+                    h.Expect("rdp_ret", halt == HaltReason::Svc, 1u, width);
+                    h.Expect("rdp_first", table[next - 1], cross && width == 1 ? 2u : 1u, width);
+                    h.Expect("rdp_cross", table[next], cross, width);
+                    h.Expect("rdp_inactive", other[next - 1] | other[next], 0u, width);
+                    h.Expect("rdp_data", h.fastmem[start + width - 1], 0xAA, width);
+                }
+            }
+        }
+        cfg.StageRestoreBaseline();
+        cfg.CommitAtFrameBoundary(3);
     }
 }
 
@@ -459,6 +793,41 @@ void TestHwCallRet(Harness& h) {
     };
     const uint64_t base = (h.next_pc + 0xFFFull) & ~0xFFFull;
     h.next_pc = base + 0x8000ull;
+
+    // The first caller compiles the callee. A second caller can reuse its
+    // straight-line body, preserving both the callee's PC and the new LR.
+    {
+        const uint64_t fn = base + 0x6400u;
+        const uint64_t mem = kGuestBase + 0x280000u;
+        place(fn, {0xAA1E03E2u, 0x10000003u, 0xB9400020u, 0x91001400u, 0xD65F03C0u});
+        const auto before = h.jit.InlinedCalls();
+        for (int i = 1; i <= 2; ++i) {
+            const auto caller = fn + 0x100u * i;
+            place(caller, {enc_b(-64 * i, true), kEnd});
+            place(mem, {uint32_t(7 + i)});
+            CpuState st{};
+            h.jit.InitState(st, 0, caller, kGuestBase + (8u << 20));
+            st.x[1] = mem;
+            const auto halt = h.jit.RunUntilHalt(st);
+            h.Expect("leaf_exit", halt == HaltReason::Svc, 1, 0);
+            h.Expect("leaf_load", st.x[0], 12 + i, 0);
+            h.Expect("leaf_lr", st.x[2], caller + 4, 0);
+            h.Expect("leaf_pc", st.x[3], fn + 4, 0);
+        }
+        h.Expect("leaf_inlined", h.jit.InlinedCalls() - before, 1, 0);
+        // A leaf modifying the return address must use the guarded RET path.
+        const auto ret = fn + 0x40;
+        place(ret, {0x910013DEu, 0xD65F03C0u}); // add x30, x30, #4
+        h.jit.GetOrCompile(ret);
+        const auto count = h.jit.InlinedCalls();
+        place(ret + 0x100, {enc_b(-64, true), 0x91000400u, kEnd});
+        CpuState st{};
+        h.jit.InitState(st, 0, ret + 0x100, kGuestBase + (8u << 20));
+        st.x[0] = 46;
+        h.Expect("leaf_redirect_exit", h.jit.RunUntilHalt(st) == HaltReason::Svc, 1, 0);
+        h.Expect("leaf_redirect", st.x[0], 46, 0);
+        h.Expect("leaf_guard", h.jit.InlinedCalls(), count, 0);
+    }
 
     // 1. Deep recursive BL (depth 48 > 32 HW-RAS limit): sum(1..48) == 1176
     const uint64_t rec_fn = base + 0x0000ull;
@@ -829,8 +1198,12 @@ uint32_t RunA64JitTests() {
     TestLiterals(h);
     TestScalarArith(h);
     TestConversions(h);
+    TestIntegerFlags(h);
+    TestFastSvcFlags(h);
+    TestGprForwarding(h);
     TestCompare(h);
     TestDirtyPageTracking(h);
+    TestPackedInteger(h);
     TestHwCallRet(h);
     TestRipSafepoint(h);
     TestGprFastPaths(h);
@@ -1887,6 +2260,150 @@ uint32_t RunA64JitTests() {
         h.Expect("lse_bmp_word1", bmp1, 0xFFFFFFFFull, 0x88e3fd02u);
         h.Expect("lse_bmp_word2", bmp2, 0xFFFFFFFFull, 0x88e3fd02u);
         h.Expect("lse_bmp_word3", bmp3, 0xFFFFFFFFull, 0x88e3fd02u);
+    }
+
+    // 41. SsboReadWatcher + A64Jit read-watch bloom + cold-stub ABI preservation test
+    {
+        auto watcher = std::make_unique<mariachii::gpu::SsboReadWatcher>();
+        A64Jit rw_jit;
+        rw_jit.SetReadWatch(watcher->Table(), &mariachii::gpu::SsboReadWatcher::OnGuestReadTrampoline,
+                            watcher.get());
+        if (!rw_jit.Init(h.fastmem, 4u << 20)) {
+            h.Fail("rw_jit_init", 0, 1, 0);
+        } else {
+            const uint64_t ssbo_cpu = kGuestBase + 0x00402000ull; // inside same 16 KiB page as sibling
+            const uint64_t ssbo_gva = 0x1200402000ull;
+            const uint64_t sib_cpu  = kGuestBase + 0x00400100ull; // sibling on same 16 KiB page, different 1 KiB block
+            const uint64_t adj_cpu  = kGuestBase + 0x00402100ull; // sibling in SAME 1 KiB block, outside [ssbo_cpu, +64)
+            const uint64_t ldp_cpu  = kGuestBase + 0x00406000ull;
+            const uint64_t ldp_gva  = 0x1200406000ull;
+            const uint64_t val_ssbo = 0xCAFEBABE12345678ull;
+            const uint64_t val_sib  = 0x1122334455667788ull;
+            const uint64_t val_adj  = 0x99AABBCCDDEEFF00ull;
+            std::memcpy(h.fastmem + ssbo_cpu, &val_ssbo, 8);
+            std::memcpy(h.fastmem + sib_cpu, &val_sib, 8);
+            std::memcpy(h.fastmem + adj_cpu, &val_adj, 8);
+            std::memcpy(h.fastmem + ldp_cpu + 8, &val_ssbo, 8);
+
+            const uint64_t pf_cpu   = kGuestBase + 0x0040A000ull;
+            const uint64_t pf_gva   = 0x120040A000ull;
+            const uint64_t ar_cpu   = kGuestBase + 0x0040E000ull;
+            const uint64_t ar_gva   = 0x120040E000ull;
+            std::memcpy(h.fastmem + pf_cpu, &val_ssbo, 8);
+            std::memcpy(h.fastmem + ar_cpu, &val_ssbo, 8);
+
+            const mariachii::gpu::SsboReadWatcher::WatchedRange ranges[4] = {
+                {ssbo_cpu, ssbo_cpu + 64ull, ssbo_gva, 0u, 100u, 0u, 0u}, // age == 0 -> SameFrame
+                {ldp_cpu, ldp_cpu + 64ull, ldp_gva, 1u, 100u, 0u, 0u},    // age == 0 -> SameFrame
+                {pf_cpu, pf_cpu + 64ull, pf_gva, 2u, 99u, 0u, 0u},        // age == 1 -> PrevFrame
+                {ar_cpu, ar_cpu + 64ull, ar_gva, 3u, 98u, 0u, 0u},        // age == 2 -> AsyncRing
+            };
+            watcher->Publish(ranges, 4u, false, 100u);
+
+            // Code: ldr x1, [x0]; svc #0 (unsigned offset, rn=x0)
+            const uint64_t pc_ldr = kGuestBase + 0x62000ull;
+            const uint32_t prog_ldr[2] = {0xF9400001u, kEnd};
+            std::memcpy(h.fastmem + pc_ldr, prog_ldr, sizeof(prog_ldr));
+
+            // Code: str x1, [x0]; svc #0 (store into SSBO range must NOT trigger read watch)
+            const uint64_t pc_str = kGuestBase + 0x62100ull;
+            const uint32_t prog_str[2] = {0xF9000001u, kEnd};
+            std::memcpy(h.fastmem + pc_str, prog_str, sizeof(prog_str));
+
+            // Code: ldp x2, x3, [x0]; svc #0 (verify LDP catches hit and preserves regs)
+            const uint64_t pc_ldp = kGuestBase + 0x62200ull;
+            const uint32_t prog_ldp[2] = {0xA9400C02u, kEnd};
+            std::memcpy(h.fastmem + pc_ldp, prog_ldp, sizeof(prog_ldp));
+
+            CpuState st{};
+            // 1. Sibling LDR on same 16 KiB page -> NOT observed
+            rw_jit.InitState(st, 0, pc_ldr, kGuestBase + (8u << 20));
+            st.x[0] = sib_cpu;
+            rw_jit.RunUntilHalt(st);
+            h.Expect("rw_sib_val", st.x[1], val_sib, 0xF9400001u);
+            h.Expect("rw_sib_unobs", watcher->IsObserved(ssbo_gva, ssbo_cpu) ? 1ull : 0ull, 0ull, 0xF9400001u);
+
+            // 2. Sibling LDR in SAME 1 KiB bloom block (cold stub runs!) but outside byte range -> NOT observed, regs intact!
+            rw_jit.InitState(st, 0, pc_ldr, kGuestBase + (8u << 20));
+            st.x[0] = adj_cpu; st.x[2] = 0xDEADBEEFull; st.x[8] = 0x13579BDFull; st.x[19] = 0x2468ACE0ull;
+            st.v[0][0] = 0x0102030405060708ull; st.v[0][1] = 0x090A0B0C0D0E0F10ull;
+            rw_jit.RunUntilHalt(st);
+            h.Expect("rw_adj_val", st.x[1], val_adj, 0xF9400001u);
+            h.Expect("rw_adj_x2", st.x[2], 0xDEADBEEFull, 0xF9400001u);
+            h.Expect("rw_adj_x8", st.x[8], 0x13579BDFull, 0xF9400001u);
+            h.Expect("rw_adj_x19", st.x[19], 0x2468ACE0ull, 0xF9400001u);
+            h.Expect("rw_adj_v0lo", st.v[0][0], 0x0102030405060708ull, 0xF9400001u);
+            h.Expect("rw_adj_v0hi", st.v[0][1], 0x090A0B0C0D0E0F10ull, 0xF9400001u);
+            h.Expect("rw_adj_unobs", watcher->IsObserved(ssbo_gva, ssbo_cpu) ? 1ull : 0ull, 0ull, 0xF9400001u);
+
+            // 3. STR inside SSBO byte range -> NOT observed (write is not a CPU read)
+            rw_jit.InitState(st, 0, pc_str, kGuestBase + (8u << 20));
+            st.x[0] = ssbo_cpu; st.x[1] = val_ssbo;
+            rw_jit.RunUntilHalt(st);
+            h.Expect("rw_str_unobs", watcher->IsObserved(ssbo_gva, ssbo_cpu) ? 1ull : 0ull, 0ull, 0xF9000001u);
+
+            // 4. Direct LDR inside age==0 SSBO -> kTierSameFrame IMMEDIATELY observed!
+            rw_jit.InitState(st, 0, pc_ldr, kGuestBase + (8u << 20));
+            st.x[0] = ssbo_cpu;
+            rw_jit.RunUntilHalt(st);
+            h.Expect("rw_ldr_val", st.x[1], val_ssbo, 0xF9400001u);
+            h.Expect("rw_ldr_obs", watcher->IsObserved(ssbo_gva, ssbo_cpu) ? 1ull : 0ull, 1ull, 0xF9400001u);
+            h.Expect("rw_ldr_recent_150", watcher->IsSameFrameRecent(ssbo_gva, 150u, 60u) ? 1ull : 0ull, 1ull, 0xF9400001u);
+            h.Expect("rw_ldr_expired_200", watcher->IsSameFrameRecent(ssbo_gva, 200u, 60u) ? 1ull : 0ull, 0ull, 0xF9400001u);
+            h.Expect("rw_ldp_still_unobs", watcher->IsObserved(ldp_gva, ldp_cpu) ? 1ull : 0ull, 0ull, 0xF9400001u);
+
+            // 5. LDP inside second age==0 SSBO -> kTierSameFrame IMMEDIATELY observed!
+            rw_jit.InitState(st, 0, pc_ldp, kGuestBase + (8u << 20));
+            st.x[0] = ldp_cpu;
+            rw_jit.RunUntilHalt(st);
+            h.Expect("rw_ldp_x3", st.x[3], val_ssbo, 0xA9400C02u);
+            h.Expect("rw_ldp_obs", watcher->IsObserved(ldp_gva, ldp_cpu) ? 1ull : 0ull, 1ull, 0xA9400C02u);
+
+            // 5b. Odd-depth BL call into LDR inside watched SSBO -> dynamic RSP alignment & X1(RBP) preserved!
+            const uint64_t pc_bl_caller = kGuestBase + 0x62300ull;
+            const uint64_t pc_bl_callee = kGuestBase + 0x62310ull; // +16 bytes = +4 insns
+            const uint32_t prog_caller[2] = {0x94000004u, kEnd};   // bl +16; svc #0
+            const uint32_t prog_callee[2] = {0xF9400001u, 0xD65F03C0u}; // ldr x1, [x0]; ret
+            std::memcpy(h.fastmem + pc_bl_caller, prog_caller, sizeof(prog_caller));
+            std::memcpy(h.fastmem + pc_bl_callee, prog_callee, sizeof(prog_callee));
+            rw_jit.InitState(st, 0, pc_bl_caller, kGuestBase + (8u << 20));
+            st.x[0] = ssbo_cpu; st.x[1] = 0x1122334455667788ull;
+            rw_jit.RunUntilHalt(st);
+            h.Expect("rw_bl_odd_val", st.x[1], val_ssbo, 0x94000004u);
+
+            // 6. LDR inside age==1 (2-frame ping-pong) -> kTierPrevFrame ONLY, NOT kTierSameFrame!
+            rw_jit.InitState(st, 0, pc_ldr, kGuestBase + (8u << 20));
+            st.x[0] = pf_cpu;
+            rw_jit.RunUntilHalt(st);
+            h.Expect("rw_pf_not_sf", watcher->IsObserved(pf_gva, pf_cpu) ? 1ull : 0ull, 0ull, 0xF9400001u);
+            h.Expect("rw_pf_tier", watcher->GetObservedTier(pf_gva),
+                     static_cast<uint64_t>(mariachii::gpu::SsboReadWatcher::kTierPrevFrame), 0xF9400001u);
+
+            // 7. LDR inside age==2 (4-frame async ring) -> kTierAsyncRing ONLY, NOT kTierSameFrame!
+            rw_jit.InitState(st, 0, pc_ldr, kGuestBase + (8u << 20));
+            st.x[0] = ar_cpu;
+            rw_jit.RunUntilHalt(st);
+            h.Expect("rw_ar_not_sf", watcher->IsObserved(ar_gva, ar_cpu) ? 1ull : 0ull, 0ull, 0xF9400001u);
+            h.Expect("rw_ar_tier", watcher->GetObservedTier(ar_gva),
+                     static_cast<uint64_t>(mariachii::gpu::SsboReadWatcher::kTierAsyncRing), 0xF9400001u);
+
+            // 8. Capacity stress test: 2,500 distinct buffers must not overflow kObservedSlots (16384)
+            std::vector<mariachii::gpu::SsboReadWatcher::WatchedRange> bulk;
+            bulk.reserve(2500u);
+            for (uint32_t bi = 0u; bi < 2500u; ++bi) {
+                const uint64_t bc = kGuestBase + 0x01000000ull + static_cast<uint64_t>(bi) * 64ull;
+                bulk.push_back({bc, bc + 64ull, 0x1300000000ull + static_cast<uint64_t>(bi) * 64ull, bi, 200u, 0u, 0u});
+            }
+            watcher->Publish(bulk.data(), bulk.size(), false, 202u);
+            for (uint32_t bi = 0u; bi < 2500u; ++bi) {
+                watcher->OnGuestRead(bulk[bi].cpu_lo);
+            }
+            h.Expect("rw_bulk_no_ovf", watcher->Overflowed() ? 1ull : 0ull, 0ull, 0u);
+            h.Expect("rw_bulk_tier", watcher->GetObservedTier(bulk[2499].guest_va),
+                     static_cast<uint64_t>(mariachii::gpu::SsboReadWatcher::kTierAsyncRing), 0u);
+            h.Expect("rw_bulk_unobs_ok", watcher->GetObservedTier(0x1399999900ull), 0ull, 0u);
+            rw_jit.Shutdown();
+        }
     }
     std::printf("  a64_jit: %u checks, %u failures\n", h.checks, h.failures);
     return h.failures;

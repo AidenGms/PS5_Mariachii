@@ -31,7 +31,13 @@
 #include <unistd.h>
 #include <unordered_map>
 #ifndef MARIACHII_HOST_BUILD
+#include "kernel/deadline_sched.h"
+#include "platform/hot_config.h"
+#include "shader/spirv_prewarm.h"
+#include <pthread.h>
 #include <zstd.h>
+extern "C" int scePthreadSetprio(pthread_t, int);
+extern "C" int scePthreadSetaffinity(pthread_t, uint64_t);
 #endif
 
 namespace mariachii::shader {
@@ -1761,11 +1767,7 @@ struct DiskIdxRec {
 };
 static_assert(sizeof(DiskIdxRec) == 40);
 
-struct DiskIndexLoc {
-    uint64_t payload_off;
-    uint32_t payload_bytes;
-    uint64_t checksum;
-};
+using DiskIndexLoc = SpirvPrewarm::Location;
 
 class SpirvDiskCache {
 public:
@@ -1778,6 +1780,7 @@ public:
     // Failed appends can be retried at the same offset without duplicating records.
     void Flush() {
         std::lock_guard<std::mutex> lk(mtx_);
+        FinishWarmupLocked();
         if (pending_.empty()) return;
         auto append = [](int fd, const void* ptr, size_t bytes, uint64_t offset) {
             const uint8_t* data = static_cast<const uint8_t*>(ptr);
@@ -1813,6 +1816,51 @@ public:
     void Preload() {
         std::lock_guard<std::mutex> lk(mtx_);
         EnsureLoadedLocked();
+    }
+
+    void StartWarmup(uint64_t program_id) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (!program_id || warm_ || !HOT_PARAM(spirv_prewarm)) return;
+        EnsureLoadedLocked();
+        if (rw_fd_ < 0) return;
+        warm_.reset(new (std::nothrow) SpirvPrewarm);
+        std::snprintf(warm_path_, sizeof(warm_path_),
+                      "/data/mariachii/spirv_cache/reads_%016llx_v6.idx",
+                      static_cast<unsigned long long>(program_id));
+        if (!warm_ || !warm_->Load(warm_path_)) return;
+        const auto bind = [&](const auto& index) {
+            for (const auto& bucket : index)
+                for (const auto& loc : bucket.second) warm_->Validate(loc, write_end_);
+        };
+        bind(gfx_idx_);
+        bind(comp_idx_);
+        bind(mesh_idx_);
+        warm_running_ = pthread_create(&warm_thread_, nullptr, [](void* opaque) -> void* {
+            auto& self = *static_cast<SpirvDiskCache*>(opaque);
+            (void)scePthreadSetaffinity(pthread_self(), sched::kBgAcoCpuMasks[1]);
+            (void)scePthreadSetprio(pthread_self(), sched::kPrioBgAco + 8);
+            const uint64_t start = platform::NowNs();
+            auto can_warm = [&] {
+                uint64_t avail = 0;
+                return HOT_PARAM(spirv_prewarm) && platform::NowNs() - start < 90'000'000'000ull &&
+                       (!platform::GetCachedDmStats(&avail) || avail >= (2048ull << 20));
+            };
+            self.warm_->Follow([&](const DiskIndexLoc& loc, std::vector<uint8_t>& buf, size_t limit) {
+                if (!can_warm()) {
+                    self.warm_->Stop();
+                    return false;
+                }
+                return ReadPayload(loc, buf, self.rw_fd_, nullptr, limit);
+            }, [&] {
+                // No wakeups or extra locks on the renderer's demand path.
+                if (!can_warm()) return false;
+                usleep(25'000);
+                return true;
+            });
+            platform::Log("spirv_cache: preloaded %zu validated records over %.1f ms",
+                          self.warm_->Prepared(), static_cast<double>(platform::NowNs() - start) / 1e6);
+            return nullptr;
+        }, this) == 0;
     }
 
     bool LookupGfx(const SpirvKey128& key, const ShaderEnvContext* env_ctx, Switch2GraphicsSpirvPair* out,
@@ -2098,18 +2146,42 @@ private:
         return h.k0 ^ h.k1;
     }
 
+    void FinishWarmupLocked() {
+        if (!warm_) return;
+        warm_->Stop();
+        if (warm_running_) {
+            pthread_join(warm_thread_, nullptr);
+            warm_running_ = false;
+        }
+        platform::Log("spirv_cache: used %zu preloaded records, observed %zu cache locations",
+                      warm_->Used(), warm_->Observed());
+        warm_->Save(warm_path_);
+        warm_.reset();
+    }
+
     bool ReadPayloadLocked(const DiskIndexLoc& loc, std::vector<uint8_t>& buf) {
-        if (loc.payload_bytes == 0u || loc.payload_bytes > (64ull * 1024 * 1024)) return false;
+        if (warm_) {
+            warm_->Remember(loc);
+            if (warm_->Take(loc, buf)) return true;
+        }
+        return ReadPayload(loc, buf, rw_fd_, this, 64ull << 20);
+    }
+
+    // Background reads cover only committed offsets from the immutable
+    // index. Only the foreground may touch uncommitted session data.
+    static bool ReadPayload(const DiskIndexLoc& loc, std::vector<uint8_t>& buf, int fd,
+                            SpirvDiskCache* foreground, size_t limit) {
+        if (loc.payload_bytes == 0u || loc.payload_bytes > limit) return false;
         try {
             buf.resize(loc.payload_bytes);
             size_t got = 0;
-            if (loc.payload_off >= write_end_) {
-                const uint64_t delta = loc.payload_off - write_end_;
-                if (!pending_.Read(delta, buf.data(), loc.payload_bytes)) return false;
+            if (foreground && loc.payload_off >= foreground->write_end_) {
+                const uint64_t delta = loc.payload_off - foreground->write_end_;
+                if (!foreground->pending_.Read(delta, buf.data(), loc.payload_bytes)) return false;
                 got = loc.payload_bytes;
             }
             while (got < loc.payload_bytes) {
-                const ssize_t n = ::pread(rw_fd_, buf.data() + got, loc.payload_bytes - got,
+                const ssize_t n = ::pread(fd, buf.data() + got, loc.payload_bytes - got,
                                           static_cast<off_t>(loc.payload_off + got));
                 if (n <= 0) return false;
                 got += static_cast<size_t>(n);
@@ -2121,7 +2193,7 @@ private:
                 if (magic == 0xFD2FB528u) {
                     const unsigned long long raw_sz = ZSTD_getFrameContentSize(buf.data(), buf.size());
                     if (raw_sz == ZSTD_CONTENTSIZE_ERROR || raw_sz == ZSTD_CONTENTSIZE_UNKNOWN ||
-                        raw_sz > (64ull * 1024 * 1024)) {
+                        raw_sz > limit) {
                         return false;
                     }
                     std::vector<uint8_t> raw(static_cast<size_t>(raw_sz));
@@ -2280,6 +2352,7 @@ private:
             return;
         }
         const DiskIndexLoc loc{payload_off, hdr.payload_bytes, hdr.checksum};
+        if (warm_) warm_->Remember(loc);
         pending_index_.push_back({kind, hdr.payload_bytes, payload_off, hdr.checksum, key.k0, key.k1});
         if (kind == 1u) gfx_idx_[key].push_back(loc);
         else if (kind == 2u) comp_idx_[key].push_back(loc);
@@ -2425,6 +2498,10 @@ private:
     int rw_fd_ = -1;
     int idx_fd_ = -1;
     PendingRecords<1u << 20, 96> pending_;
+    std::unique_ptr<SpirvPrewarm> warm_;
+    pthread_t warm_thread_{};
+    bool warm_running_ = false;
+    char warm_path_[128]{};
     std::vector<DiskIdxRec> pending_index_;
     uint32_t overflow_ = 0;
     uint64_t write_end_ = 0;
@@ -2486,6 +2563,14 @@ void FlushSpirvDiskCache() {
 void PreloadSpirvDiskCache() {
 #ifndef MARIACHII_HOST_BUILD
     SpirvDiskCache::Instance().Preload();
+#endif
+}
+
+void PrewarmSpirvDiskCache(uint64_t program_id) {
+#ifndef MARIACHII_HOST_BUILD
+    SpirvDiskCache::Instance().StartWarmup(program_id);
+#else
+    (void)program_id;
 #endif
 }
 

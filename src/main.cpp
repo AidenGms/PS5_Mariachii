@@ -5,6 +5,8 @@
 #include "platform/ps5/fast_mem.h"
 #include "platform/ps5/log.h"
 #include "src/live_bringup.h"
+#include "platform/hot_config.h"
+#include "platform/hot_loader.h"
 #include "src/phase1_tests.h"
 #include "src/phase3_tests.h"
 #include "src/phase4_tests.h"
@@ -560,14 +562,37 @@ int main() {
     const bool skip = ui_ok && !has_script_txt && !has_frontend_test &&
                       (has_launch_txt || ui_cfg.startup_mode) && ui::MariachiiFrontend::SkipShortcut();
     bool force_menu = skip || !profile_ok;
+    bool soft_restart_active = false;
+    ui::LaunchSelection soft_restart_sel{};
     std::string menu_error = profile_ok ? "" : "Player unavailable. Check local storage.";
     std::string menu_toast;
     ui::LaunchProblem problem;
 
+#ifndef MARIACHII_PUBLIC_BUILD
+    {
+        mariachii::hot::HotHostApi hapi{};
+        hapi.abi_version = mariachii::hot::kHotAbiVersion;
+        hapi.struct_size = static_cast<uint32_t>(sizeof(mariachii::hot::HotHostApi));
+        hapi.now_ns = &mariachii::platform::NowNs;
+        hapi.get_hot_config = []() -> const void* {
+            return &mariachii::hot::GlobalHotConfig().Active();
+        };
+        hapi.current_frame = []() -> uint64_t {
+            return mariachii::hot::GlobalHotLoader().CurrentFrame();
+        };
+        mariachii::hot::GlobalHotLoader().Init(&hapi);
+    }
+#endif
+
     for (;;) {
         ui::LaunchSelection sel{};
+        if (soft_restart_active) {
+            sel = soft_restart_sel;
+            soft_restart_active = false;
+        }
         const bool show_frontend =
-            ui_ok && (force_menu || has_frontend_test || (!has_launch_txt && !has_script_txt && ui_cfg.startup_mode == 0u));
+            !sel.launch && ui_ok &&
+            (force_menu || has_frontend_test || (!has_launch_txt && !has_script_txt && ui_cfg.startup_mode == 0u));
         if (show_frontend) {
             if (!profile_ok && has_frontend_test && frontend_mode != ui::FrontendMode::HomeOnce) {
                 platform::Log("ui_preview: FAIL player unavailable");
@@ -712,6 +737,7 @@ int main() {
                              (show_frontend || !has_script_txt);
         uint64_t played = 0;
         bool return_to_menu = false;
+        bool soft_restart = false;
         bool run_ok = false;
         ui::LibraryIssue issue = ui::LibraryIssue::Startup;
         memory::GuestMemory mem;
@@ -723,17 +749,23 @@ int main() {
             run_ok = RunLiveTitleBringUp(mem, sel.title.c_str(), sel.exefs_dir.c_str(),
                                          vk_ok ? vk_ctx.get() : nullptr,
                                          ui_ok ? ui_ren.get() : nullptr,
-                                         &ui_cfg, &sel, &return_to_menu, &played, &issue);
+                                         &ui_cfg, &sel, &return_to_menu, &played, &issue, &soft_restart);
             mem.Shutdown();
         }
         all_ok &= run_ok;
         bool backup_failed = false;
-        if (run_ok && played) {
+        if (run_ok && played && !soft_restart) {
             // The guest and its file handles are gone before we touch storage.
             backup_failed = !ui::MariachiiFrontend::BackUpAfterPlay(ui_ok ? ui_ren.get() : nullptr, ui_cfg, played);
             if (backup_failed) platform::Log("save: automatic backup failed");
         }
 
+        if (soft_restart) {
+            soft_restart_active = true;
+            soft_restart_sel = sel;
+            force_menu = false;
+            continue;
+        }
         if (return_to_menu && ui_ok) {
             force_menu = true;
             menu_error.clear();
@@ -751,6 +783,9 @@ int main() {
         break;
     }
 
+#ifndef MARIACHII_PUBLIC_BUILD
+    mariachii::hot::GlobalHotLoader().Shutdown();
+#endif
     if (ui_ok) ui_ren->Shutdown();
     if (vk_ok) vk_ctx->Shutdown();
 

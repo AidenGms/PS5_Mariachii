@@ -1,6 +1,90 @@
 # Developer Velocity Tools & Workflows
 
-**PS5_Mariachii** includes six integrated developer-velocity tools so shader, GPU, Direct Memory, and kernel work does not require blind rebuild → FTP → 2-minute console reboot loops. Future contributor and agent sessions should default to these six tools automatically.
+**PS5_Mariachii** includes a **Hot-Swappable PS5 Pro Development Loop** plus six integrated developer-velocity tools so shader, GPU, Direct Memory, HLE, and kernel work does not require blind rebuild → FTP → 2-minute console reboot loops. Future contributor and agent sessions should default to this hot-swap loop and these tools automatically.
+
+---
+
+## 0. Hot-Swappable PS5 Pro Development Loop (`tools/hot_lab.py`)
+
+In developer builds (`MARIACHII_PUBLIC_BUILD=OFF`), Mariachii supports **live parameter tuning (all 32 `HotConfig` parameters + JIT/shader invalidation), genuine native Zen 2 `.o` hot-reloading across 7 strategy slots with QSBR + signal fault recovery, scientifically gated flip-observer A/B/A testing & sweeps with verified instant rollback, and in-process guest soft-restart** while a title keeps running on the PS5 Pro — with **zero overhead in public builds** (`MARIACHII_PUBLIC_BUILD=1` folds `HOT_PARAM` to `constexpr`, folds `MARIACHII_HOT_CALL_GUARDED` to a no-op, compiles `platform/hot_loader.cpp` to an empty stub, and exports zero hot-dev symbols).
+
+### Architecture & Boundaries
+- **Tier A — Live Hot-Swap (game keeps running, verified on PS5 Pro):**
+  - **Runtime Parameters (`platform/hot_config.h`, `HOT_PARAM(field)`):** Double-buffered POD `HotConfig` with **all 32 parameters** wired end-to-end (sync/pacing, Stage-1 incremental prep & `BindingPlanCache`, Stage-2 worker count/chunking/spin, texture/DM watermarks & reap pacing, prefetch & RT retirement, PSO zero-omission/async promotion, JIT Tier-2 & cold reclamation, all 5 13-CPU affinity masks with live `scePthreadSetaffinity` re-pinning, and HLE log/readahead/audio latency), committed atomically at quiescent frame boundaries with frame-consistent `ActiveSnapshot()` across workers, explicit rejection of unknown keys and invariant violations, and a 4-deep rollback ring.
+  - **Invalidation Consumers (`hot_jit_invalidate [tier2|all]`, `hot_shader_invalidate <va>`):** Consumed at quiescent frame boundaries in `kernel/ipc_hle_gpu.cpp`, updating `jit_->InvalidateCache(scope)` / `recorder_->InvalidateShaderByVa(va)` + `preflight_->pipelines` and reporting execution counters (`jit_epoch`, `freed_bytes`, `evicted`) via `hot_status`.
+  - **Native Zen 2 `.o` Strategy Modules (`platform/hot_abi.h` ABI v2, `platform/hot_loader.{h,cpp}`, `hot_modules/`):** Standalone C++ TUs compiled with `prospero-clang++ -O3 -march=znver2 -fPIC -fno-exceptions -fno-rtti -fno-stack-protector -c` (median `149.5 ms`) are streamed directly over TCP `:6546` (`~25 ms`, **zero `/data` writes**), relocated into `ps5_exec_alloc(PS5_EXEC_DUAL_VIEW)` Direct Memory outside RADV's VA windows, bound to `HotHostApi` v2, and atomically swapped at quiescent frame boundaries. All **7** slots are wired with 32-reader QSBR (`HotReaderId`, zero `thread_local`) + `inflight` refcount + `MARIACHII_HOT_CALL_GUARDED` `sigsetjmp`/`siglongjmp` fault recovery (`SIGSEGV`/`SIGILL`/`SIGBUS`/`SIGFPE` quarantine the faulty generation and fall back to built-in execution without crashing Mariachii):
+    - `sync_policy` (`HotSyncOps`: semaphore classification)
+    - `stage1_prep` (`HotStage1Ops`: Stage-1 early-prefix eligibility & MME64 dispatch hook)
+    - `stage2_sched` (`HotStage2Ops`: Stage-2 worker count, pass/draw chunking, and spin-mode policy)
+    - `residency_policy` (`HotResidencyOps`: texture VRAM budget & DM pressure eviction policy)
+    - `hle_service_hook` (`HotHleOps`: IPC/HLE command hook & dynamic logging)
+    - `jit_tier2_emit` (`HotJitOps`: Tier-2 promotion & cold-code reclamation policy)
+    - `shader_policy` (`HotShaderOps`: async vs synchronous PSO policy)
+    - `resolve_policy` (`HotResolveOps`: live 2D-Array promotion, compute sub-slice routing, and volume clear overrides with automatic descriptor cache epoch invalidation)
+  - **Verified Rollback & Single-Command Baseline Restore:** Supports `gen N → N-1`, `gen 1 → 0` (built-in fallback), `hot_unload <slot>`, and transactional `hot_restore_baseline` (restores default `HotConfig` and unloads all 7 slots atomically). `tools/hot_lab.py` verifies requested generation activation, live execution (`invocations` / `first_exec_frame`), and rollback completion, and wraps all experiments in `_AtomicExperimentGuard` (`SIGINT`/`SIGTERM` + exception cleanup).
+  - **State Ownership Law:** All persistent guest memory, Vulkan handles, `MemoryVersionTable`, `GuestMemory`, `JitMemory`, and `Microkernel` objects remain host-owned (`eboot.bin`); hot modules own only pure code + small private scratch migrated across reloads via `mariachii_hot_init(..., prev_state, &out_state, ...)`.
+- **Tier B — In-Process Guest Soft-Restart (median `10.41 s`, p95 `11.45 s` to first new title present; no `PPSA99021` exit or `eboot.bin` redeploy):** `hot_lab.py soft-restart` recycles `Microkernel` + `ParallelRecorder` + `A64Jit` + `GuestMemory` while keeping `VkContext`, `UiRenderer`, `HotConfig`, and loaded native hot modules resident.
+- **Tier C — Full `eboot.bin` Rebuild & Redeploy (~90–140 s, rare):** Only required when changing host struct layouts, `VkContext`/VA-map/signal-handler core, `HotHostApi` ABI version, static sibling archives, or when baking final winning strategies into `PS5_PGO=use` / `MARIACHII_PUBLIC_BUILD=1`.
+
+### Measured PS5 Pro Iteration Timings (Repeated Hardware Trials)
+| Operation | Trials | Median | p95 | Notes |
+|---|---:|---:|---:|---|
+| `hot_set` (command RTT / verified activation) | 7 | `15.05 ms` / `20.52 ms` | `26.83 ms` / `36.13 ms` | Atomic frame-boundary commit |
+| Native module compile (`prospero-clang++` `.cpp → .o`) | 7 | `149.45 ms` | `152.51 ms` | Freestanding Zen 2 PIC |
+| `hot_load` (upload+reloc / activation / first live exec) | 7 | `25.01 ms` / `32.64 ms` / `39.05 ms` | `32.47 ms` / `38.23 ms` / `45.78 ms` | Zero `/data` writes |
+| **Full C++ edit → compile → load → activate → first exec** | 7 | **`191.94 ms`** | **`196.57 ms`** | Live inside running 3D gameplay |
+| Verified rollback (`gen 2 → gen 1` / `gen 1 → gen 0` built-in) | 7 | `26.55 ms` / `18.75 ms` | `31.00 ms` / `27.63 ms` | Verified active generation |
+| `hot_restore_baseline` (command RTT / verified total) | 7 | `12.12 ms` / `19.85 ms` | `29.06 ms` / `35.01 ms` | Single-command full reset |
+| `hot_soft_restart` (to first new title present) | 5 | `10.41 s` | `11.45 s` | Keeps `VkContext` + hot state resident |
+| Complete live `ab` / `ab --aba` experiment (no restart) | 2 / 1 | `25.09 s` / `30.01 s` | `25.22 s` / `30.01 s` | Includes flip observer, pass dump & 16-frame bursts |
+
+### Quick Commands (`tools/hot_lab.py`)
+```bash
+export PS5_HOST=192.168.50.115
+
+# Inspect active HotConfig JSON, runtime telemetry counters, and all 7 native hot-module slots
+python3 tools/hot_lab.py status
+
+# Transactional live parameter update (1-frame verified commit), rollback, and full baseline restore
+python3 tools/hot_lab.py set stage2_chunk_draws=64 dm_pressure_low_mib=1536
+python3 tools/hot_lab.py rollback config
+python3 tools/hot_lab.py restore-baseline
+
+# Live JIT and shader cache invalidation (verified execution telemetry)
+python3 tools/hot_lab.py jit-invalidate tier2
+python3 tools/hot_lab.py shader-invalidate 0x1493ed800
+
+# Cross-compile a native PS5 Zen 2 .o (~149 ms), stream live (~39 ms to first exec), and roll back (including gen 1 -> built-in)
+python3 tools/hot_lab.py build-mod hot_modules/live_sync_policy.cpp --target ps5 --out /tmp/sync.o
+python3 tools/hot_lab.py load sync_policy /tmp/sync.o
+python3 tools/hot_lab.py rollback sync_policy
+python3 tools/hot_lab.py unload sync_policy
+
+# Scientifically gated live A/B/A test (flip-observer MRFRAME1 + 1%/0.1% lows + missed deadlines + 16-frame burst + auto-rollback)
+python3 tools/hot_lab.py ab --name exp_chunk64 --set stage2_chunk_draws=64 --aba --loops 2 --warmup-loops 1
+python3 tools/hot_lab.py ab --name exp_sync_mod --mod sync_policy:hot_modules/live_sync_policy.cpp --aba --input-script /tmp/route.inp
+
+# Dev-only PS5 Fat/Slim Hardware Simulator (-2048 MiB real kernel DM + 145% GDDR6/GPU ballast; 0 overhead in public builds)
+python3 tools/hot_lab.py ps5-fat on          # live-reserves 2048 MiB kernel DM + enables 145% GDDR6 bandwidth ballast
+python3 tools/hot_lab.py ps5-fat status      # inspects sim_dm_ballast_actual_mib & sim_gpu_ballast_actual_us/target_us
+python3 tools/hot_lab.py ps5-fat off         # releases all DM ballast & frees the 16 MiB GPU scratch buffer
+python3 tools/hot_lab.py ab --name exp_fat --set dm_park_under_mib=5120 --ps5-fat --aba --loops 2
+python3 tools/hot_lab.py soft-restart --cold-cache --ps5-fat   # mandatory Cold-Cache Fat/Slim Acceptance Gate restart
+
+# Cold-Cache Acceptance Gate helpers (wipes shader/PSO/JIT/RomFS caches via FTP LIST while preserving save/ & config.ini)
+python3 tools/hot_lab.py clear-caches --dry-run
+python3 tools/hot_lab.py clear-caches
+python3 tools/hot_lab.py cold-report         # dumps compile_stall_ms, sass/gpl/aco breakdown, async_deferred_draws, DM & FPS
+
+# Automated multi-value parameter sweep & repeated PS5 Pro speedup benchmark
+python3 tools/hot_lab.py sweep --name sweep_chunk --param stage2_chunk_draws --values 48,64,96 --loops 2
+python3 tools/hot_lab.py bench-latency --trials 7 --mod sync_policy:hot_modules/live_sync_policy.cpp --include-soft-restart
+
+# In-process guest soft-restart (preserves HotConfig & loaded hot modules)
+python3 tools/hot_lab.py soft-restart
+```
+
+Host unit, rollback, fault-recovery (`SIGSEGV`/`SIGILL`/init fault), and 6-thread QSBR stress tests run automatically in CTest as `mariachii_hot_loader` (`host/hot_loader_test.cpp`).
 
 ---
 
@@ -19,6 +103,8 @@ ctest --test-dir build-host --output-on-failure
 ./tools/build.sh
 python3 -B tools/package_homebrew.py --check
 ```
+
+For driver development, run `./tools/build-dev-radv.sh` after changing the sibling `PS5_Mesa` checkout, then `PS5_PGO=use ./tools/build.sh`. The driver script uses tracked files including working edits, the open SDK, the local Vulkan compiler tools and the existing RADV profile (override with `RADV_PGO_PROFILE`). It builds under `.deps/radv-pgo-use`. A development PGO build prefers that local archive over the sibling archive. Set `MARIACHII_RADV_ARCHIVE` to an absolute archive path for a controlled comparison. Driver changes require a fresh executable. Public builds ignore the development cache and reject this override.
 
 The build stages the complete title in `dist/PPSA99021/` and writes `dist/Mariachii-PS5.zip`. The [launcher guide](../ui/README.md#build-and-validation) describes which resources ship. The console reads the tile from `sce_sys/icon0.png`, the selection background from `sce_sys/pic0.dds` and the launch screen from `sce_sys/pic1.dds`. The packager refreshes all three from `platform/ps5/sce_sys/` even when the executable is unchanged.
 

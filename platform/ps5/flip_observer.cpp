@@ -1,6 +1,8 @@
 #include "platform/ps5/flip_observer.h"
 
+#include "kernel/deadline_sched.h"
 #include "kernel/frame_timeline.h"
+#include "platform/hot_config.h"
 #include "platform/ps5/log.h"
 
 #include <atomic>
@@ -8,6 +10,7 @@
 #include <pthread.h>
 
 extern "C" int __real_sceVideoOutSubmitFlip(int32_t, int32_t, uint32_t, int64_t);
+extern "C" int scePthreadSetaffinity(pthread_t, uint64_t);
 extern "C" int scePthreadSetprio(pthread_t, int);
 extern "C" int sceKernelUsleep(uint32_t);
 
@@ -34,19 +37,31 @@ uint32_t refresh = 0;
 std::atomic<uint32_t> live_divisor{0};
 
 void* Observe(void*) {
+    uint64_t disp_mask = sched::SanitizeAffinityMask(HOT_PARAM(aff_display_mask), sched::kDisplayCpuMask);
+    (void)scePthreadSetaffinity(pthread_self(), disp_mask);
+    (void)scePthreadSetprio(pthread_self(), sched::kPrioFlipObserver);
     const uint64_t period_ns = 1'000'000'000'000ull / refresh;
     const uint32_t init_div = live_divisor.load(std::memory_order_acquire);
     hw_vblank_period_ns.store(period_ns * static_cast<uint64_t>(init_div > 0u ? init_div : 1u),
                               std::memory_order_release);
     uint64_t previous_ns = 0, previous_marker = 0, epoch = 0, tick = 0;
     while (running.load(std::memory_order_acquire)) {
+        const uint64_t want_mask = sched::SanitizeAffinityMask(HOT_PARAM(aff_display_mask), sched::kDisplayCpuMask);
+        if (want_mask != disp_mask) {
+            disp_mask = want_mask;
+            (void)scePthreadSetaffinity(pthread_self(), disp_mask);
+        }
         const int handle = output.load(std::memory_order_acquire);
         if (handle < 0) {
             sceKernelUsleep(10'000);
             continue;
         }
         uint64_t status[PS5_VIDEO_OUT_FLIP_STATUS_WORDS]{};
-        if (sceVideoOutWaitVblank(handle) != 0 || sceVideoOutGetFlipStatus(handle, status) != 0) {
+        const int wait_result = sceVideoOutWaitVblank(handle);
+        // Keep observation time intact. The wake sample separates scheduler
+        // jitter from the cost of querying the displayed marker.
+        const uint64_t wake = NowNs();
+        if (wait_result != 0 || sceVideoOutGetFlipStatus(handle, status) != 0) {
             previous_ns = 0;
             sceKernelUsleep(10'000);
             continue;
@@ -83,6 +98,14 @@ void* Observe(void*) {
         timeline::Set(seq, timeline::FlipDivisor, safe_div);
         timeline::Set(seq, timeline::FlipEpoch, epoch);
         timeline::Set(seq, timeline::FlipVblank, tick);
+        timeline::Set(seq, timeline::FlipWakeNs, wake);
+#ifndef MARIACHII_PUBLIC_BUILD
+        // Record raw VideoOut samples alongside the independently observed
+        // marker. No assumptions about their units enter pacing or scoring.
+        timeline::Set(seq, timeline::FlipStatus0, status[0]);
+        timeline::Set(seq, timeline::FlipStatus1, status[1]);
+        timeline::Set(seq, timeline::FlipStatus2, status[2]);
+#endif
         timeline::Set(seq, timeline::FlipShownNs, now);
     }
     return nullptr;
@@ -112,8 +135,11 @@ void StartFlipObserver() {
     running.store(true, std::memory_order_release);
     observing.store(true, std::memory_order_release);
     started = pthread_create(&observer, nullptr, Observe, nullptr) == 0;
-    if (started) scePthreadSetprio(observer, 390);
-    else {
+    if (started) {
+        const uint64_t disp_mask = sched::SanitizeAffinityMask(HOT_PARAM(aff_display_mask), sched::kDisplayCpuMask);
+        (void)scePthreadSetaffinity(observer, disp_mask);
+        (void)scePthreadSetprio(observer, sched::kPrioFlipObserver);
+    } else {
         running.store(false, std::memory_order_release);
         observing.store(false, std::memory_order_release);
     }

@@ -70,7 +70,7 @@ int main() {
         send({packet(0x35e, 1), 3, packet(0x586, 1), 4, packet(0x585, 1), 0});
     };
     fe->BeginFrame();
-    for (uint32_t path = 0; path < 6; ++path) {
+    for (uint32_t path = 0; path < 8; ++path) {
         const uint32_t address = base + 256 * path;
         const uint32_t before = 0x4567, after = 0x1234;
         std::memcpy(guest.data() + address - base + 20, &before, 4);
@@ -90,6 +90,8 @@ int main() {
         case 3: send({packet(0x8e4, after, 4)}); break;
         case 4: send({packet(0x8e3, 3, 5), 20, after, 42}); break;
         case 5: send({packet(0xe00, 1, 5), after}); break;
+        case 6: send({packet(0xe00, after, 4), packet(0x8e3, 1), 24}); break;
+        case 7: send({packet(0xe00, 1, 5), after, packet(0x8e3, 1), 24}); break;
         }
         draw();
         CHECK(list.size() == index + 3);
@@ -211,7 +213,15 @@ int main() {
         for (int k = 0; k < 3; ++k) fifo[3 * i + k] = bits[2 - k];
     }
     fe->RestoreGraphicsMacros(fifo.data(), fifo.size(), positions.data(), positions.size());
-    fe->SetSemaphoreCallback([](uint64_t, uint32_t, bool, void*) {}, nullptr);
+    struct Reports {
+        uint32_t count = 0;
+        ReleasePoint point = ReleasePoint::Completion;
+        bool long_report = false;
+    } reports;
+    fe->SetSemaphoreCallback([](uint64_t, uint32_t, bool large, ReleasePoint point, void* user) {
+        auto& r = *static_cast<Reports*>(user);
+        r = {r.count + 1u, point, large};
+    }, &reports);
     constexpr uint32_t src = base + 0x80fc, output = base + 0x10000;
     auto expect = [&](uint32_t size, uint32_t b, uint32_t c) {
         send({packet(0x154, 2), 0, src, packet(0x8e0, 4), 256, 0, output, 0,
@@ -223,6 +233,26 @@ int main() {
     constexpr uint32_t raw[] = {81, 82, 83, 84};
     std::memcpy(guest.data() + src - base, raw, sizeof(raw));
     fe->BeginFrame();
+    {
+        const uint32_t va = base + 0x8200;
+        send({packet(4, 4), 0, va, 1, 0x01100002u});
+        CHECK(reports.count == 1 && reports.point == ReleasePoint::InputsConsumed && !reports.long_report);
+        send({packet(4, 4), 0, va, 2, 0x00100002u});
+        CHECK(reports.count == 2 && reports.point == ReleasePoint::InputsConsumed && reports.long_report);
+        send({packet(4, 4), 0, va, 3, 0x01000002u});
+        CHECK(reports.count == 3 && reports.point == ReleasePoint::Completion && !reports.long_report);
+        send({packet(0x6c0, 4), 0, va, 4, 0x1000f014u});
+        CHECK(reports.count == 4 && reports.point == ReleasePoint::Completion);
+        SemaphoreOrder order;
+        CHECK(!order.Defer(ReleasePoint::InputsConsumed, va, false));
+        CHECK(order.Defer(ReleasePoint::Completion, va, true));
+        CHECK(order.Defer(ReleasePoint::InputsConsumed, va + 0x100c, false));
+        CHECK(!order.Defer(ReleasePoint::InputsConsumed, va + 16, false));
+        CHECK(order.Defer(ReleasePoint::InputsConsumed, va - 4, true));
+        CHECK(order.Defer(ReleasePoint::InputsConsumed, va - 4, false));
+        CHECK(order.Defer(ReleasePoint::Completion, 0x1ffcu, true));
+        CHECK(order.Defer(ReleasePoint::InputsConsumed, 0x3008u, false));
+    }
     expect(4, 82, 83);
     send({packet(0x6c0, 4), 0, src + 4, 123, 1u << 28});
     expect(4, 123, 83);
@@ -467,8 +497,165 @@ int main() {
         CHECK(fe->Computes()[0].grid[0] == 4u && fe->Computes()[0].grid[1] == 2u && fe->Computes()[0].grid[2] == 3u);
         CHECK(fe->Computes()[0].block[0] == 32u && fe->Computes()[0].block[1] == 2u && fe->Computes()[0].block[2] == 1u);
         CHECK(fe->Computes()[0].guest_cbuf_va[0] == base + 0x18000u && fe->Computes()[0].cbuf_size[0] == 256u);
+        qmd[12] = 0;
+        std::memcpy(guest.data() + (qmd_va - base), qmd, sizeof(qmd));
+        send({packet_sc(0x0AF, 1, 1), 0u});
+        CHECK(fe->Computes().size() == 1u);
+        qmd[12] = 7;
+        qmd[20] = 0;
+        std::memcpy(guest.data() + (qmd_va - base), qmd, sizeof(qmd));
+        send({packet_sc(0x0AF, 1, 1), 0u});
+        CHECK(fe->Computes().size() == 2u);
+        CHECK(fe->Computes()[1].grid[0] == 7u);
+        CHECK(fe->Computes()[1].guest_cbuf_va[0] == 0u && fe->Computes()[1].cbuf_size[0] == 0u);
         fe->EndFrame();
     }
 
+    // A readiness hint is consumed exactly once. The pause must preserve
+    // an incomplete packet whose payload continues in the next entry.
+    {
+        fe->BeginFrame();
+        fe->SetSubmissionStamp({40, 7, 8, 1});
+        std::array<uint32_t, 64> words{}, lengths{};
+        lengths.fill(1);
+        for (size_t i = 0; i < words.size(); i += 2) {
+            words[i] = packet(0x35e, 1);
+            words[i + 1] = 3;
+        }
+        words[30] = 0;
+        words[31] = packet(0x35e, 2);
+        words[32] = 3;
+        words[33] = 4;
+        struct Pause {
+            Stage1FrontEnd* fe;
+            uint32_t seen = 0;
+        } pause{fe.get()};
+        std::atomic<bool> ready{true};
+        Stage1FrontEnd::Progress progress{ready, [](void* p) {
+            auto& s = *static_cast<Pause*>(p);
+            CHECK(s.fe->CurrentSubmission().seq == 40u);
+            CHECK(s.fe->Stats().submits == 32u);
+            ++s.seen;
+        }, &pause};
+        fe->ProcessSubmissionEntries(words.data(), words.size(), lengths.data(), nullptr,
+                                     0, lengths.size(), &progress);
+        CHECK(!ready.load() && pause.seen == 1u && fe->Stats().submits == 64u);
+        CHECK(fe->CurrentSubmission().seq == 40u);
+        fe->EndFrame();
+    }
+
+    // Channel 40 parks twice, and queues a second submit while blocked. Neither
+    // the waking channel nor a later submit may take ownership of its releases.
+    {
+        fe->BeginFrame();
+        struct Trace {
+            Stage1FrontEnd* front;
+            uint32_t count = 0;
+        } trace{fe.get()};
+        fe->SetSemaphoreExCallback([](uint64_t, uint32_t value, bool, ReleasePoint,
+                                      uint8_t, int32_t channel, void* ctx) {
+            auto& t = *static_cast<Trace*>(ctx);
+            const auto s = t.front->CurrentSubmission();
+            if (channel == 40) {
+                CHECK(value == 10u + t.count);
+                CHECK(s.syncpt == 2 && s.seq == (value < 12 ? 41u : 42u));
+                CHECK(s.before == (value < 12 ? 9u : 11u) && s.after == (value < 12 ? 11u : 12u));
+                ++t.count;
+            } else {
+                CHECK(channel == 25 && s.syncpt == 1 && s.seq == 43);
+            }
+        }, &trace);
+        constexpr uint32_t wake = base + 0x1d000, report = wake + 64;
+        fe->SelectChannel(40);
+        fe->SetSubmissionStamp({41, 9, 11, 2});
+        send({packet(4, 4), 0, wake, 1, 1, packet(4, 4), 0, report, 10, 0x01000002u,
+              packet(4, 4), 0, wake, 2, 1, packet(4, 4), 0, report, 11, 0x01000002u});
+        CHECK(fe->CurrentChannelParked());
+        fe->SetSubmissionStamp({42, 11, 12, 2});
+        send({packet(4, 4), 0, report, 12, 0x01000002u});
+        CHECK(trace.count == 0);
+        fe->SelectChannel(25);
+        fe->SetSubmissionStamp({43, 0, 2, 1});
+        send({packet(4, 4), 0, wake, 1, 0x01000002u});
+        CHECK(trace.count == 1 && fe->HasParkedChannels() && fe->CurrentSubmission().seq == 43);
+        send({packet(4, 4), 0, wake, 2, 0x01000002u});
+        CHECK(trace.count == 3 && !fe->HasParkedChannels() && fe->CurrentSubmission().seq == 43);
+        fe->SetSemaphoreExCallback(nullptr, nullptr);
+        fe->EndFrame();
+    }
+    // A later rebind must not change an earlier, already published draw.
+    fe->SelectChannel(48);
+    fe->BeginFrame();
+    constexpr uint32_t changes = 2 * Stage1FrontEnd::kBatchDraws + 1;
+    for (uint32_t i = 0; i < changes; ++i) {
+        const uint32_t addr = base + 0x1000 + (i % 32) * 1024;
+        send({packet(0x8e0, 4), 256, 0, addr, 0, packet(0x904, 1), 0x11,
+              packet(0x924, 1), 0x71, packet(0x8e0, 4), 512, 0, addr + 256, 0,
+              packet(0x904, 1), 0x81, packet(0x924, 1), 0x21});
+        draw();
+    }
+    CHECK(list.size() == changes);
+    for (uint32_t i = 0; i < changes; ++i) {
+        const auto* blk = list[i].cbufs;
+        CHECK(blk && blk->owner_draw == i && blk->count == 4);
+        CHECK(blk->stage_off[0] == 0 && blk->stage_off[1] == 2 && blk->stage_off[2] == 4);
+        const uint32_t addr = base + 0x1000 + (i % 32) * 1024;
+        CHECK(blk->Entry(0, 1).guest_va == addr && blk->Entry(0, 1).size == 256);
+        CHECK(blk->Entry(0, 8).guest_va == addr + 256 && blk->Entry(0, 8).size == 512);
+        CHECK(blk->Entry(1, 2).guest_va == addr + 256 && blk->Entry(1, 2).slot == 2);
+        CHECK(blk->Entry(1, 7).guest_va == addr && blk->Entry(1, 7).stage == 1);
+    }
+    fe->EndFrame();
+    // Both an immediate with a continuation and an increment-once packet
+    // must deliver two ordered FIFO words, including at entry boundaries.
+    {
+        auto parser = std::make_unique<Stage1FrontEnd>();
+        parser->Init(&ubo, 256);
+        parser->SetGpuVaMapper([](uint64_t address, void*) -> uint8_t* {
+            return address >= base && address - base < guest.size() ? guest.data() + address - base : nullptr;
+        }, nullptr);
+        std::array<uint32_t, 6> pair{};
+        for (unsigned i = 0; i < 2; ++i) {
+            uint32_t bits[3]{};
+            Mme64Interpreter::EncodeInsn(bits, i == 0, 0, 1, 28, 24, 0x8e4, 5, 1);
+            for (unsigned k = 0; k < 3; ++k) pair[3 * i + k] = bits[2 - k];
+        }
+        parser->RestoreGraphicsMacros(pair.data(), pair.size(), positions.data(), positions.size());
+        const uint32_t address = base + 0x17000;
+        const uint32_t setup[] = {packet(0x8e0, 4), 256, 0, address, 0};
+        const uint32_t words[] = {packet(0xe00, 17, 4), packet(0xe01, 22, 4),
+                                  packet(0xe00, 2, 5), 35, 46, packet(0x8e3, 1), 0};
+        for (uint32_t split = 1; split <= 7; ++split) {
+            parser->BeginFrame();
+            std::memset(guest.data() + address - base, 0, 16);
+            parser->ProcessPushbuffer(setup, 5);
+            const uint32_t lengths[] = {split, 7u - split};
+            parser->ProcessSubmissionEntries(words, 7, lengths, nullptr, 0, split == 7 ? 1 : 2);
+            parser->EndFrame();
+            CHECK(parser->Stats().macro_calls == 2);
+            uint32_t result[4]{};
+            std::memcpy(result, guest.data() + address - base, 16);
+            CHECK(result[0] == 17 && result[1] == 22 && result[2] == 35 && result[3] == 46);
+        }
+        // Split a run at every packet boundary and payload word. The last
+        // call of each shape has a continuation and must use both words.
+        const uint32_t run[] = {
+            packet(0xe00, 1, 4), packet(0xe00, 2, 4), packet(0xe00, 3, 4), packet(0xe01, 4, 4),
+            packet(0xe00, 1, 5), 5, packet(0xe00, 1, 5), 6, packet(0xe00, 1, 5), 7,
+            packet(0xe01, 8, 4), packet(0xe00, 2, 5), 9, 10, packet(0xe00, 2, 5), 11, 12,
+            packet(0x8e3, 1), 0};
+        constexpr uint32_t wanted[] = {1, 0, 2, 0, 3, 4, 5, 0, 6, 0, 7, 8, 9, 10, 11, 12};
+        constexpr uint32_t n = std::size(run);
+        for (uint32_t split = 1; split <= n; ++split) {
+            parser->BeginFrame();
+            std::memset(guest.data() + address - base, 0xff, sizeof(wanted));
+            parser->ProcessPushbuffer(setup, std::size(setup));
+            const uint32_t lengths[] = {split, n - split};
+            parser->ProcessSubmissionEntries(run, n, lengths, nullptr, 0, split == n ? 1 : 2);
+            parser->EndFrame();
+            CHECK(parser->Stats().macro_calls == 8);
+            CHECK(std::memcmp(guest.data() + address - base, wanted, sizeof(wanted)) == 0);
+        }
+    }
     std::puts("Stage 1 inline constants and render-target transitions passed");
 }

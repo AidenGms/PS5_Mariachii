@@ -23,6 +23,10 @@ The interface also uses a rasterized glyph atlas from these weights.
 
 Copyright 2022 The Noto Project Authors (https://github.com/notofonts/latin-greek-cyrillic)
 
+Mariachii Sans (titles-latin.zst) is a modified Noto Sans Medium with
+original controller glyphs. It retains the SIL Open Font License 1.1.
+The glyph generator is tools/gen_pad_font.py in the source package.
+
 Noto Sans Thai Medium 2.002
 
 Copyright 2022 The Noto Project Authors (https://github.com/notofonts/thai)

@@ -5,6 +5,7 @@
 #include "gpu/geometry_plan.h"
 #include "gpu/stage1_front.h"
 #include "kernel/vertex_preflight.h"
+#include "kernel/vi_work.h"
 #include "loader/pfs0_romfs.h"
 #include "loader/virtual_romfs.h"
 #include "memory/guest_memory.h"
@@ -24,11 +25,17 @@
 #include <pthread.h>
 #include <utility>
 
+namespace mariachii::cpu {
+class A64Jit;
+}
+
 namespace mariachii::loader {
 class NupArchive;
 }
 
 namespace mariachii::kernel {
+
+class Microkernel;
 
 enum class ServiceKind : uint32_t {
     None = 0,
@@ -101,6 +108,8 @@ public:
     using RoMapFn = uint64_t (*)(void* ctx, uint64_t nro_addr, uint64_t nro_size,
                                  uint64_t bss_addr, uint64_t bss_size, uint64_t* out_load_addr);
     using RoUnmapFn = uint64_t (*)(void* ctx, uint64_t load_addr);
+    using CpuMemMetaLookupFn = void (*)(void* ctx, uint64_t cpu_va, uint8_t* out_perm,
+                                        uint32_t* out_attr, uint32_t* out_svc80);
     void SetEventSignaler(EventSignalFn fn, void* ctx) { signal_event_fn_ = fn; signal_event_ctx_ = ctx; }
     // Guest time in nanoseconds (the clock CNTVCT_EL0 counts). GPU timestamps must be in it: titles compare
     // them with their own clock to pace frames.
@@ -111,13 +120,25 @@ public:
     uint64_t GuestNowTicks() const;
     // CoreSched serializes JIT ownership and protects its own waiter updates.
     // The GPU thread only samples these monotonically increasing counters.
-    void RecordGuestJit(uint32_t core, uint64_t ns) {
+    void RecordGuestJit(uint32_t core, uint64_t ns, [[maybe_unused]] uint64_t tls) {
         auto& value = guest_timing_[core & 7u].jit_ns;
         value.store(value.load(std::memory_order_relaxed) + ns, std::memory_order_relaxed);
+#ifndef MARIACHII_PUBLIC_BUILD
+        auto& peak = guest_timing_[core & 7u].peak_run;
+        // Atomically sample the duration, guest core and a TLS-page tag together.
+        if (ns > (peak.load(std::memory_order_relaxed) >> 16)) {
+            const uint64_t tag = ((core & 7u) << 12) | ((tls >> 12) & 0xfffu);
+            peak.store((ns << 16) | tag, std::memory_order_relaxed);
+        }
+#endif
     }
     void RecordSchedulerWait(uint32_t core, uint64_t ns) {
         auto& value = guest_timing_[core & 7u].wait_ns;
         value.store(value.load(std::memory_order_relaxed) + ns, std::memory_order_relaxed);
+#ifndef MARIACHII_PUBLIC_BUILD
+        auto& peak = guest_timing_[core & 7u].peak_wait_ns;
+        if (ns > peak.load(std::memory_order_relaxed)) peak.store(ns, std::memory_order_relaxed);
+#endif
     }
     void SetEventClearer(EventSignalFn fn) { clear_event_fn_ = fn; }
     void SetTmemLookup(TmemLookupFn fn, void* ctx) { tmem_lookup_fn_ = fn; tmem_lookup_ctx_ = ctx; }
@@ -125,6 +146,13 @@ public:
         ro_map_fn_ = map_fn;
         ro_unmap_fn_ = unmap_fn;
         ro_ctx_ = ctx;
+    }
+    void SetCpuMemMetaLookup(CpuMemMetaLookupFn fn, void* ctx) {
+        cpu_mem_meta_fn_ = fn;
+        cpu_mem_meta_ctx_ = ctx;
+    }
+    void NotifyCpuMemMetaChanged() {
+        gpu_tlb_epoch_.fetch_add(1u, std::memory_order_release);
     }
     void OnSyncptRequestEvent(uint32_t event_handle);
     void SignalStop();
@@ -153,12 +181,15 @@ public:
         on_exit_ctx_ = on_exit_ctx;
     }
     bool ExitToMenuRequested() const { return exit_to_menu_requested_.load(std::memory_order_acquire); }
+    bool SoftRestartRequested() const { return soft_restart_requested_.load(std::memory_order_acquire); }
     using JitStatsFn = void (*)(void* ctx, uint64_t* out_compiles, uint32_t* out_reclaims);
     void SetJitStatsCallback(JitStatsFn fn, void* ctx) {
         jit_stats_fn_ = fn;
         jit_stats_ctx_ = ctx;
     }
     void SetDebugState(gpu::DebugControlState* dbg) { dbg_state_ = dbg; }
+    void SetJit(cpu::A64Jit* jit) { jit_ = jit; }
+    void SetMicrokernel(Microkernel* kern) { kern_ = kern; }
     void SetDirtyPageTable(uint8_t* dirty_pages) { dirty_pages_ = dirty_pages; }
     void SetDirtyPageRing(uint8_t* const tables[4], std::atomic<uint8_t*>* active_ptr,
                           std::atomic<uint32_t>* active_idx) {
@@ -321,6 +352,8 @@ private:
         uint32_t orig_size = 0;
         uint32_t size = 0;
         uint32_t align = 0x1000u;
+        uint32_t heap_mask = 0u;
+        uint32_t alloc_flags = 0u;
         uint8_t kind = 0;
         bool allocated = false;
         uint64_t cpu_addr = 0;
@@ -463,6 +496,15 @@ private:
     RoMapFn ro_map_fn_ = nullptr;
     RoUnmapFn ro_unmap_fn_ = nullptr;
     void* ro_ctx_ = nullptr;
+    CpuMemMetaLookupFn cpu_mem_meta_fn_ = nullptr;
+    void* cpu_mem_meta_ctx_ = nullptr;
+    struct GpuOnlyRegion {
+        uint64_t gpu_va = 0;
+        uint64_t end_va = 0;
+    };
+    static constexpr size_t kMaxGpuOnlyRegions = 256;
+    GpuOnlyRegion gpu_only_regions_[kMaxGpuOnlyRegions]{};
+    std::atomic<size_t> gpu_only_region_count_{0};
     std::atomic<uint64_t> syncpt_rw_va_{0};
     std::atomic<uint64_t> syncpt_ro_va_{0};
     std::atomic<uint32_t> syncpt_count_{0};
@@ -475,6 +517,7 @@ private:
     static constexpr bool IsGpuSyncpt(uint32_t sp) { return sp >= kGpuSyncptBase && sp < kGpuSyncptEnd; }
     static constexpr uint32_t kVi2ReleaseSyncpt = 190u;      // <192: 32-bit NVN/Host1x release syncpt (mode=0)
     static constexpr uint32_t kOunceVi2ReleaseSyncpt = 192u; // >=192: 64-bit timeline syncpt for OunceVK (mode=1)
+    pthread_mutex_t syncpt_mirror_mtx_ = PTHREAD_MUTEX_INITIALIZER;
     uint32_t syncpt_mirrored_vals_[kMaxSyncpoints]{};
     uint32_t nx2_gpu_events_[32]{};
     uint32_t nx2_syncpt_events_[32]{};
@@ -719,6 +762,10 @@ private:
         uint64_t size = 0;
         uint32_t handle = 0;
         uint64_t mem_offset = 0;
+        uint32_t alloc_flags = 0;
+        uint32_t map_flags = 0;
+        uint32_t heap_mask = 0;
+        uint8_t nvmap_kind = 0;
     };
     static constexpr size_t kMaxGpuRegs = 8192;
     static constexpr size_t kMaxGpuMaps = 32768;
@@ -778,6 +825,10 @@ private:
     uint64_t TranslateGpuVaSpan(uint64_t gpu_va, uint64_t* out_contig) const;
     uint64_t TranslateGpuVaSpanIpc(uint64_t gpu_va, uint64_t* out_contig) const;
     uint64_t TranslateGpuVaSpanTS(uint64_t gpu_va, uint64_t* out_contig, uint32_t worker_id) const;
+    bool QueryGpuVaMapMeta(uint64_t gpu_va, gpu::GpuMapMeta* out_meta) const;
+    uint32_t ActiveSyncMode() const {
+        return dbg_state_ != nullptr ? dbg_state_->flag_sync_mode.load(std::memory_order_relaxed) : 1u;
+    }
     uint64_t ResolveNativeImageGpuVa(uint32_t image_id) const;
     void MirrorSyncptValue(uint32_t id, uint32_t val);
     void PollSyncptMemory(bool force_ack, int32_t changed_id = -1);
@@ -785,11 +836,17 @@ private:
     void AdvanceVi2ReleaseSyncpt(uint32_t val);
     void PollCompletedSlotSyncpt();
     void DrainSlotReadbacks(uint32_t slot, bool prof_log, double fence_ms,
-                            bool drain_ssbos = true, bool concurrent_guest = false);
-    void WriteGpuSemaphore(uint64_t gpu_va, uint32_t payload, bool long_report);
+                            bool drain_ssbos = true, bool concurrent_guest = false,
+                            bool priority_only = false, bool allow_parallel = true);
+    void WriteGpuSemaphore(uint64_t gpu_va, uint32_t payload, bool long_report,
+                           gpu::ReleasePoint point = gpu::ReleasePoint::Completion,
+                           uint8_t producer_mask = gpu::kProdNone,
+                           int32_t channel_id = 0);
+    void PublishFrameSemaphores(uint32_t slot, bool dma, bool snapshot_ready, uint64_t seq);
     void WriteGpuSemaphoreImmediate(uint64_t gpu_va, uint32_t payload, bool long_report);
     void FlushPendingSemaphores();
     void FlushSlotSemaphores(uint32_t slot);
+    bool HasSlotPendingSems(uint32_t slot);
     bool Stage1HasPendingReadback() const;
     void ExecuteGpfifoEntry(uint64_t gpu_va, uint32_t num_words);
     void ExecuteGpfifoWords(const uint32_t* w, uint32_t num_words, uint64_t base_gpu_va = 0, uint32_t next_hdr = 0);
@@ -799,11 +856,20 @@ private:
     void DrainGpuThread();
     static void* GpuThreadEntry(void* arg);
     void GpuThreadLoop();
+    void NotifyFenceWatch(uint32_t slot, uint64_t gen);
+    static void* FenceWatchThreadEntry(void* arg);
+    void FenceWatchLoop();
 
     struct PendingGpuSem {
         uint64_t gpu_va = 0;
         uint32_t payload = 0;
         bool long_report = false;
+        gpu::ReleasePoint point = gpu::ReleasePoint::Completion;
+        uint8_t producer_mask = gpu::kProdNone;
+        uint8_t syncpt_id = 1u;
+        int32_t channel_id = 0;
+        uint32_t after_pass = 0;
+        uint32_t after_compute = 0;
     };
     struct Syncpt1Waiter {
         bool active = false;
@@ -821,6 +887,7 @@ private:
         uint32_t present_flags = 0;
         uint32_t dirty_table_idx = 0;
         uint32_t syncpt_id = 1u;
+        uint32_t pre_syncpt1 = 0;
         uint32_t post_syncpt1 = 0;
         int32_t channel = 0; // nvdrv fd of the submitting channel
         uint64_t submit_ns = 0;
@@ -829,7 +896,7 @@ private:
         std::vector<uint64_t> entry_gvas;
         std::vector<uint32_t> words;
     };
-    void ParseSubmission(GpuWorkItem& item);
+    void ParseSubmission(GpuWorkItem& item, bool can_retire);
     // Follows exclusive Stage 1 ownership. Published once at EndFrame.
     struct ParseTiming {
         struct Channel {
@@ -840,6 +907,7 @@ private:
         uint32_t count = 0, parked = 0, forced = 0, extra = 0;
         uint64_t first_submit = 0, last_submit = 0, first_queued = 0, last_queued = 0;
         uint64_t begin = 0, end = 0, ns = 0, max_wait = 0;
+        uint64_t last_begin = 0, gap_start = 0, gap_end = 0;
         uint64_t peak_submit = 0, peak_queued = 0, peak_begin = 0, peak_end = 0;
         uint32_t peak_channel = 0, peak_words = 0;
     } parse_timing_;
@@ -848,6 +916,7 @@ private:
     memory::FaultStats previous_faults_{};
     struct alignas(64) CoreTiming {
         std::atomic<uint64_t> jit_ns{0}, wait_ns{0};
+        std::atomic<uint64_t> peak_run{0}, peak_wait_ns{0};
     } guest_timing_[8];
     uint64_t previous_jit_ns_ = 0, previous_wait_ns_ = 0;
     uint64_t previous_core_jit_[6]{}, previous_core_wait_[6]{};
@@ -861,8 +930,10 @@ private:
         gpu::Stage1FrameStats stats{};
         size_t shader_count = 0;
         uint32_t gpu_syncpts[kGpuSyncptEnd]{};
+        uint8_t sp_prod_mask[kGpuSyncptEnd]{};
         std::vector<PendingGpuSem> sems;
     } recording_frame_;
+    FlushedWork flushed_work_;
     FramePhase frame_phase_ = FramePhase::Idle;
     std::unique_ptr<gpu::GeometryPlan> geometry_;
     std::unique_ptr<VertexPreflight> preflight_;
@@ -892,7 +963,17 @@ private:
     uint32_t overlap_windows_ = 0;
     std::vector<PendingGpuSem> pending_sems_;
     std::vector<PendingGpuSem> slot_pending_sems_[2];
+    uint64_t slot_timing_seq_[2]{};
+    std::atomic<uint64_t> gpu_wait_armed_ns_{0};
+    std::atomic<uint32_t> gpu_wait_mask_{0};
     bool slot_has_dma_rb_[2]{};
+    uint32_t slot_rb_sp_mask_[2]{};
+    uint8_t frame_sp_prod_mask_[kGpuSyncptEnd]{};
+    uint8_t cur_parse_syncpt_id_ = 1u;
+    uint32_t cur_parse_pre_syncpt_ = 0u;
+    uint32_t cur_parse_post_syncpt_ = 0u;
+    uint32_t submit_seq_counter_ = 0u;
+    std::atomic<bool> sync_wake_pending_{false};
     uint64_t pending_rb_sem_since_ns_ = 0;
     uint64_t parked_since_ns_ = 0; // monotonic timestamp when Stage 1 channel first parked on a semaphore
     uint32_t parked_min_gpu_syncpt_[kGpuSyncptEnd]{}; // fence of the first submit left parked per GPU syncpt; 0 when nothing is parked
@@ -911,6 +992,16 @@ private:
     pthread_mutex_t gpu_mtx_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t gpu_cv_ = PTHREAD_COND_INITIALIZER;
     pthread_cond_t gpu_done_cv_ = PTHREAD_COND_INITIALIZER;
+    pthread_t fence_watch_thread_{};
+    bool fence_watch_started_ = false;
+    bool fence_watch_stop_ = false;
+    pthread_mutex_t fence_watch_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t fence_watch_cv_ = PTHREAD_COND_INITIALIZER;
+    uint64_t fence_watch_gen_[2]{};
+    bool fence_watch_armed_[2]{};
+    std::atomic<bool> slot_ready_pending_{false};
+    uint64_t quit_requested_ns_ = 0;
+    bool quit_resignaled_ = false;
     std::deque<GpuWorkItem> gpu_queue_;
     std::vector<GpuWorkItem> gpu_free_pool_;
     uint64_t gpu_present_submitted_ = 0;
@@ -951,10 +1042,13 @@ private:
     uint32_t quit_hotkey_ = 0u;
     bool quit_hotkey_armed_ = false;
     std::atomic<bool> exit_to_menu_requested_{false};
+    std::atomic<bool> soft_restart_requested_{false};
     ExitRequestFn on_exit_requested_ = nullptr;
     void* on_exit_ctx_ = nullptr;
     ui::PerfOverlay* perf_overlay_ = nullptr;
     gpu::DebugControlState* dbg_state_ = nullptr;
+    cpu::A64Jit* jit_ = nullptr;
+    Microkernel* kern_ = nullptr;
     uint32_t cached_dm_free_mib_ = 0;
     std::atomic<uint64_t> hid_shmem_va_{0};
     uint64_t ipc_calls_ = 0;

@@ -4,11 +4,13 @@
 #include "gpu/parallel_recorder.h"
 #include "gpu/tegra_regs.h"
 #include "gpu/tegra_swizzle.h"
+#include "platform/hot_loader.h"
 #include "platform/ps5/log.h"
 
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <optional>
 #ifdef __AVX2__
 #include <immintrin.h>
 #endif
@@ -207,6 +209,9 @@ static_assert(sizeof(DefaultDrawUbo) == 128);
 } // namespace
 
 void Stage1FrontEnd::Init(DeviceBumpBuffer* ubo_ring, size_t desc_stride) {
+#ifndef MARIACHII_PUBLIC_BUILD
+    macro_loader_ = &hot::GlobalHotLoader();
+#endif
     ubo_ring_ = ubo_ring;
     desc_stride_ = desc_stride > 0 ? desc_stride : 16;
     std::memset(regs_, 0, sizeof(regs_));
@@ -638,6 +643,7 @@ void Stage1FrontEnd::Init(DeviceBumpBuffer* ubo_ring, size_t desc_stride) {
                                              : 0u;
                     if (sem_va >= 0x100000ull && self->occ_queries_.size() < 4096u) {
                         self->occ_queries_.push_back({fsp, spc, sem_va, long_rep});
+                        self->channels_[self->cur_channel_].producer_mask |= kProdOccQuery;
                         self->RecordOccFrameAddr(sem_va, spc);
                         if (long_rep) self->RecordOccFrameAddr(sem_va + 4ull, 0u);
                         return;
@@ -1932,6 +1938,7 @@ bool Stage1FrontEnd::IsGpuReleasedSemaphore(uint64_t addr) const {
 }
 
 void Stage1FrontEnd::MarkExternalUnmetSemaphore(uint64_t addr) {
+    ++report_generation_;
     if (addr == 0) return;
     if (sem_table_used_ > (kSemSlots * 3u) / 4u) return;
     for (uint32_t h = static_cast<uint32_t>((addr >> 2) * 2654435761ull) & (kSemSlots - 1u), p = 0; p < 64u; ++p) {
@@ -1951,18 +1958,35 @@ void Stage1FrontEnd::MarkExternalUnmetSemaphore(uint64_t addr) {
     }
 }
 
-bool Stage1FrontEnd::AcquireMet(uint64_t addr, uint32_t op, uint32_t value) const {
+bool Stage1FrontEnd::AcquireMet(uint64_t addr, uint32_t op, uint32_t value, uint8_t* out_prod_mask,
+                               uint64_t* cpu_poll_generation) const {
+    if (out_prod_mask) *out_prod_mask = kProdNone;
     auto match = [&](uint32_t cur) {
         return op == 1u ? cur == value : (op == 4u ? cur >= value : (cur & value) != 0u);
     };
+    // A parked channel may be tested thousands of times per submission.
+    // Cache only a negative probe of the parser-owned report table. Guest
+    // memory, address translation and mirror eligibility remain live.
+    if (cpu_poll_generation && *cpu_poll_generation == report_generation_ && gpu_va_fn_ != nullptr) {
+        if (const uint8_t* p8 = gpu_va_fn_(addr, gpu_va_user_)) {
+            uint32_t stored;
+            std::memcpy(&stored, p8, 4);
+            return match(stored);
+        }
+    }
+    bool mirror_candidate = false;
     auto check_mirrored_second_page = [&]() -> bool {
-        if (sem_first_page_fn_ == nullptr || !sem_first_page_fn_(addr, sem_first_page_user_)) return false;
         const uint64_t mirror_src = addr + 0x1000ull;
         for (uint32_t h = static_cast<uint32_t>((mirror_src >> 2) * 2654435761ull) & (kSemSlots - 1u), p = 0;
              p < 64u; ++p) {
             const SemEntry& e = sem_table_[(h + p) & (kSemSlots - 1u)];
             if (e.addr == 0) break;
-            if (e.addr == mirror_src && (e.flags & 1u) != 0u && match(e.value)) return true;
+            if (e.addr == mirror_src && (e.flags & 1u) != 0u && match(e.value)) {
+                mirror_candidate = true;
+                if (sem_first_page_fn_ == nullptr || !sem_first_page_fn_(addr, sem_first_page_user_)) return false;
+                if (out_prod_mask) *out_prod_mask = e.producer_mask;
+                return true;
+            }
         }
         return false;
     };
@@ -1973,9 +1997,13 @@ bool Stage1FrontEnd::AcquireMet(uint64_t addr, uint32_t op, uint32_t value) cons
         // An acquire address that was never GPU-released and already had to be forced at EndFrame
         // is a CPU/display-signaled external fence (e.g. swapchain acquire); don't stall graphics on it.
         if ((e.flags & 1u) == 0u && (e.flags & 2u) != 0u) return true;
-        if (match(e.value)) return true;
+        if (match(e.value)) {
+            if (out_prod_mask && (e.flags & 1u) != 0u) *out_prod_mask = e.producer_mask;
+            return true;
+        }
         if (check_mirrored_second_page()) return true;
         uint32_t stored = 0; // the CPU may advance a released word too
+        if (cpu_poll_generation && !mirror_candidate) *cpu_poll_generation = report_generation_;
         const uint8_t* p8 = gpu_va_fn_ != nullptr ? gpu_va_fn_(addr, gpu_va_user_) : nullptr;
         if (p8 != nullptr) std::memcpy(&stored, p8, 4);
         return p8 != nullptr && match(stored);
@@ -1987,6 +2015,7 @@ bool Stage1FrontEnd::AcquireMet(uint64_t addr, uint32_t op, uint32_t value) cons
     // op==4 (GEQ) paces a channel against the guest CPU, which is already ahead of Stage 1.
     if ((op == 1u || op == 8u) && gpu_va_fn_ != nullptr && addr >= 0x100000ull) {
         if (const uint8_t* p8 = gpu_va_fn_(addr, gpu_va_user_)) {
+            if (cpu_poll_generation && !mirror_candidate) *cpu_poll_generation = report_generation_;
             uint32_t stored = 0;
             std::memcpy(&stored, p8, 4);
             return match(stored);
@@ -1995,7 +2024,10 @@ bool Stage1FrontEnd::AcquireMet(uint64_t addr, uint32_t op, uint32_t value) cons
     return true;
 }
 
-void Stage1FrontEnd::ReleaseSemaphore(uint64_t addr, uint32_t payload, bool long_report) {
+void Stage1FrontEnd::ReleaseSemaphore(uint64_t addr, uint32_t payload, bool long_report, ReleasePoint point) {
+    ++report_generation_;
+    const uint8_t prod_mask = channels_[cur_channel_].producer_mask;
+    const int32_t ch_id = channels_[cur_channel_].id;
     if (sem_table_used_ > (kSemSlots * 3u) / 4u) { // rarely: fall back to guest memory
         for (SemEntry& e : sem_table_) e = {};
         sem_table_used_ = 0;
@@ -2010,18 +2042,23 @@ void Stage1FrontEnd::ReleaseSemaphore(uint64_t addr, uint32_t payload, bool long
                 e.addr = addr;
                 e.value = payload;
                 e.flags = 1u; // GPU-released (clears any external_unmet mark)
+                e.producer_mask = prod_mask;
                 break;
             }
         }
     }
-    if (sem_cb_ != nullptr) {
-        sem_cb_(addr, payload, long_report, sem_cb_user_);
-    } else if (gpu_va_fn_ != nullptr && addr >= 0x100000ull) {
-        if (long_report) {
-            const uint64_t rep[2] = {static_cast<uint64_t>(payload), 0ull};
-            WriteGuestBytes(addr, rep, sizeof(rep));
-        } else {
-            WriteGuestBytes(addr, &payload, sizeof(payload));
+    if (addr >= 0x100000ull) {
+        if (sem_ex_cb_ != nullptr) {
+            sem_ex_cb_(addr, payload, long_report, point, prod_mask, ch_id, sem_ex_cb_user_);
+        } else if (sem_cb_ != nullptr) {
+            sem_cb_(addr, payload, long_report, point, sem_cb_user_);
+        } else if (gpu_va_fn_ != nullptr) {
+            if (long_report) {
+                const uint64_t rep[2] = {static_cast<uint64_t>(payload), 0ull};
+                WriteGuestBytes(addr, rep, sizeof(rep));
+            } else {
+                WriteGuestBytes(addr, &payload, sizeof(payload));
+            }
         }
     }
     if (parked_channels_ != 0 && !resume_pending_) {
@@ -2041,9 +2078,9 @@ void Stage1FrontEnd::ParkWords(ChannelState& ch, const uint32_t* words, size_t c
         ch.parked.clear();
         ch.parked_runs.clear();
         ch.parked_next = 0;
-        ++parked_channels_;
+        parked_channels_ |= 1u << static_cast<uint32_t>(&ch - channels_.data());
     }
-    ch.parked_runs.push_back({ch.parked.size(), count, base_gpu_va});
+    ch.parked_runs.push_back({ch.parked.size(), count, base_gpu_va, submission_});
     ch.parked.insert(ch.parked.end(), words, words + count);
 }
 
@@ -2062,13 +2099,17 @@ void Stage1FrontEnd::ResumeParkedChannels(ResumeMode mode) {
     // level 3: bounded drain at the frame boundary or when the producer cannot progress.
     auto run_slot = [&](uint32_t s) {
         ChannelState& ch = channels_[s];
+        const SubmissionStamp saved = submission_;
         ch.suspended = false;
         ch.running = true;
         SwitchChannel(s);
         suspend_now_ = false;
         while (ch.parked_next < ch.parked_runs.size() && !ch.suspended) {
             ChannelState::Run& r = ch.parked_runs[ch.parked_next];
+            submission_ = r.submission;
             const size_t done = ParseWords(ch.parked.data() + r.first, r.count, r.base_gpu_va);
+            if (submission_.syncpt < kTrackedSyncpoints)
+                resumed_producers_[submission_.syncpt] |= ch.producer_mask;
             if (done < r.count) { // suspended again, mid-run
                 r.first += done;
                 r.count -= done;
@@ -2077,8 +2118,9 @@ void Stage1FrontEnd::ResumeParkedChannels(ResumeMode mode) {
                 ++ch.parked_next;
             }
         }
+        submission_ = saved;
         ch.running = false;
-        if (ch.parked_next >= ch.parked_runs.size()) --parked_channels_;
+        if (ch.parked_next >= ch.parked_runs.size()) parked_channels_ &= ~(1u << s);
     };
     auto sweep = [&](uint32_t level) {
         if (level >= 2u) {
@@ -2105,12 +2147,21 @@ void Stage1FrontEnd::ResumeParkedChannels(ResumeMode mode) {
             return true;
         }
         bool progress = false;
-        for (uint32_t s = 0; s < channel_count_; ++s) {
+        for (uint32_t todo = parked_channels_; todo; todo &= todo - 1u) {
+            const uint32_t s = static_cast<uint32_t>(__builtin_ctz(todo));
             ChannelState& ch = channels_[s];
             if (ch.running || ch.parked_next >= ch.parked_runs.size()) continue;
-            if (ch.suspended && !AcquireMet(ch.acq_addr, ch.acq_op, ch.acq_value)) {
+            uint8_t acq_prod = kProdNone;
+            if (prof_frame_ && ch.suspended) {
+                ++prof_polls_;
+                prof_fast_polls_ += ch.cpu_poll_generation == report_generation_;
+            }
+            if (ch.suspended && !AcquireMet(ch.acq_addr, ch.acq_op, ch.acq_value, &acq_prod,
+                                           &ch.cpu_poll_generation)) {
                 if (level == 0u || ch.acq_op != 4u || IsGpuReleasedSemaphore(ch.acq_addr)) continue;
                 ++stats_.external_resumes;
+            } else if (ch.suspended && acq_prod != kProdNone) {
+                ch.producer_mask |= static_cast<uint8_t>(acq_prod | kProdCrossChannelAcq);
             }
             run_slot(s);
             progress = true;
@@ -2211,7 +2262,7 @@ void Stage1FrontEnd::ReserveFrame() {
     draws_.reserve(kDrawCapacity);
     draw_resources_.reserve(kDrawCapacity);
     draw_arenas_.Reserve();
-    computes_.reserve(256);
+    computes_.reserve(2048);
     gpu_copies_.reserve(1024);
     occ_spans_.reserve(1024);
     occ_queries_.reserve(1024);
@@ -2253,6 +2304,30 @@ void Stage1FrontEnd::ExchangeFrame(FrameArena& frame) {
 }
 
 void Stage1FrontEnd::BeginFrame(uint32_t frame_slot) {
+    ++stage1_frame_seq_;
+    submission_ = {};
+    std::memset(resumed_producers_, 0, sizeof(resumed_producers_));
+#ifndef MARIACHII_PUBLIC_BUILD
+    {
+        bool hot_ok = false;
+        bool hot_handled = false;
+        MARIACHII_HOT_CALL_GUARDED(hot::HotSlot::Stage1Prep, hot::HotStage1Ops,
+                                   hot::HotReaderId::Stage1GpuThread, on_frame_begin,
+                                   hot_ok, hot_handled, frame_slot, stage1_frame_seq_);
+        (void)hot_ok;
+        (void)hot_handled;
+    }
+#endif
+    for (uint32_t s = 0; s < channel_count_; ++s) {
+        channels_[s].producer_mask = kProdNone;
+    }
+    // Clear prior-frame producer bits in sem_table_ so a boot/load frame's kProdDmaReadback
+    // can never leak into later gameplay frames through cross-frame AcquireMet matches.
+    if (sem_table_used_ > 0u) {
+        for (SemEntry& e : sem_table_) {
+            if (e.addr != 0ull) e.producer_mask = kProdNone;
+        }
+    }
     passes_.clear();
     draws_.clear();
     draw_resources_.clear();
@@ -2289,6 +2364,7 @@ void Stage1FrontEnd::BeginFrame(uint32_t frame_slot) {
     prof_next_frame_ = false;
     if (prof_frame_) {
         prof_pb_calls_ = 0;
+        prof_polls_ = prof_fast_polls_ = 0;
         prof_macro_ns_ = 0;
         prof_linear_calls_ = 0;
         std::memset(prof_macro_slot_ns_, 0, sizeof(prof_macro_slot_ns_));
@@ -2678,6 +2754,7 @@ void Stage1FrontEnd::EmitDrawPacket(uint32_t vertex_count, uint32_t instance_cou
     if (draws_.size() >= kDrawCapacity) {
         return;
     }
+    channels_[cur_channel_].producer_mask |= kProdGpuSsboWrite;
     if (++cb_inline_epoch_ == 0u) cb_inline_epoch_ = 1u;
     if (__builtin_expect(channel_rt_stale_, 0)) {
         jit_ctx_.state_dirty_mask &= ~kDirtyRt;
@@ -2897,7 +2974,7 @@ void Stage1FrontEnd::EmitDrawPacket(uint32_t vertex_count, uint32_t instance_cou
             }
         }
     }
-    auto emit_cbuf_block = [&](const LastCbufEntry* entries, uint32_t cnt,
+    auto emit_cbuf_block = [&](const DrawCbufEntry* entries, uint32_t cnt,
                                const uint32_t gmask[3], const uint32_t vmask[3], bool allow_cache) {
         uint32_t root_add_mask = 0u;
         if (__builtin_expect(root_tables_loaded_ && root_tables_host_va_ != 0ull, 0)) {
@@ -2924,19 +3001,21 @@ void Stage1FrontEnd::EmitDrawPacket(uint32_t vertex_count, uint32_t instance_cou
             blk->present_mask[st] = blk->guest_mask[st] | blk->valid_mask[st];
         }
         DrawCbufEntry* dst = blk->Entries();
-        uint32_t out_i = 0u;
-        uint32_t src_i = 0u;
-        for (uint32_t st = 0; st < 3u; ++st) {
-            blk->stage_off[st] = static_cast<uint8_t>(out_i);
-            const uint32_t vm = vmask[st];
-            while (src_i < cnt && entries[src_i].st == st) {
-                const auto& ce = entries[src_i++];
-                const bool v_ok = (ce.valid != 0u) && ((vm & (1u << ce.sl)) != 0u);
-                dst[out_i++] = {ce.gva, v_ok ? ce.hva : 0ull, ce.sz, ce.st, ce.sl, 0u, 0u};
-            }
-            if ((root_add_mask & (1u << st)) != 0u) {
-                dst[out_i++] = {0ull, root_tables_host_va_, static_cast<uint32_t>(sizeof(root_tables_)),
-                                static_cast<uint8_t>(st), 17u, 0u, 0u};
+        if (__builtin_expect(root_add_mask == 0u, 1)) {
+            blk->stage_off[0] = 0u;
+            blk->stage_off[1] = static_cast<uint8_t>(__builtin_popcount(gmask[0]));
+            blk->stage_off[2] = static_cast<uint8_t>(blk->stage_off[1] + __builtin_popcount(gmask[1]));
+            std::memcpy(dst, entries, cnt * sizeof(DrawCbufEntry));
+        } else {
+            uint32_t out = 0u;
+            uint32_t in = 0u;
+            for (uint32_t st = 0; st < 3u; ++st) {
+                blk->stage_off[st] = static_cast<uint8_t>(out);
+                while (in < cnt && entries[in].stage == st) dst[out++] = entries[in++];
+                if (root_add_mask & (1u << st)) {
+                    dst[out++] = {0ull, root_tables_host_va_, static_cast<uint32_t>(sizeof(root_tables_)),
+                                  static_cast<uint8_t>(st), 17u, 0u, 0u};
+                }
             }
         }
         res.cbufs = blk;
@@ -3004,44 +3083,49 @@ void Stage1FrontEnd::EmitDrawPacket(uint32_t vertex_count, uint32_t instance_cou
                             const uint32_t sl = static_cast<uint32_t>(__builtin_ctz(dm));
                             dm &= dm - 1u;
                             const uint32_t bit = 1u << sl;
-                            auto& ce = last_cbuf_entries_[last_cbuf_slot_idx_[st][sl]];
+                            const auto entry = last_cbuf_slot_idx_[st][sl];
+                            auto& ce = last_cbuf_entries_[entry];
+                            auto& sizes = last_cbuf_sizes_[entry];
                             if (can_fast_rebind) {
                                 const uint64_t new_gva = bound_cbuf_va_[hw_st][sl];
-                                const bool gva_changed = (ce.gva != new_gva);
-                                ce.gva = new_gva;
+                                const bool gva_changed = (ce.guest_va != new_gva);
+                                ce.guest_va = new_gva;
                                 uint32_t sz = bound_cbuf_size_[hw_st][sl];
                                 if (sz == 0u) sz = 256u;
                                 if (sz > 65536u) sz = 65536u;
-                                if (ce.need_sz > 0u && ce.need_sz < sz) sz = ce.need_sz;
-                                ce.sz = sz;
-                                if (gva_changed) {
+                                if (sizes.need > 0u && sizes.need < sz) sz = sizes.need;
+                                ce.size = sz;
+                                if (!ce.host_va) {
+                                    sizes.snapshot = sz;
+                                } else if (gva_changed) {
                                     uint32_t ssz = sz;
-                                    for (uint32_t oi = 0u; oi < last_cbuf_count_; ++oi) {
-                                        const auto& oe = last_cbuf_entries_[oi];
-                                        if (oe.valid && oe.gva == new_gva && oe.sz > ssz) ssz = oe.sz;
+                                    for (uint32_t oi = 0u; oi < last_inline_count_; ++oi) {
+                                        const auto& oe = last_cbuf_entries_[last_inline_indices_[oi]];
+                                        if (oe.host_va && oe.guest_va == new_gva && oe.size > ssz) ssz = oe.size;
                                     }
-                                    ce.snap_sz = ssz;
-                                } else if (sz > ce.snap_sz) {
-                                    ce.snap_sz = sz;
+                                    sizes.snapshot = ssz;
+                                } else if (sz > sizes.snapshot) {
+                                    sizes.snapshot = sz;
                                 }
                             }
-                            if (!ce.valid) {
-                                TrackDeferredCbuf(hw_st, sl, ce.gva, ce.sz);
+                            if (!ce.host_va) {
+                                TrackDeferredCbuf(hw_st, sl, ce.guest_va, ce.size);
                                 cbuf_dirty_mask_[hw_st] &= ~bit;
                             } else {
                                 uint64_t host_va = 0;
-                                if (!LookupCbufFrameCache(ce.gva, ce.sz, &host_va)) {
-                                    const uint32_t snap_sz = (ce.snap_sz >= ce.sz) ? ce.snap_sz : ce.sz;
-                                    if (SnapshotGuestCbuf(ce.gva, snap_sz, &host_va)) {
-                                        StoreCbufFrameCache(ce.gva, host_va, snap_sz);
+                                if (!LookupCbufFrameCache(ce.guest_va, ce.size, &host_va)) {
+                                    const uint32_t snap_sz = (sizes.snapshot >= ce.size) ? sizes.snapshot : ce.size;
+                                    if (SnapshotGuestCbuf(ce.guest_va, snap_sz, &host_va)) {
+                                        StoreCbufFrameCache(ce.guest_va, host_va, snap_sz);
                                     }
                                 }
                                 if (host_va != 0) {
-                                    ce.hva = host_va;
+                                    ce.host_va = host_va;
                                     cbuf_host_va_[hw_st][sl] = host_va;
-                                    cbuf_host_sz_[hw_st][sl] = ce.sz;
+                                    cbuf_host_sz_[hw_st][sl] = ce.size;
                                     cbuf_dirty_mask_[hw_st] &= ~bit;
                                 } else {
+                                    ce.host_va = 0;
                                     out_vmask[st] &= ~bit;
                                     last_cbuf_ver_ = 0u;
                                     rebind_ok = false;
@@ -3101,7 +3185,7 @@ void Stage1FrontEnd::EmitDrawPacket(uint32_t vertex_count, uint32_t instance_cou
             uint32_t rec_cnt = 0;
             uint32_t rec_def = 0;
             uint32_t rec_inline_cnt = 0;
-            uint8_t rec_inline_idx[54];
+            auto& rec_inline_idx = last_inline_indices_;
             bool all_ok = true;
             uint32_t rec_gmask[3]{};
             uint32_t rec_vmask[3]{};
@@ -3138,9 +3222,9 @@ void Stage1FrontEnd::EmitDrawPacket(uint32_t vertex_count, uint32_t instance_cou
                         ++rec_def;
                         if (rec_cnt < 54u) {
                             last_cbuf_slot_idx_[st][slot] = static_cast<uint8_t>(rec_cnt);
-                            last_cbuf_entries_[rec_cnt++] = {gva, 0ull, sz, clamped_need, sz, static_cast<uint8_t>(st),
-                                                             static_cast<uint8_t>(slot),
-                                                             static_cast<uint8_t>(st * 18u + slot), 0u};
+                            last_cbuf_sizes_[rec_cnt] = {clamped_need, sz};
+                            last_cbuf_entries_[rec_cnt++] = {gva, 0ull, sz, static_cast<uint8_t>(st),
+                                                             static_cast<uint8_t>(slot), 0u, 0u};
                         }
                         continue;
                     }
@@ -3188,23 +3272,22 @@ void Stage1FrontEnd::EmitDrawPacket(uint32_t vertex_count, uint32_t instance_cou
                     if (rec_cnt < 54u) {
                         if (host_va != 0) rec_inline_idx[rec_inline_cnt++] = static_cast<uint8_t>(rec_cnt);
                         last_cbuf_slot_idx_[st][slot] = static_cast<uint8_t>(rec_cnt);
-                        last_cbuf_entries_[rec_cnt++] = {gva, host_va, sz, clamped_need, cross_max_sz, static_cast<uint8_t>(st),
-                                                         static_cast<uint8_t>(slot),
-                                                         static_cast<uint8_t>(st * 18u + slot),
-                                                         static_cast<uint8_t>(host_va != 0 ? 1u : 0u)};
+                        last_cbuf_sizes_[rec_cnt] = {clamped_need, cross_max_sz};
+                        last_cbuf_entries_[rec_cnt++] = {gva, host_va, sz, static_cast<uint8_t>(st),
+                                                         static_cast<uint8_t>(slot), 0u, 0u};
                     }
                 }
             }
             if (rec_inline_cnt >= 2u) {
                 for (uint32_t ii = 0; ii < rec_inline_cnt; ++ii) {
                     const uint32_t ci = rec_inline_idx[ii];
-                    uint32_t msz = last_cbuf_entries_[ci].sz;
-                    const uint64_t cgva = last_cbuf_entries_[ci].gva;
+                    uint32_t msz = last_cbuf_entries_[ci].size;
+                    const uint64_t cgva = last_cbuf_entries_[ci].guest_va;
                     for (uint32_t ij = 0; ij < rec_inline_cnt; ++ij) {
                         const auto& ej = last_cbuf_entries_[rec_inline_idx[ij]];
-                        if (ej.gva == cgva && ej.sz > msz) msz = ej.sz;
+                        if (ej.guest_va == cgva && ej.size > msz) msz = ej.size;
                     }
-                    last_cbuf_entries_[ci].snap_sz = msz;
+                    last_cbuf_sizes_[ci].snapshot = msz;
                 }
             }
             emit_cbuf_block(last_cbuf_entries_, rec_cnt, rec_gmask, rec_vmask, all_ok && cbuf_ver_ != 0u);
@@ -3228,6 +3311,9 @@ void Stage1FrontEnd::EmitDrawPacket(uint32_t vertex_count, uint32_t instance_cou
                 last_cbuf_hint_mask_[2] = rec_hint_mask[2];
                 last_cbuf_def_cnt_ = rec_def;
                 last_cbuf_count_ = rec_cnt;
+                last_inline_count_ = rec_inline_cnt;
+            } else {
+                last_cbuf_ver_ = 0u;
             }
         }
     } else if (__builtin_expect(root_tables_loaded_ && root_tables_host_va_ != 0ull, 0)) {
@@ -3716,7 +3802,7 @@ void Stage1FrontEnd::EmitDrawPacket(uint32_t vertex_count, uint32_t instance_cou
     }
 }
 
-void Stage1FrontEnd::FlushPendingMacro() {
+[[gnu::noinline]] void Stage1FrontEnd::FlushPendingMacro() {
     if (pending_macro_method_ == 0) return;
     const uint32_t m = pending_macro_method_;
     const uint32_t sc = pending_macro_subch_;
@@ -3771,13 +3857,18 @@ void Stage1FrontEnd::QueueMacroWords(uint32_t method, const uint32_t* values, si
 
 void Stage1FrontEnd::EnqueueComputeQmd(const uint32_t qmd[64], bool force_barrier) {
     if (ubo_ring_ == nullptr || gpu_va_fn_ == nullptr) return;
+    channels_[cur_channel_].producer_mask |= kProdGpuSsboWrite;
     const uint64_t tp_q0 = prof_frame_ ? platform::NowNs() : 0ull;
     struct QmdProfGuard {
         Stage1FrontEnd* s; uint64_t t0;
         ~QmdProfGuard() { if (t0 != 0ull) { s->prof_qmd_ns_ += platform::NowNs() - t0; ++s->prof_qmd_cnt_; } }
     } qmd_prof{this, tp_q0};
     const bool maxwell_comp = IsMaxwellCompute();
-    ComputeDispatchPacket cpkt{};
+    // Build directly in the frame arena. The resolver owns the large binding
+    // arrays, so copying them from the parser stack just copies zeros.
+    std::optional<ComputeDispatchPacket> overflow;
+    const bool have_slot = computes_.size() < 2048u;
+    auto& cpkt = have_slot ? computes_.emplace_back() : overflow.emplace();
     // Ampere QMD V03_00 (clc6c0qmd.h): only data-cache invalidates (qmd[5] bits 29:28 =
     // INVALIDATE_SHADER_DATA_CACHE | INVALIDATE_TEXTURE_DATA_CACHE) or a non-zero QMD
     // DEPENDENCE_COUNTER (qmd[4] bits 29:14) indicate an embedded pre-launch barrier.
@@ -3865,12 +3956,14 @@ void Stage1FrontEnd::EnqueueComputeQmd(const uint32_t qmd[64], bool force_barrie
         cpkt.tic_pool_va = (ctic >= 0x100000ull) ? ctic : tic_pool_va_;
         cpkt.tsc_pool_va = (ctsc >= 0x100000ull) ? ctsc : tsc_pool_va_;
         cpkt.before_pass_index = CurrentBeforePassIndex();
-        EnqueueCompute(cpkt);
         compute_barrier_pending_ = false;
         if (!passes_.empty() && cpkt.before_pass_index == passes_.size()) {
             current_rt_set_hash_ = 0; // force pass boundary so mid-pass compute runs before subsequent draws
         }
         ++stats_.dispatches;
+    } else if (have_slot) {
+        // Empty launches can still carry completion reports below.
+        computes_.pop_back();
     }
     if (!maxwell_comp) {
         static constexpr uint32_t kRelSlots[3] = {24u, 28u, 52u};
@@ -4146,18 +4239,124 @@ void Stage1FrontEnd::ExecuteMaxwellMme32(uint32_t slot, const uint32_t* params, 
     while (step(step, false)) {}
 }
 
-inline void Stage1FrontEnd::ExecuteMacroCall(uint32_t method, const uint32_t* params, size_t param_count,
+#ifndef MARIACHII_PUBLIC_BUILD
+[[gnu::noinline]] static void ObserveMacro(uint32_t method, size_t param_count, uint32_t subch) {
+    bool hot_ok = false;
+    bool hot_handled = false;
+    MARIACHII_HOT_CALL_GUARDED(hot::HotSlot::Stage1Prep, hot::HotStage1Ops,
+                               hot::HotReaderId::Stage1GpuThread, on_mme64_macro,
+                               hot_ok, hot_handled, method,
+                               static_cast<uint32_t>(param_count), subch);
+    (void)hot_ok;
+    (void)hot_handled;
+}
+#endif
+
+bool Stage1FrontEnd::ExecuteIndirectMacro(uint32_t slot, const uint32_t* params,
+                                                             size_t param_count, uint64_t param1_gva) {
+    if (param1_gva == 0 || slot >= 256u || (param_count != 6u && param_count != 5u) ||
+        (regs_[kM3dMeshControl] & 1u) != 0u) return false;
+    const uint8_t kind = mme_indirect_kind_[slot];
+    if (kind == 2u || kind == 1u) {
+        const auto fs = mme64_jit_.GetFastSlot(slot);
+        if (__builtin_expect(fs.fn != nullptr, 1)) {
+            ++stats_.macro_calls;
+            const size_t draws_before = draws_.size();
+            const uint32_t cb_pos0 = regs_[kM3dCbPos];
+            const int16_t bvd = mme_indirect_bv_delta_[slot];
+            const int16_t bid = mme_indirect_bi_delta_[slot];
+            uint32_t hle_bank = 0u;
+            if (bvd >= 0 || bid >= 0) {
+                const uint64_t cb_va = (static_cast<uint64_t>(regs_[kM3dCbAddrHi]) << 32) | regs_[kM3dCbAddrLo];
+                if ((cbuf_bound_mask_[0] & (1u << last_hle_cb_bank_)) != 0u &&
+                    bound_cbuf_va_[0][last_hle_cb_bank_] == cb_va) {
+                    hle_bank = last_hle_cb_bank_;
+                } else if ((cbuf_bound_mask_[0] & 1u) != 0u && bound_cbuf_va_[0][0] == cb_va) {
+                    hle_bank = 0u;
+                    last_hle_cb_va_ = cb_va;
+                    last_hle_cb_bank_ = 0u;
+                } else {
+                    uint32_t bm = cbuf_bound_mask_[0] & ~1u;
+                    while (bm != 0) {
+                        const uint32_t b = static_cast<uint32_t>(__builtin_ctz(bm));
+                        bm &= bm - 1u;
+                        if (bound_cbuf_va_[0][b] == cb_va) {
+                            hle_bank = b;
+                            last_hle_cb_va_ = cb_va;
+                            last_hle_cb_bank_ = b;
+                            break;
+                        }
+                    }
+                }
+            }
+            pending_hle_cb_bank_ = hle_bank;
+            pending_hle_bv_off_ = (bvd >= 0) ? (cb_pos0 + static_cast<uint32_t>(bvd)) : UINT32_MAX;
+            pending_hle_bi_off_ = (bid >= 0) ? (cb_pos0 + static_cast<uint32_t>(bid)) : UINT32_MAX;
+            pending_indirect_bv_hint_ =
+                (kind == 2u && param_count >= 5u && params[4] > 0u && params[4] < 0x1000000u)
+                    ? static_cast<int32_t>(params[4])
+                    : 0;
+            pending_indirect_gva_ = param1_gva;
+            pending_indirect_kind_ = kind;
+            uint32_t p_synth[6]{};
+            const uint32_t* eff_p = params;
+            const bool bad_indirect_params =
+                params[1] == 0u || params[1] > 0x1000000u ||
+                params[2] == 0u || params[2] > 0x100000u ||
+                (param_count >= 4u && params[3] > 0x1000000u) ||
+                (param_count >= 5u && params[4] > 0x1000000u) ||
+                (param_count >= 6u && params[5] > 0x100000u);
+            if (bad_indirect_params) {
+                p_synth[0] = params[0];
+                p_synth[1] = (params[1] > 0u && params[1] <= 0x1000000u) ? params[1] : 3u;
+                p_synth[2] = (params[2] > 0u && params[2] <= 0x100000u) ? params[2] : 1u;
+                p_synth[3] = (param_count >= 4u && params[3] <= 0x1000000u) ? params[3] : 0u;
+                p_synth[4] = (param_count >= 5u && params[4] <= 0x1000000u) ? params[4] : 0u;
+                p_synth[5] = (param_count >= 6u && params[5] <= 0x100000u) ? params[5] : 0u;
+                eff_p = p_synth;
+            }
+            jit_ctx_.params = eff_p;
+            jit_ctx_.param_count = param_count;
+            if (fs.cf_mask != 0u) {
+                if (fs.cf_mask & Mme64Jit::kCfBudget) jit_ctx_.step_budget = 4096;
+                if (fs.cf_mask & Mme64Jit::kCfEnd) jit_ctx_.end_next = 0;
+                if (fs.cf_mask & Mme64Jit::kCfStopped) jit_ctx_.stopped = 0;
+                if (fs.cf_mask & Mme64Jit::kCfLoop) jit_ctx_.loop_count = 0;
+            }
+            fs.fn(&jit_ctx_);
+            if (__builtin_expect(draws_.size() == draws_before, 0)) {
+                regs_[kM3dDrawBegin] = params[0];
+                cur_instance_idx_ = 0;
+                cur_draw_subsequent_ = false;
+                EmitDrawPacket(0u, 1u, kind == 2u, param1_gva);
+            }
+            pending_indirect_gva_ = 0;
+            pending_indirect_kind_ = 0;
+            pending_indirect_bv_hint_ = 0;
+            pending_hle_cb_bank_ = 0;
+            pending_hle_bv_off_ = UINT32_MAX;
+            pending_hle_bi_off_ = UINT32_MAX;
+            return true;
+        }
+    }
+    return false;
+}
+
+[[gnu::always_inline]] inline void Stage1FrontEnd::ExecuteMacroCall(uint32_t method, const uint32_t* params, size_t param_count,
                                             uint32_t subch, uint64_t param1_gva, bool param1_indirect) {
     if (method < kM3dMacroBase || (method & 1u) != 0) return;
-    // Keep the large indirect-probe frame, shadow-dirty path, and profiler off ordinary 3D calls
-    // so this wrapper stays small and always inlines into ParseWords.
-    if (subch == 0u && !IsMaxwell3D() && !mme_dirty_ && !shadow_ram_special_ && !prof_frame_) {
+#ifndef MARIACHII_PUBLIC_BUILD
+    if (__builtin_expect(stage1_hot_active_, 0))
+        ObserveMacro(method, param_count, subch);
+#endif
+    // Keep both compiled variants local. Compilation, indirect probes and the
+    // interpreter stay outside the ordinary packet loop.
+    if (subch == 0u && !IsMaxwell3D() && !mme_dirty_ && !prof_frame_) {
         const uint32_t slot = (method - kM3dMacroBase) >> 1;
-        const bool shadow_clear =
-            (shadow_dirty_cnt_ == 0u) ||
-            ((shadow_saved_blk_mask_ & mme64_jit_.SlotWrittenBlkMask(slot)) == 0ull);
-        if (shadow_clear && !param1_indirect) {
-            const auto fs = mme64_jit_.GetFastSlot(slot);
+        const bool shadow = shadow_ram_special_ ||
+            (shadow_dirty_cnt_ && (shadow_saved_blk_mask_ & mme64_jit_.SlotWrittenBlkMask(slot)));
+        if (!param1_indirect) {
+            const auto fs = shadow ? mme64_jit_.CachedShadowSlot(slot) : mme64_jit_.GetFastSlot(slot);
             if (__builtin_expect(fs.fn != nullptr, 1)) {
                 ++stats_.macro_calls;
                 jit_ctx_.params = params;
@@ -4172,97 +4371,35 @@ inline void Stage1FrontEnd::ExecuteMacroCall(uint32_t method, const uint32_t* pa
                 if (__builtin_expect(pending_fifo_indirect_gva_ != 0ull, 0)) pending_fifo_indirect_gva_ = 0;
                 return;
             }
-        } else if (shadow_clear && param1_indirect && param1_gva != 0 && slot < 256u && (param_count == 6u || param_count == 5u) &&
-                   (regs_[kM3dMeshControl] & 1u) == 0u) {
-            const uint8_t kind = mme_indirect_kind_[slot];
-            if (kind == 2u || kind == 1u) {
-                const auto fs = mme64_jit_.GetFastSlot(slot);
-                if (__builtin_expect(fs.fn != nullptr, 1)) {
-                    ++stats_.macro_calls;
-                    const size_t draws_before = draws_.size();
-                    const uint32_t cb_pos0 = regs_[kM3dCbPos];
-                    const int16_t bvd = mme_indirect_bv_delta_[slot];
-                    const int16_t bid = mme_indirect_bi_delta_[slot];
-                    uint32_t hle_bank = 0u;
-                    if (bvd >= 0 || bid >= 0) {
-                        const uint64_t cb_va = (static_cast<uint64_t>(regs_[kM3dCbAddrHi]) << 32) | regs_[kM3dCbAddrLo];
-                        if ((cbuf_bound_mask_[0] & (1u << last_hle_cb_bank_)) != 0u &&
-                            bound_cbuf_va_[0][last_hle_cb_bank_] == cb_va) {
-                            hle_bank = last_hle_cb_bank_;
-                        } else if ((cbuf_bound_mask_[0] & 1u) != 0u && bound_cbuf_va_[0][0] == cb_va) {
-                            hle_bank = 0u;
-                            last_hle_cb_va_ = cb_va;
-                            last_hle_cb_bank_ = 0u;
-                        } else {
-                            uint32_t bm = cbuf_bound_mask_[0] & ~1u;
-                            while (bm != 0) {
-                                const uint32_t b = static_cast<uint32_t>(__builtin_ctz(bm));
-                                bm &= bm - 1u;
-                                if (bound_cbuf_va_[0][b] == cb_va) {
-                                    hle_bank = b;
-                                    last_hle_cb_va_ = cb_va;
-                                    last_hle_cb_bank_ = b;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    pending_hle_cb_bank_ = hle_bank;
-                    pending_hle_bv_off_ = (bvd >= 0) ? (cb_pos0 + static_cast<uint32_t>(bvd)) : UINT32_MAX;
-                    pending_hle_bi_off_ = (bid >= 0) ? (cb_pos0 + static_cast<uint32_t>(bid)) : UINT32_MAX;
-                    pending_indirect_bv_hint_ =
-                        (kind == 2u && param_count >= 5u && params[4] > 0u && params[4] < 0x1000000u)
-                            ? static_cast<int32_t>(params[4])
-                            : 0;
-                    pending_indirect_gva_ = param1_gva;
-                    pending_indirect_kind_ = kind;
-                    uint32_t p_synth[6]{};
-                    const uint32_t* eff_p = params;
-                    const bool bad_indirect_params =
-                        params[1] == 0u || params[1] > 0x1000000u ||
-                        params[2] == 0u || params[2] > 0x100000u ||
-                        (param_count >= 4u && params[3] > 0x1000000u) ||
-                        (param_count >= 5u && params[4] > 0x1000000u) ||
-                        (param_count >= 6u && params[5] > 0x100000u);
-                    if (bad_indirect_params) {
-                        p_synth[0] = params[0];
-                        p_synth[1] = (params[1] > 0u && params[1] <= 0x1000000u) ? params[1] : 3u;
-                        p_synth[2] = (params[2] > 0u && params[2] <= 0x100000u) ? params[2] : 1u;
-                        p_synth[3] = (param_count >= 4u && params[3] <= 0x1000000u) ? params[3] : 0u;
-                        p_synth[4] = (param_count >= 5u && params[4] <= 0x1000000u) ? params[4] : 0u;
-                        p_synth[5] = (param_count >= 6u && params[5] <= 0x100000u) ? params[5] : 0u;
-                        eff_p = p_synth;
-                    }
-                    jit_ctx_.params = eff_p;
-                    jit_ctx_.param_count = param_count;
-                    if (fs.cf_mask != 0u) {
-                        if (fs.cf_mask & Mme64Jit::kCfBudget) jit_ctx_.step_budget = 4096;
-                        if (fs.cf_mask & Mme64Jit::kCfEnd) jit_ctx_.end_next = 0;
-                        if (fs.cf_mask & Mme64Jit::kCfStopped) jit_ctx_.stopped = 0;
-                        if (fs.cf_mask & Mme64Jit::kCfLoop) jit_ctx_.loop_count = 0;
-                    }
-                    fs.fn(&jit_ctx_);
-                    if (__builtin_expect(draws_.size() == draws_before, 0)) {
-                        regs_[kM3dDrawBegin] = params[0];
-                        cur_instance_idx_ = 0;
-                        cur_draw_subsequent_ = false;
-                        EmitDrawPacket(0u, 1u, kind == 2u, param1_gva);
-                    }
-                    pending_indirect_gva_ = 0;
-                    pending_indirect_kind_ = 0;
-                    pending_indirect_bv_hint_ = 0;
-                    pending_hle_cb_bank_ = 0;
-                    pending_hle_bv_off_ = UINT32_MAX;
-                    pending_hle_bi_off_ = UINT32_MAX;
-                    return;
+        } else if (!shadow && ExecuteIndirectMacro(slot, params, param_count, param1_gva)) {
+            return;
+        }
+    } else if (subch == 1u && !param1_indirect && !prof_frame_) {
+        const bool own_bank = channels_[cur_channel_].compute_uploaded;
+        if (own_bank ? !compute_mme_dirty_ : !compute_on3d_dirty_) {
+            const uint32_t slot = (method - kM3dMacroBase) >> 1;
+            Mme64Jit& bank_jit = own_bank ? compute_mme64_jit_ : compute_on3d_mme64_jit_;
+            if (Mme64JitFn jit_fn = bank_jit.GetSlot(slot)) {
+                ++stats_.macro_calls;
+                compute_jit_ctx_.params = params;
+                compute_jit_ctx_.param_count = param_count;
+                if (bank_jit.SlotHasCf(slot)) {
+                    compute_jit_ctx_.end_next = 0;
+                    compute_jit_ctx_.loop_count = 0;
+                    compute_jit_ctx_.branch_taken = 0;
+                    compute_jit_ctx_.stopped = 0;
+                    compute_jit_ctx_.branch_cancels_end = 0;
+                    compute_jit_ctx_.step_budget = 4096;
                 }
+                jit_fn(&compute_jit_ctx_);
+                return;
             }
         }
     }
     ExecuteMacroSlow(method, params, param_count, subch, param1_gva, param1_indirect);
 }
 
-void Stage1FrontEnd::ExecuteMacroSlow(uint32_t method, const uint32_t* params, size_t param_count,
+[[gnu::noinline]] void Stage1FrontEnd::ExecuteMacroSlow(uint32_t method, const uint32_t* params, size_t param_count,
                                      uint32_t subch, uint64_t param1_gva, bool param1_indirect) {
     if (subch == 0u && IsMaxwell3D()) {
         ExecuteMaxwellMme32((method - kM3dMacroBase) >> 1, params, param_count);
@@ -4878,18 +5015,27 @@ void Stage1FrontEnd::WriteMethod(uint32_t method, uint32_t value, uint32_t subch
         return;
     }
     if (method == 0x7u) { // Puller SemaphoreOperation: 2 = release, 1 / 4 / 8 = acquire (equal, >=, mask)
-        const uint32_t op = value & 0xFu;
+        const uint32_t op = value & 0x1Fu;
         if (op == 1u || op == 4u || op == 8u) MarkComputeBarrier(4u);
         if (op == 2u) {
-            // Puller RELEASE_SIZE bit 24: 0 = 16-byte long report (with timestamp), 1 = 4-byte short release.
-            ReleaseSemaphore(pull_sem_addr_, pull_sem_payload_, ((value >> 24) & 1u) == 0u);
-        } else if ((op == 1u || op == 4u || op == 8u) && !AcquireMet(pull_sem_addr_, op, pull_sem_payload_)) {
-            ChannelState& ch = channels_[cur_channel_];
-            ch.suspended = true;
-            ch.acq_addr = pull_sem_addr_;
-            ch.acq_op = op;
-            ch.acq_value = pull_sem_payload_;
-            suspend_now_ = true;
+            // SEMAPHORED.RELEASE_WFI_DIS allows front-end progress without
+            // waiting for engine writes. Guest inputs must still be immutable.
+            const auto point = (value & (1u << 20)) != 0u
+                                   ? ReleasePoint::InputsConsumed : ReleasePoint::Completion;
+            ReleaseSemaphore(pull_sem_addr_, pull_sem_payload_, (value & (1u << 24)) == 0u, point);
+        } else if (op == 1u || op == 4u || op == 8u) {
+            uint8_t acq_prod = kProdNone;
+            if (!AcquireMet(pull_sem_addr_, op, pull_sem_payload_, &acq_prod)) {
+                ChannelState& ch = channels_[cur_channel_];
+                ch.suspended = true;
+                ch.acq_addr = pull_sem_addr_;
+                ch.acq_op = op;
+                ch.acq_value = pull_sem_payload_;
+                ch.cpu_poll_generation = 0;
+                suspend_now_ = true;
+            } else if (acq_prod != kProdNone) {
+                channels_[cur_channel_].producer_mask |= static_cast<uint8_t>(acq_prod | kProdCrossChannelAcq);
+            }
         }
         return;
     }
@@ -4985,6 +5131,7 @@ void Stage1FrontEnd::WriteMethod(uint32_t method, uint32_t value, uint32_t subch
                 gp.dx0 = dx0; gp.dy0 = dy0; gp.dx1 = dx0 + dw; gp.dy1 = dy0 + dh;
                 gp.bpp = bpp > 0 ? bpp : 4u;
                 gpu_copies_.push_back(gp);
+                if (gp.dst_linear != 0u) channels_[cur_channel_].producer_mask |= kProdDmaReadback;
                 if (!passes_.empty() &&
                     (passes_.back().draw_count > 0u || passes_.back().clear_on_load ||
                      passes_.back().rt_clear_mask != 0u || passes_.back().clear_depth_on_load ||
@@ -5347,6 +5494,9 @@ void Stage1FrontEnd::WriteMethod(uint32_t method, uint32_t value, uint32_t subch
                         gp.dst_va = dma_dst_addr_;
                         gp.copy_bytes = dma_line_len_;
                         gpu_copies_.push_back(gp);
+                        if (gp.copy_bytes >= 4u && gp.copy_bytes <= 2097152u) {
+                            channels_[cur_channel_].producer_mask |= kProdDmaReadback;
+                        }
                         queued_gpu_copy = true;
                         if (!passes_.empty() &&
                             (passes_.back().draw_count > 0u || passes_.back().clear_on_load ||
@@ -5422,6 +5572,9 @@ void Stage1FrontEnd::WriteMethod(uint32_t method, uint32_t value, uint32_t subch
                                     gp.dst_va = dma_dst_addr_;
                                     gp.copy_bytes = dma_line_len_ * lines;
                                     gpu_copies_.push_back(gp);
+                                    if (gp.copy_bytes >= 4u && gp.copy_bytes <= 2097152u) {
+                                        channels_[cur_channel_].producer_mask |= kProdDmaReadback;
+                                    }
                                     queued_gpu_copy = true;
                                 }
                             } else {
@@ -5434,6 +5587,9 @@ void Stage1FrontEnd::WriteMethod(uint32_t method, uint32_t value, uint32_t subch
                                     gp.dst_va = dma_dst_addr_ + static_cast<uint64_t>(ly) * dma_pitch_out_;
                                     gp.copy_bytes = dma_line_len_;
                                     gpu_copies_.push_back(gp);
+                                    if (gp.copy_bytes >= 4u && gp.copy_bytes <= 2097152u) {
+                                        channels_[cur_channel_].producer_mask |= kProdDmaReadback;
+                                    }
                                     queued_gpu_copy = true;
                                 }
                             }
@@ -5561,6 +5717,7 @@ void Stage1FrontEnd::WriteMethod(uint32_t method, uint32_t value, uint32_t subch
                         gp.dy1 = static_cast<int32_t>(lines);
                         gp.bpp = base_bpp;
                         gpu_copies_.push_back(gp);
+                        channels_[cur_channel_].producer_mask |= kProdDmaReadback;
                         if (!passes_.empty() &&
                             (passes_.back().draw_count > 0u || passes_.back().clear_on_load ||
                              passes_.back().rt_clear_mask != 0u || passes_.back().clear_depth_on_load ||
@@ -6382,10 +6539,15 @@ m3d_action_fast:
             const uint32_t spc = (occ_spans_.size() >= fsp) ? (static_cast<uint32_t>(occ_spans_.size()) - fsp) : 0u;
             if (sem_va >= 0x100000ull && occ_queries_.size() < 4096u) {
                 occ_queries_.push_back({fsp, spc, sem_va, long_rep});
+                channels_[cur_channel_].producer_mask |= kProdOccQuery;
                 RecordOccFrameAddr(sem_va, spc);
                 if (long_rep) RecordOccFrameAddr(sem_va + 4ull, 0u);
-            } else if (sem_cb_ != nullptr) {
-                sem_cb_(sem_va, spc, long_rep, sem_cb_user_);
+            } else if (sem_va >= 0x100000ull && sem_ex_cb_ != nullptr) {
+                sem_ex_cb_(sem_va, spc, long_rep, ReleasePoint::Completion,
+                           static_cast<uint8_t>(channels_[cur_channel_].producer_mask | kProdOccQuery),
+                           channels_[cur_channel_].id, sem_ex_cb_user_);
+            } else if (sem_va >= 0x100000ull && sem_cb_ != nullptr) {
+                sem_cb_(sem_va, spc, long_rep, ReleasePoint::Completion, sem_cb_user_);
             } else if (gpu_va_fn_ != nullptr && sem_va >= 0x100000ull) {
                 const uint32_t v = spc;
                 if (long_rep) {
@@ -6399,8 +6561,11 @@ m3d_action_fast:
             // Other hardware counter / timestamp query (e.g. rpt=20 TIMESTAMP).
             const uint64_t sem_va = (static_cast<uint64_t>(regs_[kM3dSemAddrHi]) << 32) | regs_[kM3dSemAddrLo];
             constexpr uint32_t kQueryPassCount = 1u;
-            if (sem_cb_ != nullptr) {
-                sem_cb_(sem_va, kQueryPassCount, long_rep, sem_cb_user_);
+            if (sem_va >= 0x100000ull && sem_ex_cb_ != nullptr) {
+                sem_ex_cb_(sem_va, kQueryPassCount, long_rep, ReleasePoint::Completion,
+                           channels_[cur_channel_].producer_mask, channels_[cur_channel_].id, sem_ex_cb_user_);
+            } else if (sem_va >= 0x100000ull && sem_cb_ != nullptr) {
+                sem_cb_(sem_va, kQueryPassCount, long_rep, ReleasePoint::Completion, sem_cb_user_);
             } else if (gpu_va_fn_ != nullptr && sem_va >= 0x100000ull) {
                 if (long_rep) {
                     const uint64_t rep[2] = {static_cast<uint64_t>(kQueryPassCount), 0ull};
@@ -6615,6 +6780,7 @@ inline bool Stage1FrontEnd::TryFastM3dAction(uint32_t m, uint32_t v) {
             const uint32_t spc = (occ_spans_.size() >= fsp) ? (static_cast<uint32_t>(occ_spans_.size()) - fsp) : 0u;
             if (sem_va >= 0x100000ull && occ_queries_.size() < 4096u) {
                 occ_queries_.push_back({fsp, spc, sem_va, long_rep});
+                channels_[cur_channel_].producer_mask |= kProdOccQuery;
                 RecordOccFrameAddr(sem_va, spc);
                 if (long_rep) RecordOccFrameAddr(sem_va + 4ull, 0u);
                 return true;
@@ -6836,7 +7002,7 @@ void Stage1FrontEnd::ProcessPushbuffer(const uint32_t* words, size_t count, uint
 
 void Stage1FrontEnd::ProcessSubmissionEntries(const uint32_t* words, size_t total_words,
                                               const uint32_t* lengths, const uint64_t* gvas,
-                                              size_t gvas_size, size_t n_ent) {
+                                              size_t gvas_size, size_t n_ent, Progress* progress) {
     if (!words || !lengths || n_ent == 0u) return;
     size_t off = 0u;
     for (size_t ei = 0u; ei < n_ent; ++ei) {
@@ -6872,12 +7038,94 @@ void Stage1FrontEnd::ProcessSubmissionEntries(const uint32_t* words, size_t tota
             if (parked_channels_ != 0) ResumeParkedChannels();
         }
         off += len;
+        if ((ei & 31u) == 31u && progress && progress->pending.load(std::memory_order_relaxed) &&
+            progress->pending.exchange(false, std::memory_order_acquire)) {
+            const uint64_t start = platform::NowNs();
+            progress->service(progress->owner);
+            progress->service_ns += platform::NowNs() - start;
+        }
     }
     FlushActiveRt();
 }
 
+void Stage1FrontEnd::UploadInlineWords(const uint32_t* words, size_t n) {
+    if (!n) return;
+    stats_.cb_inline_words += static_cast<uint32_t>(n);
+    const uint64_t cb_va = (static_cast<uint64_t>(regs_[kM3dCbAddrHi]) << 32) | regs_[kM3dCbAddrLo];
+    const uint32_t cb_sz = regs_[kM3dCbSize];
+    uint32_t& cb_pos = regs_[kM3dCbPos];
+    if (cb_va != 0 && gpu_va_fn_ != nullptr) {
+        size_t rem_bytes = n * 4u;
+        if (cb_sz > 0 && cb_pos < cb_sz) {
+            const size_t avail = cb_sz - cb_pos;
+            if (rem_bytes > avail) rem_bytes = avail;
+        } else if (cb_sz > 0) {
+            rem_bytes = 0;
+        }
+        size_t done = 0;
+        bool changed = false;
+        const auto* src_bytes = reinterpret_cast<const uint8_t*>(words);
+        while (done < rem_bytes) {
+            const uint64_t gva = cb_va + cb_pos + done;
+            const size_t page_rem = 0x1000u - static_cast<size_t>(gva & 0xFFFu);
+            const size_t chunk = (rem_bytes - done) < page_rem ? (rem_bytes - done) : page_rem;
+            const uint64_t page = gva & ~0xFFFull;
+            if (ResolveCbPage(page) != nullptr) {
+                bool is_gpu_ssbo = false;
+                if (__builtin_expect(current_cb_page_may_ssbo_, 0) &&
+                    MayTouchGpuWrittenSsbo(gva, chunk)) {
+                    RecordInlineSsboWrite(gva, src_bytes + done, chunk);
+                    is_gpu_ssbo = IsInsideGpuWrittenSsbo(gva, chunk);
+                }
+                uint8_t* dst_p = current_cb_page_ptr_ + (gva & 0xFFFu);
+                bool diff = changed;
+                if (!diff) {
+                    if (chunk == 12u) {
+                        uint64_t a0, b0;
+                        uint32_t a1, b1;
+                        std::memcpy(&a0, dst_p, 8); std::memcpy(&b0, src_bytes + done, 8);
+                        std::memcpy(&a1, dst_p + 8, 4); std::memcpy(&b1, src_bytes + done + 8, 4);
+                        diff = (a0 != b0) || (a1 != b1);
+                    } else if (chunk == 16u) {
+                        uint64_t a0, b0, a1, b1;
+                        std::memcpy(&a0, dst_p, 8); std::memcpy(&b0, src_bytes + done, 8);
+                        std::memcpy(&a1, dst_p + 8, 8); std::memcpy(&b1, src_bytes + done + 8, 8);
+                        diff = (a0 != b0) || (a1 != b1);
+                    } else if (chunk == 8u) {
+                        uint64_t a0, b0;
+                        std::memcpy(&a0, dst_p, 8); std::memcpy(&b0, src_bytes + done, 8);
+                        diff = (a0 != b0);
+                    } else if (chunk == 4u) {
+                        uint32_t a0, b0;
+                        std::memcpy(&a0, dst_p, 4); std::memcpy(&b0, src_bytes + done, 4);
+                        diff = (a0 != b0);
+                    } else {
+                        diff = (std::memcmp(dst_p, src_bytes + done, chunk) != 0);
+                    }
+                }
+                if (diff) {
+                    if (!changed) PrepareInlineCbufFast(cb_va, cb_sz);
+                    std::memcpy(dst_p, src_bytes + done, chunk);
+                    if (!is_gpu_ssbo &&
+                        (last_dirty_cb_page_va_ != page || last_dirty_cb_epoch_ != cb_inline_epoch_)) {
+                        MarkDirtyHostPtr(current_cb_page_ptr_, 4u);
+                        last_dirty_cb_page_va_ = page;
+                        last_dirty_cb_epoch_ = cb_inline_epoch_;
+                    }
+                    changed = true;
+                }
+            }
+            done += chunk;
+        }
+        cb_pos += static_cast<uint32_t>(n * 4u);
+    }
+}
+
 size_t Stage1FrontEnd::ParseWords(const uint32_t* words, size_t count, uint64_t base_gpu_va, uint32_t next_hdr) {
     ++parse_depth_;
+#ifndef MARIACHII_PUBLIC_BUILD
+    stage1_hot_active_ = (macro_loader_ != nullptr && macro_loader_->HasActive(hot::HotSlot::Stage1Prep));
+#endif
     bool subch0_m3d = ((subch_class_[0] & 0xFFu) != 0xB5u && (subch_class_[0] & 0xFFu) != 0x2Du);
     auto refresh_subch0 = [&]() {
         subch0_m3d = ((subch_class_[0] & 0xFFu) != 0xB5u && (subch_class_[0] & 0xFFu) != 0x2Du);
@@ -6910,24 +7158,28 @@ size_t Stage1FrontEnd::ParseWords(const uint32_t* words, size_t count, uint64_t 
             arg_count = (hdr >> 16) & 0x1FFFu;
         }
 
-        if (__builtin_expect(mode == 5u && subchannel == 0u && method >= kM3dMacroBase &&
-                             (method & 1u) == 0u && arg_count > 0u && arg_count <= (count - i), 1)) {
-            if (__builtin_expect(pending_macro_method_ != 0u, 0)) FlushPendingMacro();
-            const bool has_peek = (i + arg_count < count) || (next_hdr != 0u);
-            const uint32_t peek_hdr = (i + arg_count < count) ? words[i + arg_count] : next_hdr;
-            const bool can_exec_now = has_peek && ((peek_hdr & 0xEFFFu) != (method + 1u));
-            if (__builtin_expect(can_exec_now, 1)) {
-                const uint64_t pgva = (base_gpu_va != 0) ? (base_gpu_va + static_cast<uint64_t>(i) * 4ull) : 0ull;
-                ExecuteMacroCall(method, words + i, arg_count, 0u, pgva, from_rem);
-                i += arg_count;
-                continue;
+        if (__builtin_expect((mode == 4u || mode == 5u) && subchannel == 0u &&
+                             method >= kM3dMacroBase && (method & 1u) == 0u, 1)) {
+            const bool immediate = mode == 4u;
+            const uint32_t consumed = immediate ? 0u : arg_count;
+            if (immediate || (consumed && consumed <= count - i)) {
+                if (__builtin_expect(pending_macro_method_ != 0u, 0)) FlushPendingMacro();
+                const size_t end = i + consumed;
+                const uint32_t peek = end < count ? words[end] : next_hdr;
+                if (__builtin_expect((end < count || next_hdr) && (peek & 0xEFFFu) != method + 1u, 1)) {
+                    const uint64_t pgva = !immediate && base_gpu_va ? base_gpu_va + i * 4ull : 0ull;
+                    ExecuteMacroCall(method, immediate ? &arg_count : words + i, immediate ? 1u : consumed,
+                                     0u, pgva, !immediate && from_rem);
+                    i = end;
+                    continue;
+                }
             }
         }
 
         if (mode == 4u) { // Inline method (argument is in bits 16..28)
             uint32_t inline_arg = arg_count;
             if ((subchannel <= 1u) && method >= kM3dMacroBase) {
-                if ((method & 1u) == 0u) {
+                if (subchannel == 1u && (method & 1u) == 0u) {
                     if (__builtin_expect(pending_macro_method_ != 0u, 0)) FlushPendingMacro();
                     const bool has_peek = (i < count) || (next_hdr != 0u);
                     const uint32_t peek_hdr = (i < count) ? words[i] : next_hdr;
@@ -6999,75 +7251,7 @@ size_t Stage1FrontEnd::ParseWords(const uint32_t* words, size_t count, uint64_t 
             } else if (subchannel == 0 && subch0_m3d && n > 0 &&
                 method >= kM3dCbDataFirst && method + n - 1u <= kM3dCbDataLast) {
                 if (pending_macro_method_ != 0) FlushPendingMacro();
-                stats_.cb_inline_words += static_cast<uint32_t>(n);
-                const uint64_t cb_va = (static_cast<uint64_t>(regs_[kM3dCbAddrHi]) << 32) | regs_[kM3dCbAddrLo];
-                const uint32_t cb_sz = regs_[kM3dCbSize];
-                uint32_t& cb_pos = regs_[kM3dCbPos];
-                if (cb_va != 0 && gpu_va_fn_ != nullptr) {
-                    size_t rem_bytes = n * 4u;
-                    if (cb_sz > 0 && cb_pos < cb_sz) {
-                        const size_t avail = cb_sz - cb_pos;
-                        if (rem_bytes > avail) rem_bytes = avail;
-                    } else if (cb_sz > 0) {
-                        rem_bytes = 0;
-                    }
-                    size_t done = 0;
-                    bool changed = false;
-                    const auto* src_bytes = reinterpret_cast<const uint8_t*>(words + i);
-                    while (done < rem_bytes) {
-                        const uint64_t gva = cb_va + cb_pos + done;
-                        const size_t page_rem = 0x1000u - static_cast<size_t>(gva & 0xFFFu);
-                        const size_t chunk = (rem_bytes - done) < page_rem ? (rem_bytes - done) : page_rem;
-                        const uint64_t page = gva & ~0xFFFull;
-                        if (ResolveCbPage(page) != nullptr) {
-                            bool is_gpu_ssbo = false;
-                            if (__builtin_expect(current_cb_page_may_ssbo_, 0) &&
-                                MayTouchGpuWrittenSsbo(gva, chunk)) {
-                                RecordInlineSsboWrite(gva, src_bytes + done, chunk);
-                                is_gpu_ssbo = IsInsideGpuWrittenSsbo(gva, chunk);
-                            }
-                            uint8_t* dst_p = current_cb_page_ptr_ + (gva & 0xFFFu);
-                            bool diff = changed;
-                            if (!diff) {
-                                if (chunk == 12u) {
-                                    uint64_t a0, b0;
-                                    uint32_t a1, b1;
-                                    std::memcpy(&a0, dst_p, 8); std::memcpy(&b0, src_bytes + done, 8);
-                                    std::memcpy(&a1, dst_p + 8, 4); std::memcpy(&b1, src_bytes + done + 8, 4);
-                                    diff = (a0 != b0) || (a1 != b1);
-                                } else if (chunk == 16u) {
-                                    uint64_t a0, b0, a1, b1;
-                                    std::memcpy(&a0, dst_p, 8); std::memcpy(&b0, src_bytes + done, 8);
-                                    std::memcpy(&a1, dst_p + 8, 8); std::memcpy(&b1, src_bytes + done + 8, 8);
-                                    diff = (a0 != b0) || (a1 != b1);
-                                } else if (chunk == 8u) {
-                                    uint64_t a0, b0;
-                                    std::memcpy(&a0, dst_p, 8); std::memcpy(&b0, src_bytes + done, 8);
-                                    diff = (a0 != b0);
-                                } else if (chunk == 4u) {
-                                    uint32_t a0, b0;
-                                    std::memcpy(&a0, dst_p, 4); std::memcpy(&b0, src_bytes + done, 4);
-                                    diff = (a0 != b0);
-                                } else {
-                                    diff = (std::memcmp(dst_p, src_bytes + done, chunk) != 0);
-                                }
-                            }
-                            if (diff) {
-                                if (!changed) PrepareInlineCbufFast(cb_va, cb_sz);
-                                std::memcpy(dst_p, src_bytes + done, chunk);
-                                if (!is_gpu_ssbo &&
-                                    (last_dirty_cb_page_va_ != page || last_dirty_cb_epoch_ != cb_inline_epoch_)) {
-                                    MarkDirtyHostPtr(current_cb_page_ptr_, 4u);
-                                    last_dirty_cb_page_va_ = page;
-                                    last_dirty_cb_epoch_ = cb_inline_epoch_;
-                                }
-                                changed = true;
-                            }
-                        }
-                        done += chunk;
-                    }
-                    cb_pos += static_cast<uint32_t>(n * 4u);
-                }
+                UploadInlineWords(words + i, n);
             } else if (subchannel == 0 && subch0_m3d && method + n <= kNumRegs) {
                 if (__builtin_expect(pending_macro_method_ != 0, 0)) FlushPendingMacro();
                 for (size_t k = 0; k < n; ++k) {
@@ -7158,47 +7342,7 @@ size_t Stage1FrontEnd::ParseWords(const uint32_t* words, size_t count, uint64_t 
                         if (subchannel == 0 && subch0_m3d && !shadow_ram_special_ &&
                             m1 >= kM3dCbDataFirst && m1 <= kM3dCbDataLast) {
                             const size_t nw = n - 1u;
-                            stats_.cb_inline_words += nw;
-                            const uint64_t cb_va = (static_cast<uint64_t>(regs_[kM3dCbAddrHi]) << 32) | regs_[kM3dCbAddrLo];
-                            const uint32_t cb_sz = regs_[kM3dCbSize];
-                            uint32_t& cb_pos = regs_[kM3dCbPos];
-                            if (cb_va != 0 && gpu_va_fn_ != nullptr) {
-                                size_t rem_bytes = nw * 4u;
-                                if (cb_sz != 0 && cb_pos + rem_bytes > cb_sz) {
-                                    rem_bytes = (cb_pos < cb_sz) ? (cb_sz - cb_pos) : 0u;
-                                }
-                                size_t done = 0;
-                                bool changed = false;
-                                const auto* src_bytes = reinterpret_cast<const uint8_t*>(words + i + 1u);
-                                while (done < rem_bytes) {
-                                    const uint64_t gva = cb_va + cb_pos + done;
-                                    const size_t page_rem = 0x1000u - static_cast<size_t>(gva & 0xFFFu);
-                                    const size_t chunk = (rem_bytes - done) < page_rem ? (rem_bytes - done) : page_rem;
-                                    const uint64_t page = gva & ~0xFFFull;
-                                    if (ResolveCbPage(page) != nullptr) {
-                                        bool is_gpu_ssbo = false;
-                                        if (__builtin_expect(current_cb_page_may_ssbo_, 0) &&
-                                            MayTouchGpuWrittenSsbo(gva, chunk)) {
-                                            RecordInlineSsboWrite(gva, src_bytes + done, chunk);
-                                            is_gpu_ssbo = IsInsideGpuWrittenSsbo(gva, chunk);
-                                        }
-                                        uint8_t* dst_p = current_cb_page_ptr_ + (gva & 0xFFFu);
-                                        if (changed || std::memcmp(dst_p, src_bytes + done, chunk) != 0) {
-                                            if (!changed) PrepareInlineCbufFast(cb_va, cb_sz);
-                                            std::memcpy(dst_p, src_bytes + done, chunk);
-                                            if (!is_gpu_ssbo &&
-                                                (last_dirty_cb_page_va_ != page || last_dirty_cb_epoch_ != cb_inline_epoch_)) {
-                                                MarkDirtyHostPtr(current_cb_page_ptr_, 4u);
-                                                last_dirty_cb_page_va_ = page;
-                                                last_dirty_cb_epoch_ = cb_inline_epoch_;
-                                            }
-                                            changed = true;
-                                        }
-                                    }
-                                    done += chunk;
-                                }
-                                cb_pos += static_cast<uint32_t>(nw * 4u);
-                            }
+                            UploadInlineWords(words + i + 1u, nw);
                             if (__builtin_expect((regs_[kM3dPipelineBase + 0x10 + 6] |
                                                   regs_[kM3dPipelineBase + 0x10 + 5] |
                                                   regs_[kM3dPipelineBase + 0x10 + 1]) == 0u, 0)) {
@@ -7291,75 +7435,7 @@ size_t Stage1FrontEnd::ParseWords(const uint32_t* words, size_t count, uint64_t 
                 }
             } else if (method >= kM3dCbDataFirst && method <= kM3dCbDataLast) {
                 if (pending_macro_method_ != 0) FlushPendingMacro();
-                stats_.cb_inline_words += static_cast<uint32_t>(n);
-                const uint64_t cb_va = (static_cast<uint64_t>(regs_[kM3dCbAddrHi]) << 32) | regs_[kM3dCbAddrLo];
-                const uint32_t cb_sz = regs_[kM3dCbSize];
-                uint32_t& cb_pos = regs_[kM3dCbPos];
-                if (cb_va != 0 && gpu_va_fn_ != nullptr && n > 0) {
-                    size_t rem_bytes = n * 4;
-                    if (cb_sz > 0 && cb_pos < cb_sz) {
-                        const size_t avail = cb_sz - cb_pos;
-                        if (rem_bytes > avail) rem_bytes = avail;
-                    } else if (cb_sz > 0) {
-                        rem_bytes = 0;
-                    }
-                    size_t done = 0;
-                    bool changed = false;
-                    const auto* src_bytes = reinterpret_cast<const uint8_t*>(words + i);
-                    while (done < rem_bytes) {
-                        const uint64_t gva = cb_va + cb_pos + done;
-                        const size_t page_rem = 0x1000u - static_cast<size_t>(gva & 0xFFFu);
-                        const size_t chunk = (rem_bytes - done) < page_rem ? (rem_bytes - done) : page_rem;
-                        const uint64_t page = gva & ~0xFFFull;
-                        if (ResolveCbPage(page) != nullptr) {
-                            bool is_gpu_ssbo = false;
-                            if (__builtin_expect(current_cb_page_may_ssbo_, 0) &&
-                                MayTouchGpuWrittenSsbo(gva, chunk)) {
-                                RecordInlineSsboWrite(gva, src_bytes + done, chunk);
-                                is_gpu_ssbo = IsInsideGpuWrittenSsbo(gva, chunk);
-                            }
-                            uint8_t* dst_p = current_cb_page_ptr_ + (gva & 0xFFFu);
-                            bool diff = changed;
-                            if (!diff) {
-                                if (chunk == 12u) {
-                                    uint64_t a0, b0;
-                                    uint32_t a1, b1;
-                                    std::memcpy(&a0, dst_p, 8); std::memcpy(&b0, src_bytes + done, 8);
-                                    std::memcpy(&a1, dst_p + 8, 4); std::memcpy(&b1, src_bytes + done + 8, 4);
-                                    diff = (a0 != b0) || (a1 != b1);
-                                } else if (chunk == 16u) {
-                                    uint64_t a0, b0, a1, b1;
-                                    std::memcpy(&a0, dst_p, 8); std::memcpy(&b0, src_bytes + done, 8);
-                                    std::memcpy(&a1, dst_p + 8, 8); std::memcpy(&b1, src_bytes + done + 8, 8);
-                                    diff = (a0 != b0) || (a1 != b1);
-                                } else if (chunk == 8u) {
-                                    uint64_t a0, b0;
-                                    std::memcpy(&a0, dst_p, 8); std::memcpy(&b0, src_bytes + done, 8);
-                                    diff = (a0 != b0);
-                                } else if (chunk == 4u) {
-                                    uint32_t a0, b0;
-                                    std::memcpy(&a0, dst_p, 4); std::memcpy(&b0, src_bytes + done, 4);
-                                    diff = (a0 != b0);
-                                } else {
-                                    diff = (std::memcmp(dst_p, src_bytes + done, chunk) != 0);
-                                }
-                            }
-                            if (diff) {
-                                if (!changed) PrepareInlineCbufFast(cb_va, cb_sz);
-                                std::memcpy(dst_p, src_bytes + done, chunk);
-                                if (!is_gpu_ssbo &&
-                                    (last_dirty_cb_page_va_ != page || last_dirty_cb_epoch_ != cb_inline_epoch_)) {
-                                    MarkDirtyHostPtr(current_cb_page_ptr_, 4u);
-                                    last_dirty_cb_page_va_ = page;
-                                    last_dirty_cb_epoch_ = cb_inline_epoch_;
-                                }
-                                changed = true;
-                            }
-                        }
-                        done += chunk;
-                    }
-                    cb_pos += static_cast<uint32_t>(n * 4);
-                }
+                UploadInlineWords(words + i, n);
                 if (__builtin_expect((regs_[kM3dPipelineBase + 0x10 + 6] |
                                       regs_[kM3dPipelineBase + 0x10 + 5] |
                                       regs_[kM3dPipelineBase + 0x10 + 1]) == 0u, 0)) {
@@ -7435,7 +7511,7 @@ void Stage1FrontEnd::EndFrame() {
                 }
             }
         }
-        platform::Log("PROF_LIVE_PARSE: total=%.2f ms | pb=%u(w=%u) macro=%.2f(n=%u) ed=%.2f(cb=%.2f snap=%.2f[%u/%.0fKB] match=%.2f rest=%.2f) cbi=%.2f(w=%u noop=%u bumps=%u) qmd=%.2f(n=%u) wm=%.2f(n=%u) | draws=%u(mesh=%u) hint=%u/%u linear3d=%u sh=%u/%u",
+        platform::Log("PROF_LIVE_PARSE: total=%.2f ms | pb=%u(w=%u) macro=%.2f(n=%u) ed=%.2f(cb=%.2f snap=%.2f[%u/%.0fKB] match=%.2f rest=%.2f) cbi=%.2f(w=%u noop=%u bumps=%u) qmd=%.2f(n=%u) wm=%.2f(n=%u) | draws=%u(mesh=%u) hint=%u/%u linear3d=%u sh=%u/%u fast_poll=%u/%u",
                       stats_.parse_ms, prof_pb_calls_, stats_.pushbuffer_words,
                       static_cast<double>(prof_macro_ns_) / 1e6, stats_.macro_calls,
                       static_cast<double>(prof_emit_draw_ns_) / 1e6,
@@ -7449,7 +7525,7 @@ void Stage1FrontEnd::EndFrame() {
                       static_cast<double>(prof_qmd_ns_) / 1e6, prof_qmd_cnt_,
                       static_cast<double>(prof_wm_ns_) / 1e6, prof_wm_calls_,
                       stats_.draws_built, prof_mesh_draws_, prof_hint_hits_, prof_hint_misses_, prof_linear_calls_,
-                      shadow_dirty_cnt_, prof_shadow_macro_calls_);
+                      shadow_dirty_cnt_, prof_shadow_macro_calls_, prof_fast_polls_, prof_polls_);
         platform::Log("PROF_LIVE_PARSE_TOP: 0x%03x(%u:%.2fms) 0x%03x(%u:%.2fms) 0x%03x(%u:%.2fms) 0x%03x(%u:%.2fms) 0x%03x(%u:%.2fms) 0x%03x(%u:%.2fms)",
                       kM3dMacroBase + top_sl[0] * 2u, prof_macro_slot_cnt_[top_sl[0]], static_cast<double>(top_ns[0]) / 1e6,
                       kM3dMacroBase + top_sl[1] * 2u, prof_macro_slot_cnt_[top_sl[1]], static_cast<double>(top_ns[1]) / 1e6,

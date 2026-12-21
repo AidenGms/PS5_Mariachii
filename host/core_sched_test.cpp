@@ -1,4 +1,5 @@
 #include "kernel/microkernel.h"
+#include "platform/ps5/log.h"
 
 #include <atomic>
 #include <cstdio>
@@ -9,6 +10,229 @@
 using namespace mariachii;
 
 namespace {
+
+// Exercise the same single-batch entry point used by the main thread. A FIFO
+// wake must interrupt the loop once, then let the following batch finish.
+int TestMainBatchWake() {
+    constexpr uint64_t base = 0x10000000ull;
+    constexpr uint64_t addr = base + 0x8000;
+    std::vector<uint32_t> code(64u * 1024u);
+    code[0] = 0x51000400; // sub w0, w0, #1
+    code[1] = 0x35ffffe0; // cbnz w0, -4
+    code[2] = 0xd4000001; // svc #0
+    auto* const fastmem = reinterpret_cast<uint8_t*>(code.data()) - base;
+    auto jit = std::make_unique<cpu::A64Jit>();
+    auto k = std::make_unique<kernel::Microkernel>();
+    if (!jit->Init(fastmem, 4u << 20) || !k->Init(jit.get(), fastmem)) return 1;
+    k->SetMainThreadPriority(32);
+    cpu::CpuState running{}, waiter{}, signal{};
+    jit->InitState(running, 0, base, base + 0x10000);
+    running.x[0] = 4;
+    const uint32_t c = k->LockCore(0, 1u, 52, running);
+    waiter.svc_num = kernel::kSvcWaitForAddress;
+    waiter.x[0] = addr;
+    waiter.x[1] = kernel::kArbDecrementAndWaitIfLessThan;
+    waiter.x[2] = 1;
+    waiter.x[3] = UINT64_MAX;
+    std::thread t([&] { k->HandleSvc(waiter); });
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    auto& word = code[(addr - base) / 4];
+    while (__atomic_load_n(&word, __ATOMIC_ACQUIRE) != UINT32_MAX &&
+           std::chrono::steady_clock::now() < end) std::this_thread::yield();
+    signal.svc_num = kernel::kSvcSignalToAddress;
+    signal.x[0] = addr;
+    signal.x[1] = kernel::kSigSignal;
+    signal.x[3] = 1;
+    const bool posted = __atomic_load_n(&word, __ATOMIC_ACQUIRE) == UINT32_MAX &&
+                        k->HandleSvc(signal) && signal.x[0] == 0;
+    if (!posted) k->RequestStop();
+    t.join();
+    bool ok = posted && waiter.x[0] == 0 &&
+                    k->RunGuestBatch(running) == cpu::HaltReason::SliceDone &&
+                    k->RunGuestBatch(running) == cpu::HaltReason::Svc && running.x[0] == 0;
+    // A timer wake can occur before another host has entered LockCore.
+    // Use a bounded loop so a missed interrupt fails without hanging CTest.
+    running.pc = base;
+    running.x[0] = 300'000'000u;
+    std::atomic<bool> done{false};
+    std::thread pulse([&] {
+        while (!done.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            k->PulseTimeSliceQuantum();
+        }
+    });
+    const auto reason = k->RunGuestBatch(running);
+    done.store(true, std::memory_order_release);
+    pulse.join();
+    ok = ok && reason == cpu::HaltReason::SliceDone && running.x[0] != 0 &&
+         running.x[0] < 300'000'000u && !k->CorePreemptRequested(c);
+    // Interrupt another long batch using the ticker alone. The interrupted
+    // register state must resume normally without any guest preemption.
+    done.store(false, std::memory_order_release);
+    std::thread ticker([&] {
+        while (!done.load(std::memory_order_acquire))
+            k->WaitUntilSchedulerTick(platform::NowNs() + 4'000'000ull);
+    });
+    const auto before = running.x[0];
+    const auto tick_reason = k->RunGuestBatch(running);
+    done.store(true, std::memory_order_release);
+    ticker.join();
+    ok = ok && tick_reason == cpu::HaltReason::SliceDone && running.x[0] != 0 &&
+         running.x[0] < before && !k->CorePreemptRequested(c);
+    running.x[0] = 4;
+    ok = ok && k->RunGuestBatch(running) == cpu::HaltReason::Svc && running.x[0] == 0;
+    k->UnlockCore(c, 52);
+    if (!ok) return 1;
+    std::printf("PASS: TestMainBatchWake\n");
+    return 0;
+}
+
+int TestAddressHandoff() {
+    auto k = std::make_unique<kernel::Microkernel>();
+    std::atomic<int32_t> mem[16384]{};
+    if (!k->Init(nullptr, reinterpret_cast<uint8_t*>(mem))) return 1;
+    constexpr uint64_t addr = 0x2000;
+    auto& word = mem[addr / 4];
+    cpu::CpuState main{}, waiters[4]{};
+    for (unsigned i = 0; i < 4; ++i) {
+        main.svc_num = kernel::kSvcCreateThread;
+        main.x[1] = 0x1000;
+        main.x[2] = 0;
+        main.x[3] = 0x8000;
+        main.x[4] = (i == 1 || i == 2) ? 25 : 40;
+        main.x[5] = i;
+        if (!k->HandleSvc(main) || main.x[0]) return 1;
+        waiters[i].tpidrro_el0 = 0x40210000ull + (main.x[1] & 255u) * 4096;
+        waiters[i].core_id = i;
+    }
+    auto signal = [&](unsigned count) {
+        main.svc_num = kernel::kSvcSignalToAddress;
+        main.x[0] = addr;
+        main.x[1] = kernel::kSigSignal;
+        main.x[2] = 0;
+        main.x[3] = count;
+        return k->HandleSvc(main) && !main.x[0];
+    };
+    for (unsigned round = 0; round < 32; ++round) {
+        std::atomic<unsigned> returned{0};
+        std::vector<std::thread> threads;
+        word = 0;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        auto await = [&](auto&& ready) {
+            while (!ready()) {
+                if (std::chrono::steady_clock::now() >= deadline) return false;
+                std::this_thread::yield();
+            }
+            return true;
+        };
+        bool ok = true;
+        for (int i = 0; i < 4 && ok; ++i) {
+            threads.emplace_back([&, i] {
+                auto& s = waiters[i];
+                s.svc_num = kernel::kSvcWaitForAddress;
+                s.x[0] = addr;
+                s.x[1] = kernel::kArbDecrementAndWaitIfLessThan;
+                s.x[2] = 1;
+                s.x[3] = UINT64_MAX;
+                if (k->HandleSvc(s) && !s.x[0]) returned.fetch_or(1u << i);
+            });
+            // Decrement is under the bucket lock, before publication.
+            ok = await([&] { return word == -1 - i; });
+        }
+        // Two equal-priority waiters in FIFO order, then detach both remaining nodes.
+        ok = ok && signal(1) && await([&] { return returned == 2; }) &&
+             signal(1) && await([&] { return returned == 6; }) &&
+             signal(0) && await([&] { return returned == 15; });
+        if (!ok) k->RequestStop();
+        for (auto& thread : threads) thread.join();
+        if (!ok || word != -4) return 1;
+    }
+    std::printf("PASS: TestAddressHandoff\n");
+    return 0;
+}
+
+int TestMutexHandoff() {
+    auto k = std::make_unique<kernel::Microkernel>();
+    std::atomic<uint32_t> mem[16384]{};
+    if (!k->Init(nullptr, reinterpret_cast<uint8_t*>(mem))) return 1;
+    constexpr uint32_t owner = 0x28001, wait_bit = 1u << 30;
+    constexpr uint64_t addr = 0x2000;
+    auto& word = mem[addr / 4u];
+    cpu::CpuState main{}, waiters[3]{};
+    k->SetMainThreadPriority(55);
+    auto arbitrate = [&](cpu::CpuState& s, uint32_t tag, bool fast) {
+        s.svc_num = kernel::kSvcArbitrateLock;
+        s.x[0] = owner;
+        s.x[1] = addr;
+        s.x[2] = tag;
+        return (fast ? k->TryHandleFastSvc(s, 0) : k->HandleSvc(s)) && !s.x[0];
+    };
+    auto release = [&](cpu::CpuState& s) {
+        s.svc_num = kernel::kSvcArbitrateUnlock;
+        s.x[0] = addr;
+        return k->HandleSvc(s) && !s.x[0];
+    };
+    // A late lock request must never take a free mutex or enqueue on a
+    // successor which acquired it after the syscall was issued.
+    for (uint32_t v : {0u, 7u, 7u | wait_bit}) {
+        word.store(v);
+        if (!arbitrate(main, 3u, true) || word != v ||
+            !arbitrate(main, 3u, false) || word != v) return 1;
+    }
+    uint32_t tags[3]{};
+    for (int i = 0; i < 3; ++i) {
+        main.svc_num = kernel::kSvcCreateThread;
+        main.x[1] = 0x1000;
+        main.x[2] = 0;
+        main.x[3] = 0x8000;
+        main.x[4] = 40 - 10 * i;
+        main.x[5] = 0;
+        if (!k->HandleSvc(main) || main.x[0]) return 1;
+        tags[i] = static_cast<uint32_t>(main.x[1]);
+        waiters[i].tpidrro_el0 = 0x40210000ull + (tags[i] & 0xffu) * 0x1000ull;
+    }
+    auto inherited = [&](int32_t prio) {
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (k->CurrentThreadPriority(main) != prio) {
+            if (std::chrono::steady_clock::now() >= end) return false;
+            std::this_thread::yield();
+        }
+        return true;
+    };
+    std::atomic<bool> failed{false};
+    for (int round = 0; round < 20; ++round) {
+        word.store(owner | wait_bit);
+        std::atomic<int> order{0};
+        std::vector<std::thread> threads;
+        for (int i = 0; i < 3; ++i) {
+            threads.emplace_back([&, i] {
+                auto& s = waiters[i];
+                const uint32_t expected = tags[i] | (i ? wait_bit : 0u);
+                if (!arbitrate(s, tags[i], false) || word.load() != expected ||
+                    order.fetch_add(1) != 2 - i || !release(s)) {
+                    failed = true;
+                    k->RequestStop();
+                }
+            });
+            if (!inherited(40 - 10 * i)) {
+                k->RequestStop();
+                failed = true;
+                break;
+            }
+        }
+        if (!release(main)) failed = true;
+        for (auto& thread : threads) thread.join();
+        if (failed || word != 0 || order != 3 || k->CurrentThreadPriority(main) != 55) return 1;
+    }
+    word.store(owner | wait_bit);
+    std::thread blocked([&] { arbitrate(waiters[0], tags[0], false); });
+    const bool queued = inherited(40);
+    k->RequestStop();
+    blocked.join();
+    if (!queued || word.load() != (owner | wait_bit)) return 1;
+    std::printf("PASS: TestMutexHandoff\n");
+    return 0;
+}
 
 // Reproduces the CoreSched::LockCore lost-wakeup deadlock:
 //   - Core 0 is held by a high-priority thread H0.
@@ -320,13 +544,39 @@ int TestSleepThreadDeadline() {
             return 1;
         }
     }
+    // Overlapping timers can expire, be superseded or be removed in either
+    // order. No hint is allowed to admit a sleeping guest or release the owner.
+    kernel->SetMainThreadPriority(32);
+    cpu::CpuState busy{};
+    const auto core = kernel->LockCore(0, 1, 54, busy);
+    std::atomic<unsigned> early{0};
+    auto sleep = [&](uint64_t ns) {
+        cpu::CpuState s{};
+        for (int i = 0; i < 64; ++i) {
+            s.core_id = 0;
+            s.svc_num = kernel::kSvcSleepThread;
+            s.x[0] = ns;
+            const auto start = platform::NowNs();
+            if (!kernel->HandleSvc(s) || s.x[0] || platform::NowNs() - start < ns ||
+                kernel->CanSpinOnCore(0))
+                ++early;
+        }
+    };
+    std::thread ticker([&] { kernel->WaitUntilSchedulerTick(platform::NowNs() + 20'000'000ull); });
+    std::thread short_wait(sleep, 12'000ull);
+    std::thread long_wait(sleep, 180'000ull);
+    short_wait.join();
+    long_wait.join();
+    ticker.join();
+    kernel->UnlockCore(core, 54);
+    if (early.load()) return 1;
     std::printf("PASS: TestSleepThreadDeadline\n");
     return 0;
 }
 
 // Verifies YieldSlice(..., force_starve=true) actually arms starve_rescue_budget and lets a
 // lower-priority waiter run instead of self-reacquiring the core immediately.
-int TestForceStarveYieldRescuesLowerPrio() {
+int TestForceStarveYieldRescuesLowerPrio(bool hold_rescue) {
     auto kernel = std::make_unique<kernel::Microkernel>();
     std::vector<uint8_t> dummy_mem(64 * 1024, 0);
     if (!kernel->Init(nullptr, dummy_mem.data())) {
@@ -387,10 +637,22 @@ int TestForceStarveYieldRescuesLowerPrio() {
     uint32_t c_hi = kernel->LockCore(5, 1ull << 5, 44, st_hi, &p_hi);
 
     std::atomic<bool> lo_ran{false};
+    std::atomic<bool> deadline_preempt{false};
+    std::thread ticker([&]() {
+        // Supply no VBlank pulses. Only an expiring rescue can cause preemption.
+        while (!done.load(std::memory_order_acquire))
+            kernel->WaitUntilSchedulerTick(platform::NowNs() + 5'000'000ull);
+    });
     std::thread thr_lo([&]() {
         int32_t p_lo = 47;
         uint32_t c_lo = kernel->LockCore(5, 1ull << 5, 47, st_lo, &p_lo);
         lo_ran.store(true, std::memory_order_release);
+        if (hold_rescue) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+            while (!kernel->CorePreemptRequested(c_lo) && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::yield();
+            deadline_preempt.store(kernel->CorePreemptRequested(c_lo), std::memory_order_release);
+        }
         kernel->UnlockCore(c_lo, p_lo);
     });
 
@@ -403,10 +665,17 @@ int TestForceStarveYieldRescuesLowerPrio() {
     bool yielded = false;
     kernel->TryHandleYieldSvc(st_hi, c_hi, p_hi, false, &yielded);
     const bool rescued_before_unlock = lo_ran.load(std::memory_order_acquire);
+    if (!hold_rescue) std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    const bool stale_preempt = kernel->CorePreemptRequested(c_hi);
+    done.store(true, std::memory_order_release);
     kernel->UnlockCore(c_hi, p_hi);
     thr_lo.join();
-    done.store(true, std::memory_order_release);
+    ticker.join();
     watchdog.join();
+    if (stale_preempt || deadline_preempt.load(std::memory_order_acquire) != hold_rescue) {
+        std::fprintf(stderr, "FAIL: rescue timer hold=%d stale=%d\n", hold_rescue, stale_preempt);
+        return 1;
+    }
     if (!yielded || !rescued_before_unlock) {
         std::fprintf(stderr, "FAIL: TestForceStarveYieldRescuesLowerPrio yielded=%d rescued_before_unlock=%d\n",
                      yielded ? 1 : 0, rescued_before_unlock ? 1 : 0);
@@ -696,12 +965,16 @@ int TestMultiTierStarveRescue() {
 } // namespace
 
 int RunCoreSchedSelfTest() {
+    if (TestMainBatchWake() != 0) return 1;
+    if (TestAddressHandoff() != 0) return 1;
+    if (TestMutexHandoff() != 0) return 1;
     if (TestAltCoreStealWakeup() != 0) return 1;
     if (TestYieldPreemptedAltCoreSteal() != 0) return 1;
     if (TestEqualPrioIdleCoreMigration() != 0) return 1;
     if (TestEqualPrioYieldHandoff() != 0) return 1;
     if (TestSleepThreadDeadline() != 0) return 1;
-    if (TestForceStarveYieldRescuesLowerPrio() != 0) return 1;
+    if (TestForceStarveYieldRescuesLowerPrio(false) != 0) return 1;
+    if (TestForceStarveYieldRescuesLowerPrio(true) != 0) return 1;
     if (TestSetThreadCoreMaskMigratesWaiter() != 0) return 1;
     if (TestEqualPrioPreemptedNoStarvation() != 0) return 1;
     if (TestStarveRescueGrantsGraceSlice() != 0) return 1;

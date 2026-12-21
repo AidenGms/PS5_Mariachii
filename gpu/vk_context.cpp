@@ -776,6 +776,11 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
     LOAD_DEV(CreateFence);
     LOAD_DEV(DestroyFence);
     LOAD_DEV(GetFenceStatus);
+    LOAD_DEV(CreateEvent);
+    LOAD_DEV(DestroyEvent);
+    LOAD_DEV(ResetEvent);
+    LOAD_DEV(GetEventStatus);
+    LOAD_DEV(CmdSetEvent);
     LOAD_DEV(ResetFences);
     LOAD_DEV(WaitForFences);
     LOAD_DEV(QueueSubmit);

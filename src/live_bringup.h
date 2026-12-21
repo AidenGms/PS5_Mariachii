@@ -17,6 +17,7 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
                          const ui::MariachiiConfig* ui_cfg = nullptr,
                          const ui::LaunchSelection* launch_sel = nullptr,
                          bool* out_return_to_menu = nullptr, uint64_t* out_played_id = nullptr,
-                         ui::LibraryIssue* out_issue = nullptr);
+                         ui::LibraryIssue* out_issue = nullptr,
+                         bool* out_soft_restart = nullptr);
 
 } // namespace mariachii

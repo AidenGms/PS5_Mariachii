@@ -171,10 +171,12 @@ void UpdateCachedDmStats(uint64_t total_bytes, uint64_t free_bytes, uint64_t lar
     MemoryAccount::OnDmStatsRefreshed(total_bytes, free_bytes, largest_bytes);
 }
 
-bool GetCachedDmStats(uint64_t* out_free_bytes, uint64_t* out_largest_bytes) {
+bool GetCachedDmStats(uint64_t* out_free_bytes, uint64_t* out_largest_bytes,
+                      uint64_t* out_total_bytes) {
     if (__atomic_load_n(&g_dm_valid, __ATOMIC_ACQUIRE) == 0u) return false;
     if (out_free_bytes) *out_free_bytes = __atomic_load_n(&g_dm_free_bytes, __ATOMIC_RELAXED);
     if (out_largest_bytes) *out_largest_bytes = __atomic_load_n(&g_dm_largest_bytes, __ATOMIC_RELAXED);
+    if (out_total_bytes) *out_total_bytes = __atomic_load_n(&g_dm_total_bytes, __ATOMIC_RELAXED);
     return true;
 }
 

@@ -1,4 +1,10 @@
 #include "kernel/frame_timeline.h"
+#include "kernel/cpu_trace.h"
+#if !defined(MARIACHII_PUBLIC_BUILD) && !defined(MARIACHII_HOST_BUILD)
+#include "kernel/guest_trace.h"
+#endif
+#include "kernel/sync_trace.h"
+#include "kernel/deadline_sched.h"
 #include "gpu/debug_server.h"
 #include "platform/ps5/log.h"
 
@@ -8,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <memory>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -81,8 +88,8 @@ void DebugServer::Stop() {
 
 void* DebugServer::ThreadEntry(void* arg) {
 #ifndef MARIACHII_HOST_BUILD
-    scePthreadSetaffinity(pthread_self(), 0x1022ull);
-    scePthreadSetprio(pthread_self(), 590);
+    scePthreadSetaffinity(pthread_self(), mariachii::sched::kBackgroundCpuMask);
+    scePthreadSetprio(pthread_self(), mariachii::sched::kPrioDebugServer);
 #endif
     static_cast<DebugServer*>(arg)->RunLoop();
     return nullptr;
@@ -144,6 +151,30 @@ bool DebugServer::SendAll(int fd, const void* data, size_t len) {
     return true;
 }
 
+bool DebugServer::RecvExact(int fd, uint8_t* dst, size_t len, const std::atomic<bool>& stop) {
+    constexpr uint64_t kStallTimeoutNs = 15'000'000'000ull;
+    uint64_t deadline = platform::NowNs() + kStallTimeoutNs;
+    size_t got = 0;
+    while (got < len && !stop.load(std::memory_order_acquire)) {
+        if (platform::NowNs() >= deadline) return false;
+        pollfd pfd{fd, POLLIN, 0};
+        const int pr = ::poll(&pfd, 1, 250);
+        if (pr == 0) continue;
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        const ssize_t n = ::recv(fd, dst + got, len - got, 0);
+        if (n <= 0) {
+            if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+            return false;
+        }
+        got += static_cast<size_t>(n);
+        deadline = platform::NowNs() + kStallTimeoutNs;
+    }
+    return got == len;
+}
+
 bool DebugControlState::SendCaptureChunk(void* ctx, uint32_t request, const uint8_t* data, size_t n) {
     auto& state = *static_cast<DebugControlState*>(ctx);
     char hdr[64];
@@ -196,7 +227,7 @@ void DebugServer::HandleClient(int fd) {
             }
             continue;
         }
-        if (line.size() < 512) line.push_back(ch);
+        if (line.size() < 2048) line.push_back(ch);
     }
 }
 
@@ -219,6 +250,114 @@ void DebugServer::HandleCommand(int fd, const std::string& line) {
     const int nargs = std::sscanf(line.c_str(), "%63s %127s %127s", cmd, arg1, arg2);
     if (nargs < 1) return;
 
+#if !defined(MARIACHII_PUBLIC_BUILD) && !defined(MARIACHII_HOST_BUILD)
+    if (std::strcmp(cmd, "guest_trace") == 0) {
+        const int ms = nargs >= 2 ? std::atoi(arg1) : 500;
+        if (ms < 50 || ms > 2000) {
+            SendErr(fd, "guest_trace expects 50..2000 ms");
+            return;
+        }
+        std::unique_ptr<guest_trace::Buffer> buf(new (std::nothrow) guest_trace::Buffer{});
+        if (!buf) {
+            SendErr(fd, "no memory for guest trace");
+            return;
+        }
+        auto& sampler = guest_trace::Instance();
+        buf->start = platform::NowNs();
+        sampler.Begin(*buf);
+        const timespec interval{0, 153000};
+        while (platform::NowNs() - buf->start < static_cast<uint64_t>(ms) * 1000000u) {
+            nanosleep(&interval, nullptr);
+            sampler.Tick();
+        }
+        sampler.End();
+        buf->stop = platform::NowNs();
+        SendBin(fd, buf.get(), offsetof(guest_trace::Buffer, samples) + buf->count * sizeof(guest_trace::Sample));
+        return;
+    }
+    if (std::strcmp(cmd, "cpu_trace") == 0) {
+        // Commands are serviced by one debug thread. Publish the buffer for
+        // this interval only. Closing the epoch prevents late spans from
+        // writing into this buffer or into a subsequent capture.
+        const int ms = nargs >= 2 ? std::atoi(arg1) : 500;
+        if (ms < 50 || ms > 2000) {
+            SendErr(fd, "cpu_trace expects 50..2000 ms");
+            return;
+        }
+        struct Buffer {
+            cpu_trace::Header header;
+            cpu_trace::Sample data[cpu_trace::kLimit];
+        };
+        std::unique_ptr<Buffer> buf(new (std::nothrow) Buffer{});
+        if (!buf) {
+            SendErr(fd, "no memory for CPU trace");
+            return;
+        }
+        auto& h = buf->header;
+        cpu_trace::samples = buf->data;
+        cpu_trace::index.store(0);
+        h.start = platform::NowNs();
+        cpu_trace::session.store(h.start);
+        const timespec ts{ms / 1000, (ms % 1000) * 1000000L};
+        nanosleep(&ts, nullptr);
+        cpu_trace::session.store(0);
+        h.stop = platform::NowNs();
+        while (cpu_trace::writers.load()) {
+            const timespec yield{0, 50000};
+            nanosleep(&yield, nullptr);
+        }
+        cpu_trace::samples = nullptr;
+        h.count = cpu_trace::index.load();
+        if (h.count > cpu_trace::kLimit) {
+            h.lost = h.count - cpu_trace::kLimit;
+            h.count = cpu_trace::kLimit;
+        }
+        for (uint32_t i = 0; i < 16; ++i) h.apic[i] = static_cast<uint8_t>(cpu_trace::apic[i].load() - 1u);
+        SendBin(fd, buf.get(), sizeof(h) + h.count * sizeof(cpu_trace::Sample));
+        return;
+    }
+#endif
+#if !defined(MARIACHII_PUBLIC_BUILD)
+    if (std::strcmp(cmd, "sync_trace") == 0) {
+        const int ms = nargs >= 2 ? std::atoi(arg1) : 400;
+        if (ms < 50 || ms > 2000) {
+            SendErr(fd, "sync_trace expects 50..2000 ms");
+            return;
+        }
+        struct Buffer {
+            sync_trace::Header header;
+            sync_trace::Event data[sync_trace::kLimit];
+        };
+        std::unique_ptr<Buffer> buf(new (std::nothrow) Buffer{});
+        if (!buf) {
+            SendErr(fd, "no memory for sync trace");
+            return;
+        }
+        auto& h = buf->header;
+        h.magic = sync_trace::kMagic;
+        h.version = sync_trace::kVersion;
+        sync_trace::events = buf->data;
+        sync_trace::index.store(0u, std::memory_order_release);
+        h.start_ns = platform::NowNs();
+        sync_trace::session.store(h.start_ns ? h.start_ns : 1ull, std::memory_order_release);
+        const timespec ts{ms / 1000, (ms % 1000) * 1000000L};
+        nanosleep(&ts, nullptr);
+        sync_trace::session.store(0ull, std::memory_order_release);
+        h.stop_ns = platform::NowNs();
+        while (sync_trace::writers.load(std::memory_order_acquire) != 0u) {
+            const timespec yield{0, 50000};
+            nanosleep(&yield, nullptr);
+        }
+        sync_trace::events = nullptr;
+        h.count = sync_trace::index.load(std::memory_order_acquire);
+        if (h.count > sync_trace::kLimit) {
+            h.lost = h.count - sync_trace::kLimit;
+            h.count = sync_trace::kLimit;
+        }
+        SendBin(fd, buf.get(), sizeof(h) + h.count * sizeof(sync_trace::Event));
+        return;
+    }
+#endif
     if (std::strcmp(cmd, "timeline") == 0) {
         const auto bytes = timeline::Export();
         if (bytes.empty()) SendErr(fd, "no consistent timeline available");
@@ -254,11 +393,12 @@ void DebugServer::HandleCommand(int fd, const std::string& line) {
             "{\"present\":%llu,\"passes\":%u,\"draws\":%u,\"macros\":%u,\"clears\":%u,\"shaders\":%u,"
             "\"parse_ms\":%.2f,\"vb_ms\":%.2f,\"tex_ms\":%.2f,\"rec_ms\":%.2f,\"wait_ms\":%.2f,"
             "\"gpu_ms\":%.2f,\"dt_ms\":%.2f,\"p99_ms\":%.2f,\"vram_mib\":%u,\"dm_free_mib\":%u,"
-            "\"rejected\":%u,\"vtx_static\":%u,\"hle_dp_skip\":%u}\n",
+            "\"rejected\":%u,\"vtx_static\":%u,\"hle_dp_skip\":%u,\"sync_mode\":%u}\n",
             static_cast<unsigned long long>(s.present_num), s.passes, s.draws, s.macros, s.clears, s.shaders,
             s.parse_ms, s.vb_ms, s.tex_ms, s.rec_ms, s.wait_ms, s.gpu_ms, s.dt_ms, s.p99_ms, s.vram_mib, s.dm_free_mib,
             rc, state_.flag_vtx_static.load(std::memory_order_relaxed),
-            state_.flag_hle_dp_skip.load(std::memory_order_relaxed));
+            state_.flag_hle_dp_skip.load(std::memory_order_relaxed),
+            state_.flag_sync_mode.load(std::memory_order_relaxed));
         SendText(fd, buf);
         return;
     }
@@ -472,25 +612,391 @@ void DebugServer::HandleCommand(int fd, const std::string& line) {
         return;
     }
 
-    if (std::strcmp(cmd, "set_flag") == 0 && nargs >= 3) {
+    if ((std::strcmp(cmd, "set_flag") == 0 || std::strcmp(cmd, "flag") == 0) && nargs >= 3) {
         const uint32_t val = static_cast<uint32_t>(std::strtoul(arg2, nullptr, 0));
+        bool mirror_hot = false;
         if (std::strcmp(arg1, "vtx_static") == 0) {
             state_.flag_vtx_static.store(val, std::memory_order_release);
+            mirror_hot = true;
         } else if (std::strcmp(arg1, "hle_dp_skip") == 0) {
             state_.flag_hle_dp_skip.store(val, std::memory_order_release);
+            mirror_hot = true;
         } else if (std::strcmp(arg1, "async_present") == 0) {
             state_.flag_async_present.store(val, std::memory_order_release);
+            mirror_hot = true;
         } else if (std::strcmp(arg1, "profile_once") == 0) {
             state_.flag_profile_once.store(val, std::memory_order_release);
+        } else if (std::strcmp(arg1, "sync_mode") == 0 && val <= 2u) {
+            state_.flag_sync_mode.store(val, std::memory_order_release);
+            mirror_hot = true;
         } else {
-            SendErr(fd, "unknown flag (vtx_static, hle_dp_skip, async_present, profile_once)");
+            SendErr(fd, "unknown flag (vtx_static, hle_dp_skip, async_present, profile_once, sync_mode[0..2])");
             return;
         }
+#ifndef MARIACHII_PUBLIC_BUILD
+        if (mirror_hot) {
+            char vbuf[32];
+            std::snprintf(vbuf, sizeof(vbuf), "%u", val);
+            std::vector<std::pair<std::string, std::string>> kvs{{arg1, vbuf}};
+            (void)hot::GlobalHotConfig().StageTransaction(kvs, nullptr);
+        }
+#else
+        (void)mirror_hot;
+#endif
         char buf[96];
         std::snprintf(buf, sizeof(buf), "%s=%u\n", arg1, val);
         SendText(fd, buf);
         return;
     }
+
+#ifndef MARIACHII_PUBLIC_BUILD
+    auto wait_hot_gen = [&](uint64_t prev_gen, int max_ms = 500) -> bool {
+        const int iters = (max_ms + 4) / 5;
+        for (int i = 0; i < iters && !stop_.load(std::memory_order_acquire); ++i) {
+            if (hot::GlobalHotConfig().Generation() > prev_gen) return true;
+            const timespec ts{0, 5'000'000L};
+            nanosleep(&ts, nullptr);
+        }
+        return hot::GlobalHotConfig().Generation() > prev_gen;
+    };
+    auto wait_slot_commit = [&](const char* slot_name, bool check_gen, uint32_t want_gen,
+                                DebugControlState::HotSlotState* out_st, int max_ms = 500) -> bool {
+        DebugControlState::HotSlotState st{};
+        if (state_.hot_slot_state_fn == nullptr) {
+            if (out_st) *out_st = st;
+            return false;
+        }
+        const int iters = (max_ms + 4) / 5;
+        for (int i = 0; i < iters && !stop_.load(std::memory_order_acquire); ++i) {
+            if (state_.hot_slot_state_fn(state_.hot_user, slot_name, &st) &&
+                !st.has_pending && (!check_gen || st.active_gen == want_gen)) {
+                if (out_st) *out_st = st;
+                return true;
+            }
+            const timespec ts{0, 5'000'000L};
+            nanosleep(&ts, nullptr);
+        }
+        (void)state_.hot_slot_state_fn(state_.hot_user, slot_name, &st);
+        if (out_st) *out_st = st;
+        return !st.has_pending && (!check_gen || st.active_gen == want_gen);
+    };
+    auto mirror_hot_flags = [&]() {
+        const auto c = hot::GlobalHotConfig().ActiveSnapshot();
+        state_.flag_sync_mode.store(c.sync_mode, std::memory_order_release);
+        state_.flag_vtx_static.store(c.vtx_static, std::memory_order_release);
+        state_.flag_hle_dp_skip.store(c.hle_dp_skip, std::memory_order_release);
+        state_.flag_async_present.store(c.async_present, std::memory_order_release);
+    };
+
+    if (std::strcmp(cmd, "hot_status") == 0) {
+        const std::string cfg_json = hot::GlobalHotConfig().FormatJson();
+        std::string mods_json = "[]";
+        if (state_.hot_status_fn != nullptr) {
+            std::string m = state_.hot_status_fn(state_.hot_user);
+            if (!m.empty()) mods_json = std::move(m);
+        }
+        std::string out = "{\"config\":";
+        out.append(cfg_json);
+        out.append(",\"modules\":");
+        out.append(mods_json);
+        out.append("}\n");
+        SendText(fd, out);
+        return;
+    }
+
+    if (std::strcmp(cmd, "hot_set") == 0) {
+        std::vector<std::pair<std::string, std::string>> kvs;
+        size_t pos = line.find_first_of(" \t");
+        while (pos != std::string::npos) {
+            pos = line.find_first_not_of(" \t", pos);
+            if (pos == std::string::npos) break;
+            size_t end = line.find_first_of(" \t", pos);
+            const std::string tok = (end == std::string::npos) ? line.substr(pos) : line.substr(pos, end - pos);
+            const size_t eq = tok.find('=');
+            if (eq == std::string::npos || eq == 0 || eq + 1 >= tok.size()) {
+                SendErr(fd, "hot_set expects k=v tokens");
+                return;
+            }
+            kvs.emplace_back(tok.substr(0, eq), tok.substr(eq + 1));
+            pos = end;
+        }
+        const uint64_t prev_gen = hot::GlobalHotConfig().Generation();
+        std::string err;
+        if (!hot::GlobalHotConfig().StageTransaction(kvs, &err)) {
+            SendErr(fd, err.c_str());
+            return;
+        }
+        // Mirror core live flags immediately so pre-HotConfig readers see changes right away too.
+        for (const auto& kv : kvs) {
+            const uint32_t v = static_cast<uint32_t>(std::strtoul(kv.second.c_str(), nullptr, 0));
+            if (kv.first == "sync_mode") state_.flag_sync_mode.store(v, std::memory_order_release);
+            else if (kv.first == "vtx_static") state_.flag_vtx_static.store(v, std::memory_order_release);
+            else if (kv.first == "hle_dp_skip") state_.flag_hle_dp_skip.store(v, std::memory_order_release);
+            else if (kv.first == "async_present") state_.flag_async_present.store(v, std::memory_order_release);
+        }
+        const bool committed = wait_hot_gen(prev_gen);
+        char buf[160];
+        std::snprintf(buf, sizeof(buf),
+                      "{\"ok\":true,\"committed\":%s,\"gen\":%llu,\"applied_frame\":%llu}\n",
+                      committed ? "true" : "false",
+                      static_cast<unsigned long long>(hot::GlobalHotConfig().Generation()),
+                      static_cast<unsigned long long>(hot::GlobalHotConfig().AppliedFrame()));
+        SendText(fd, buf);
+        return;
+    }
+
+    if (std::strcmp(cmd, "hot_reset") == 0) {
+        const uint64_t prev_gen = hot::GlobalHotConfig().Generation();
+        hot::GlobalHotConfig().StageReset();
+        const bool committed = wait_hot_gen(prev_gen);
+        mirror_hot_flags();
+        char buf[160];
+        std::snprintf(buf, sizeof(buf),
+                      "{\"ok\":true,\"committed\":%s,\"gen\":%llu,\"applied_frame\":%llu}\n",
+                      committed ? "true" : "false",
+                      static_cast<unsigned long long>(hot::GlobalHotConfig().Generation()),
+                      static_cast<unsigned long long>(hot::GlobalHotConfig().AppliedFrame()));
+        SendText(fd, buf);
+        return;
+    }
+
+    if (std::strcmp(cmd, "hot_unload") == 0 && nargs >= 2) {
+        if (state_.hot_unload_fn == nullptr) {
+            SendErr(fd, "hot module loader not registered");
+            return;
+        }
+        std::string resp_json;
+        if (!state_.hot_unload_fn(state_.hot_user, arg1, &resp_json)) {
+            SendErr(fd, resp_json.empty() ? "hot_unload failed" : resp_json.c_str());
+            return;
+        }
+        DebugControlState::HotSlotState st{};
+        const bool committed = wait_slot_commit(arg1, /*check_gen=*/true, 0u, &st, 500);
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      "{\"ok\":true,\"committed\":%s,\"slot\":\"%s\",\"active_gen\":%u,"
+                      "\"applied_frame\":%llu,\"faulted\":%s}\n",
+                      committed ? "true" : "false", arg1, st.active_gen,
+                      static_cast<unsigned long long>(st.applied_frame),
+                      st.faulted ? "true" : "false");
+        SendText(fd, buf);
+        return;
+    }
+
+    if (std::strcmp(cmd, "hot_restore_baseline") == 0) {
+        const uint64_t prev_gen = hot::GlobalHotConfig().Generation();
+        hot::GlobalHotConfig().StageRestoreBaseline();
+        bool mod_staged = true;
+        if (state_.hot_restore_baseline_fn != nullptr) {
+            std::string mod_resp;
+            mod_staged = state_.hot_restore_baseline_fn(state_.hot_user, &mod_resp);
+        }
+        state_.reject_count.store(0u, std::memory_order_release);
+        for (uint32_t pi = 0u; pi < DebugControlState::kMaxRemotePads; ++pi) {
+            state_.remote_pads[pi].btns.store(0ull, std::memory_order_relaxed);
+            state_.remote_pads[pi].lx.store(0, std::memory_order_relaxed);
+            state_.remote_pads[pi].ly.store(0, std::memory_order_relaxed);
+            state_.remote_pads[pi].rx.store(0, std::memory_order_relaxed);
+            state_.remote_pads[pi].ry.store(0, std::memory_order_relaxed);
+            state_.remote_pads[pi].until_ns.store(0ull, std::memory_order_release);
+        }
+        const bool cfg_committed = wait_hot_gen(prev_gen, 500);
+        DebugControlState::HotSlotState st{};
+        const bool mod_committed = (state_.hot_slot_state_fn != nullptr)
+                                       ? wait_slot_commit("all", /*check_gen=*/true, 0u, &st, 500)
+                                       : true;
+        mirror_hot_flags();
+        const bool committed = cfg_committed && mod_committed;
+        char buf[320];
+        std::snprintf(buf, sizeof(buf),
+                      "{\"ok\":%s,\"committed\":%s,\"config_committed\":%s,\"modules_committed\":%s,"
+                      "\"gen\":%llu,\"applied_frame\":%llu,\"active_gen\":%u}\n",
+                      mod_staged ? "true" : "false",
+                      committed ? "true" : "false",
+                      cfg_committed ? "true" : "false",
+                      mod_committed ? "true" : "false",
+                      static_cast<unsigned long long>(hot::GlobalHotConfig().Generation()),
+                      static_cast<unsigned long long>(hot::GlobalHotConfig().AppliedFrame()),
+                      st.active_gen);
+        SendText(fd, buf);
+        return;
+    }
+
+    if (std::strcmp(cmd, "hot_rollback") == 0) {
+        const char* target = (nargs >= 2) ? arg1 : "config";
+        const bool do_cfg = (std::strcmp(target, "config") == 0 || std::strcmp(target, "all") == 0);
+        const bool do_mod = (std::strcmp(target, "config") != 0);
+        bool cfg_ok = true;
+        bool cfg_committed = true;
+        std::string cfg_err;
+        uint64_t prev_gen = hot::GlobalHotConfig().Generation();
+        if (do_cfg) {
+            cfg_ok = hot::GlobalHotConfig().StageRollback(&cfg_err);
+            cfg_committed = false;
+        }
+        bool mod_ok = true;
+        bool mod_committed = true;
+        std::string mod_json = "null";
+        if (do_mod) {
+            if (state_.hot_rollback_fn != nullptr) {
+                mod_ok = state_.hot_rollback_fn(state_.hot_user, target, &mod_json);
+                if (mod_json.empty()) mod_json = "null";
+                mod_committed = false;
+            } else if (std::strcmp(target, "all") != 0) {
+                SendErr(fd, "hot module loader not registered");
+                return;
+            }
+        }
+        if (!cfg_ok && std::strcmp(target, "config") == 0) {
+            SendErr(fd, cfg_err.c_str());
+            return;
+        }
+        if (do_cfg && cfg_ok) {
+            cfg_committed = wait_hot_gen(prev_gen, 500);
+            mirror_hot_flags();
+        }
+        DebugControlState::HotSlotState st{};
+        if (do_mod && mod_ok && state_.hot_slot_state_fn != nullptr) {
+            mod_committed = wait_slot_commit(target, /*check_gen=*/false, 0u, &st, 500);
+        }
+        const bool committed = cfg_committed && mod_committed;
+        char buf[320];
+        std::snprintf(buf, sizeof(buf),
+                      "{\"ok\":%s,\"target\":\"%s\",\"config_ok\":%s,\"committed\":%s,"
+                      "\"config_committed\":%s,\"modules_committed\":%s,"
+                      "\"gen\":%llu,\"applied_frame\":%llu,\"active_gen\":%u,\"module\":",
+                      (cfg_ok && mod_ok) ? "true" : "false", target,
+                      cfg_ok ? "true" : "false", committed ? "true" : "false",
+                      cfg_committed ? "true" : "false", mod_committed ? "true" : "false",
+                      static_cast<unsigned long long>(hot::GlobalHotConfig().Generation()),
+                      static_cast<unsigned long long>(hot::GlobalHotConfig().AppliedFrame()),
+                      st.active_gen);
+        std::string out(buf);
+        out.append(mod_json);
+        out.append("}\n");
+        SendText(fd, out);
+        return;
+    }
+
+    if (std::strcmp(cmd, "hot_soft_restart") == 0) {
+        state_.req_soft_restart.store(true, std::memory_order_release);
+        SendText(fd, "ok soft_restart\n");
+        return;
+    }
+
+    if (std::strcmp(cmd, "hot_jit_invalidate") == 0) {
+        const bool is_tier2 = (nargs >= 2 && std::strcmp(arg1, "tier2") == 0);
+        const uint32_t scope = is_tier2 ? 1u : 2u;
+        const uint64_t prev_cnt = hot::GlobalHotConfig().TelemetrySnapshot().jit_invalidate_count;
+        state_.req_jit_invalidate.store(scope, std::memory_order_release);
+        bool executed = false;
+        for (int i = 0; i < 120 && !stop_.load(std::memory_order_acquire); ++i) {
+            if (hot::GlobalHotConfig().TelemetrySnapshot().jit_invalidate_count > prev_cnt) {
+                executed = true;
+                break;
+            }
+            const timespec ts{0, 5'000'000L};
+            nanosleep(&ts, nullptr);
+        }
+        const auto tel = hot::GlobalHotConfig().TelemetrySnapshot();
+        if (!executed) executed = (tel.jit_invalidate_count > prev_cnt);
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      "{\"ok\":true,\"executed\":%s,\"scope\":\"%s\",\"count\":%llu,"
+                      "\"jit_epoch\":%llu,\"freed_bytes\":%llu}\n",
+                      executed ? "true" : "false", is_tier2 ? "tier2" : "all",
+                      static_cast<unsigned long long>(tel.jit_invalidate_count),
+                      static_cast<unsigned long long>(tel.jit_invalidate_last_epoch),
+                      static_cast<unsigned long long>(tel.jit_invalidate_last_freed_bytes));
+        SendText(fd, buf);
+        return;
+    }
+
+    if (std::strcmp(cmd, "hot_shader_invalidate") == 0 && nargs >= 2) {
+        const uint64_t va = (std::strcmp(arg1, "all") == 0)
+                                ? UINT64_MAX
+                                : std::strtoull(arg1, nullptr, 16);
+        if (va == 0ull) {
+            SendErr(fd, "invalid shader va");
+            return;
+        }
+        const uint64_t prev_cnt = hot::GlobalHotConfig().TelemetrySnapshot().shader_invalidate_count;
+        state_.req_shader_invalidate_va.store(va, std::memory_order_release);
+        bool executed = false;
+        for (int i = 0; i < 120 && !stop_.load(std::memory_order_acquire); ++i) {
+            if (hot::GlobalHotConfig().TelemetrySnapshot().shader_invalidate_count > prev_cnt) {
+                executed = true;
+                break;
+            }
+            const timespec ts{0, 5'000'000L};
+            nanosleep(&ts, nullptr);
+        }
+        const auto tel = hot::GlobalHotConfig().TelemetrySnapshot();
+        if (!executed) executed = (tel.shader_invalidate_count > prev_cnt);
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      "{\"ok\":true,\"executed\":%s,\"va\":\"0x%llx\",\"evicted\":%u,\"count\":%llu}\n",
+                      executed ? "true" : "false",
+                      static_cast<unsigned long long>(va),
+                      tel.shader_invalidate_last_evicted,
+                      static_cast<unsigned long long>(tel.shader_invalidate_count));
+        SendText(fd, buf);
+        return;
+    }
+
+    if (std::strcmp(cmd, "hot_load") == 0 && nargs >= 3) {
+        constexpr size_t kMaxHotElfBytes = 4u * 1024u * 1024u;
+        char* end = nullptr;
+        const unsigned long byte_len = std::strtoul(arg2, &end, 10);
+        if (end == arg2 || *end != '\0' || byte_len == 0ul || byte_len > kMaxHotElfBytes) {
+            SendErr(fd, "hot_load expects 1..4194304 bytes");
+            return;
+        }
+        std::vector<uint8_t> elf_bytes(static_cast<size_t>(byte_len));
+        if (!RecvExact(fd, elf_bytes.data(), elf_bytes.size(), stop_)) {
+            SendErr(fd, "hot_load truncated payload");
+            return;
+        }
+        if (state_.hot_load_fn == nullptr) {
+            SendErr(fd, "hot module loader not registered");
+            return;
+        }
+        std::string resp_json;
+        const bool ok = state_.hot_load_fn(state_.hot_user, arg1, elf_bytes.data(), elf_bytes.size(), &resp_json);
+        if (!ok) {
+            SendErr(fd, resp_json.empty() ? "hot_load failed" : resp_json.c_str());
+            return;
+        }
+        uint32_t loaded_gen = 0u;
+        const size_t gpos = resp_json.find("\"gen\":");
+        if (gpos != std::string::npos) {
+            loaded_gen = static_cast<uint32_t>(std::strtoul(resp_json.c_str() + gpos + 6, nullptr, 10));
+        }
+        DebugControlState::HotSlotState st{};
+        const bool committed = wait_slot_commit(arg1, /*check_gen=*/(loaded_gen != 0u), loaded_gen, &st, 500);
+        while (!resp_json.empty() && (resp_json.back() == '\n' || resp_json.back() == '\r' || resp_json.back() == ' ')) {
+            resp_json.pop_back();
+        }
+        if (resp_json.empty()) resp_json = "{\"ok\":true}";
+        char extra[256];
+        std::snprintf(extra, sizeof(extra),
+                      ",\"committed\":%s,\"active_gen\":%u,\"applied_frame\":%llu,"
+                      "\"invocations\":%llu,\"faulted\":%s}\n",
+                      committed ? "true" : "false",
+                      st.active_gen,
+                      static_cast<unsigned long long>(st.applied_frame),
+                      static_cast<unsigned long long>(st.invocations),
+                      st.faulted ? "true" : "false");
+        if (resp_json.back() == '}') {
+            resp_json.pop_back();
+            resp_json.append(extra);
+        } else {
+            resp_json.push_back('\n');
+        }
+        SendText(fd, resp_json);
+        return;
+    }
+#endif
 
     if (std::strcmp(cmd, "profile") == 0) {
         const uint64_t seq0 = platform::CurrentLogSeq();
@@ -503,6 +1009,46 @@ void DebugServer::HandleCommand(int fd, const std::string& line) {
         platform::CopyLogTail(seq0, &out, nullptr, 64, "PROF_LIVE");
         if (out.empty()) out = "(no PROF_LIVE line yet)\n";
         SendText(fd, out);
+        return;
+    }
+
+    if (std::strcmp(cmd, "native_burst") == 0) {
+        char* end = nullptr;
+        const auto count = std::strtoul(arg1, &end, 10);
+        if (nargs != 2 || *end || count < 1 || count > 16) {
+            SendErr(fd, "native_burst requires 1..16 frames");
+            return;
+        }
+        pthread_mutex_lock(&state_.mtx);
+        state_.native_done = false;
+        state_.native_result.reset();
+        const uint32_t request = (++state_.screenshot_generation << 5) | static_cast<uint32_t>(count);
+        state_.native_request.store(request, std::memory_order_release);
+        const bool ready = WaitCondTimeout(&state_.cv, &state_.mtx, &state_.native_done, stop_, 15);
+        auto data = std::move(state_.native_result);
+        pthread_mutex_unlock(&state_.mtx);
+        if (ready && data) {
+            // Never hold the debug/status mutex across socket I/O.
+            std::lock_guard<std::mutex> guard(data->lock);
+            if (data->pixels) {
+                uint64_t desc[20] = {data->width, data->height, data->bgra, data->count};
+                std::memcpy(desc + 4, data->ids, sizeof(data->ids));
+                const size_t n = data->width * data->height * 4u * data->count;
+                char header[64];
+                const int hn = std::snprintf(header, sizeof(header), "BIN %zu\n", n + sizeof(desc));
+                if (hn > 0 && SendAll(fd, header, static_cast<size_t>(hn)) && SendAll(fd, desc, sizeof(desc))) {
+                    (void)SendAll(fd, data->pixels, n);
+                }
+            } else {
+                SendErr(fd, "capture retired during shutdown");
+            }
+        } else {
+            SendErr(fd, ready ? "native burst unavailable (check display mode and free memory)" : "native burst timeout");
+        }
+        pthread_mutex_lock(&state_.mtx);
+        state_.native_request.store(0u, std::memory_order_release);
+        state_.native_result.reset();
+        pthread_mutex_unlock(&state_.mtx);
         return;
     }
 
@@ -544,6 +1090,9 @@ void DebugServer::HandleCommand(int fd, const std::string& line) {
     if (std::strcmp(cmd, "quit") == 0) {
         SendText(fd, "bye\n");
         state_.req_quit.store(true, std::memory_order_release);
+        pthread_mutex_lock(&state_.mtx);
+        pthread_cond_broadcast(&state_.cv);
+        pthread_mutex_unlock(&state_.mtx);
         return;
     }
 
@@ -613,9 +1162,12 @@ void DebugServer::HandleCommand(int fd, const std::string& line) {
 
     if (std::strcmp(cmd, "pass_image") == 0 && nargs >= 2) {
         const uint64_t va = std::strtoull(arg1, nullptr, 16);
+        unsigned flags = 0;
+        std::sscanf(line.c_str(), "%*s %*s %*s %u", &flags);
         pthread_mutex_lock(&state_.mtx);
         state_.pass_image_done = false;
         state_.pass_image.clear();
+        state_.req_pass_image_flags.store(flags, std::memory_order_relaxed);
         state_.req_pass_image_nth.store(nargs >= 3 ? static_cast<int32_t>(std::strtol(arg2, nullptr, 10)) : -1,
                                         std::memory_order_release);
         state_.req_pass_image_va.store(va, std::memory_order_release);

@@ -236,6 +236,11 @@ struct VkContext {
     PFN_vkResetFences ResetFences = nullptr;
     PFN_vkWaitForFences WaitForFences = nullptr;
     PFN_vkGetFenceStatus GetFenceStatus = nullptr;
+    PFN_vkCreateEvent CreateEvent = nullptr;
+    PFN_vkDestroyEvent DestroyEvent = nullptr;
+    PFN_vkResetEvent ResetEvent = nullptr;
+    PFN_vkGetEventStatus GetEventStatus = nullptr;
+    PFN_vkCmdSetEvent CmdSetEvent = nullptr;
     PFN_vkQueueSubmit QueueSubmit = nullptr;
 
     // VK_EXT_descriptor_buffer entry points

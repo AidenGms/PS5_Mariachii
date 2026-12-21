@@ -1,4 +1,6 @@
 #include "src/live_bringup.h"
+#include "platform/hot_config.h"
+#include "platform/hot_loader.h"
 #include "ui/play_diary.h"
 #include "ui/save_store.h"
 
@@ -8,6 +10,7 @@
 #include "gpu/parallel_recorder.h"
 #include "gpu/stage1_front.h"
 #include "gpu/vk_context.h"
+#include "kernel/deadline_sched.h"
 #include "kernel/microkernel.h"
 #include "loader/control_titles.h"
 #include "loader/multi_nso_loader.h"
@@ -47,10 +50,12 @@ namespace mariachii {
 bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const char* exefs_dir,
                          gpu::VkContext* shared_vk_ctx, ui::UiRenderer* ui_ren,
                          const ui::MariachiiConfig* ui_cfg, const ui::LaunchSelection* launch_sel,
-                         bool* out_return_to_menu, uint64_t* out_played_id, ui::LibraryIssue* out_issue) {
+                         bool* out_return_to_menu, uint64_t* out_played_id, ui::LibraryIssue* out_issue,
+                         bool* out_soft_restart) {
     if (out_issue) *out_issue = ui::LibraryIssue::Startup;
     if (out_played_id) *out_played_id = 0;
     if (out_return_to_menu) *out_return_to_menu = false;
+    if (out_soft_restart) *out_soft_restart = false;
     platform::Log("bringup: === Loading %s from %s ===", title_name, exefs_dir);
     const uint64_t load_t0 = platform::NowNs();
     ui::LaunchSelection fallback_sel{};
@@ -129,8 +134,17 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
     }
 
     show_load("Getting ready", 0.36f);
+    uint64_t max_code_va = 0;
+    if (is_nro) {
+        max_code_va = loaded_nro.base_va + loaded_nro.text_offset + loaded_nro.text_size;
+    } else {
+        for (const auto& mod : loaded.modules) {
+            const uint64_t end_va = mod.base_va + mod.text_offset + mod.text_size;
+            if (end_va > max_code_va) max_code_va = end_va;
+        }
+    }
     auto jit = std::make_unique<cpu::A64Jit>();
-    if (!jit->Init(mem.FastmemBase(), 1024ull * 1024 * 1024)) {
+    if (!jit->Init(mem.FastmemBase(), 1024ull * 1024 * 1024, max_code_va)) {
         platform::Log("bringup: FAIL | A64Jit::Init failed");
         return false;
     }
@@ -157,6 +171,77 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
     auto perf_overlay = std::make_unique<ui::PerfOverlay>();
     auto debug_server = std::make_unique<gpu::DebugServer>();
 #ifndef MARIACHII_PUBLIC_BUILD
+    {
+        auto* ds = debug_server->State();
+        ds->hot_user = &hot::GlobalHotLoader();
+        ds->hot_load_fn = [](void* u, const char* slot_name, const uint8_t* elf, size_t len, std::string* out_json) -> bool {
+            hot::HotSlot slot{};
+            if (!hot::ParseHotSlot(slot_name, &slot)) {
+                if (out_json) *out_json = "{\"ok\":false,\"error\":\"unknown hot slot\"}";
+                return false;
+            }
+            return static_cast<hot::HotLoader*>(u)->LoadModule(slot, elf, len, out_json);
+        };
+        ds->hot_unload_fn = [](void* u, const char* slot_name, std::string* out_json) -> bool {
+            hot::HotSlot slot{};
+            if (!hot::ParseHotSlot(slot_name, &slot)) {
+                if (out_json) *out_json = "{\"ok\":false,\"error\":\"unknown hot slot\"}";
+                return false;
+            }
+            return static_cast<hot::HotLoader*>(u)->UnloadSlot(slot, out_json);
+        };
+        ds->hot_rollback_fn = [](void* u, const char* slot_name, std::string* out_json) -> bool {
+            auto* loader = static_cast<hot::HotLoader*>(u);
+            if (!slot_name || slot_name[0] == '\0' || std::strcmp(slot_name, "all") == 0) {
+                bool any_ok = false;
+                for (uint32_t s = 0; s < hot::kHotSlotCount; ++s) {
+                    std::string tmp;
+                    if (loader->RollbackSlot(static_cast<hot::HotSlot>(s), &tmp)) any_ok = true;
+                }
+                if (out_json) {
+                    *out_json = any_ok ? "{\"ok\":true,\"rolled_back\":\"all\"}"
+                                       : "{\"ok\":true,\"rolled_back\":\"none\"}";
+                }
+                return true;
+            }
+            hot::HotSlot slot{};
+            if (!hot::ParseHotSlot(slot_name, &slot)) {
+                if (out_json) *out_json = "{\"ok\":false,\"error\":\"unknown hot slot\"}";
+                return false;
+            }
+            return loader->RollbackSlot(slot, out_json);
+        };
+        ds->hot_restore_baseline_fn = [](void* u, std::string* out_json) -> bool {
+            return static_cast<hot::HotLoader*>(u)->StageRestoreBaseline(out_json);
+        };
+        ds->hot_slot_state_fn = [](void* u, const char* slot_name, gpu::DebugControlState::HotSlotState* out) -> bool {
+            if (!u || !out) return false;
+            auto* loader = static_cast<hot::HotLoader*>(u);
+            *out = {};
+            out->applied_frame = loader->CurrentFrame();
+            if (!slot_name || slot_name[0] == '\0' || std::strcmp(slot_name, "all") == 0) {
+                for (uint32_t s = 0; s < hot::kHotSlotCount; ++s) {
+                    const auto sl = static_cast<hot::HotSlot>(s);
+                    if (loader->HasPending(sl)) out->has_pending = true;
+                    const uint32_t ag = loader->ActiveGen(sl);
+                    if (ag > out->active_gen) out->active_gen = ag;
+                    out->invocations += loader->Invocations(sl);
+                    if (loader->IsFaulted(sl)) out->faulted = true;
+                }
+                return true;
+            }
+            hot::HotSlot slot{};
+            if (!hot::ParseHotSlot(slot_name, &slot)) return false;
+            out->has_pending = loader->HasPending(slot);
+            out->active_gen = loader->ActiveGen(slot);
+            out->invocations = loader->Invocations(slot);
+            out->faulted = loader->IsFaulted(slot);
+            return true;
+        };
+        ds->hot_status_fn = [](void* u) -> std::string {
+            return static_cast<hot::HotLoader*>(u)->FormatStatusJson();
+        };
+    }
     if (!ui_cfg || !ui_cfg->offline) debug_server->Start(6546);
 #endif
     uint64_t pso_program_id = 0;
@@ -216,6 +301,14 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
     auto kernel = std::make_unique<kernel::Microkernel>();
     kernel->Init(jit.get(), mem.FastmemBase(), nullptr, gpu_ready ? stage1.get() : nullptr,
                  gpu_ready ? recorder.get() : nullptr, &mem);
+    [&](auto& ipc_ref) {
+        if constexpr (requires { ipc_ref.SetJit(jit.get()); }) {
+            ipc_ref.SetJit(jit.get());
+        }
+        if constexpr (requires { ipc_ref.SetMicrokernel(kernel.get()); }) {
+            ipc_ref.SetMicrokernel(kernel.get());
+        }
+    }(kernel->Ipc());
     kernel->Ipc().SetDebugState(debug_server->State());
     debug_server->State()->mem_user = &mem;
     debug_server->State()->mem_peek = [](void* u, uint64_t gva, uint8_t* out, size_t len) {
@@ -452,6 +545,18 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
         ui_ren->ClearDynamicTextures();
     }
 
+    // The loader has completed relocation and registered the static RX regions.
+    // Keep a local list of translation sites, never executable cache data.
+    if (!is_nro && pso_program_id && !loaded.modules.empty() &&
+        loaded.modules.size() <= cpu::TranslationPlan::kMaxRanges) {
+        cpu::TranslationPlan::Text text[cpu::TranslationPlan::kMaxRanges]{};
+        size_t n = 0;
+        for (const auto& m : loaded.modules) text[n++] = {m.base_va + m.text_offset, m.text_size};
+        char path[96];
+        std::snprintf(path, sizeof(path), "/data/mariachii/jit_plan_%016llx.idx",
+                      static_cast<unsigned long long>(pso_program_id));
+        jit->StartTranslationPlan(text, n, path);
+    }
     cpu::CpuState st{};
     if (is_nro) {
         jit->InitState(st, 0, loaded_nro.entry_pc, loaded_nro.stack_top);
@@ -503,8 +608,8 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
     const bool mem_diag_started = (pthread_create(
         &mem_diag_thread, nullptr,
         [](void* arg) -> void* {
-            scePthreadSetaffinity(pthread_self(), 1ull << 12);
-            scePthreadSetprio(pthread_self(), 730);
+            scePthreadSetaffinity(pthread_self(), sched::kSoloCpuMask);
+            scePthreadSetprio(pthread_self(), sched::kPrioMemDiag);
             platform::StallWatchdog::SetCurrentThreadName("mem-diag");
             auto* ctx = static_cast<TickerCtx*>(arg);
             pthread_mutex_lock(&ctx->diag_mtx);
@@ -546,8 +651,9 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
     const bool ticker_started = (pthread_create(
         &ticker_thread, nullptr,
         [](void* arg) -> void* {
-            scePthreadSetaffinity(pthread_self(), 1ull << 5);
-            scePthreadSetprio(pthread_self(), 340);
+            uint64_t disp_mask = sched::SanitizeAffinityMask(HOT_PARAM(aff_display_mask), sched::kDisplayCpuMask);
+            scePthreadSetaffinity(pthread_self(), disp_mask);
+            scePthreadSetprio(pthread_self(), sched::kPrioVsyncTicker);
             platform::StallWatchdog::SetCurrentThreadName("vsync-ticker");
             platform::StallWatchdog::TickCoarseClock(platform::NowNs() / 1'000'000ull);
             auto* ctx = static_cast<TickerCtx*>(arg);
@@ -564,7 +670,7 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
             while (!ctx->stop.load(std::memory_order_acquire)) {
                 const uint64_t now = platform::NowNs();
                 if (next_tick_ns > now + 80'000ull) {
-                    sceKernelUsleep(static_cast<uint32_t>((next_tick_ns - now - 50'000ull) / 1000ull));
+                    ctx->kern->WaitUntilSchedulerTick(next_tick_ns - 50'000ull);
                 }
                 while (platform::NowNs() < next_tick_ns) {
                     _mm_pause();
@@ -604,6 +710,15 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
                 }
                 ctx->ipc->TickVsync();
                 ctx->kern->PulseTimeSliceQuantum();
+                sched::g_deadline_budget.UpdateDeadline(next_tick_ns, kFrameNs);
+                {
+                    const uint64_t want_mask =
+                        sched::SanitizeAffinityMask(HOT_PARAM(aff_display_mask), sched::kDisplayCpuMask);
+                    if (want_mask != disp_mask) {
+                        disp_mask = want_mask;
+                        scePthreadSetaffinity(pthread_self(), disp_mask);
+                    }
+                }
                 ++ticks;
                 if ((ticks % 6u) == 0u) {
                     platform::StallWatchdog::TickCoarseClock(after / 1'000'000ull);
@@ -613,18 +728,6 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
                     const uint64_t cur_romfs = ctx->ipc->RomFsReads();
                     const uint64_t cur_gpfifo = ctx->ipc->GpfifoSubmits();
                     const uint64_t cur_pres = ctx->ipc->PresentCount();
-#ifdef MARIACHII_PGO_GEN
-                    static uint32_t pgo_dumped_stage = 0;
-                    if ((pgo_dumped_stage == 0 && cur_pres >= 1500u) ||
-                        (pgo_dumped_stage == 1 && cur_pres >= 2600u) ||
-                        (pgo_dumped_stage == 2 && cur_pres >= 4500u)) {
-                        ++pgo_dumped_stage;
-                        __llvm_profile_set_filename("/data/mariachii/mariachii.profraw");
-                        const int prc = __llvm_profile_write_file();
-                        platform::Log("pgo: wrote /data/mariachii/mariachii.profraw at present=%llu (rc=%d)",
-                                      static_cast<unsigned long long>(cur_pres), prc);
-                    }
-#endif
                     if (cur_pres > 0 && cur_pres == last_pres) {
                         ++pres_stall_ticks;
                     } else {
@@ -670,9 +773,13 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
     uint32_t steps = 0;
     uint32_t svc_count = 0;
 
-    // Pin main guest core-0 thread to Physical Core 0 (CPUs 0,1) at uniform guest host prio 600
-    scePthreadSetaffinity(pthread_self(), 0x0003ull);
-    scePthreadSetprio(pthread_self(), 600);
+    // Pin main guest core-0 thread to its primary logical CPU (even CPU 0 by default via
+    // HOT_PARAM(aff_guest_mask), off SMT sibling 1 and CPU 5) at uniform guest host prio 600.
+    const uint32_t main_core = st.core_id % 6u;
+    scePthreadSetaffinity(pthread_self(),
+                          sched::GuestDispatchMask(1ull << main_core, main_core, HOT_PARAM(aff_guest_mask),
+                                                   HOT_PARAM(aff_guest_assist_cpu)));
+    scePthreadSetprio(pthread_self(), sched::kPrioGuestUniform);
     platform::StallWatchdog::SetCurrentThreadName("main-core0");
 
     for (steps = 0; ; ++steps) {
@@ -856,13 +963,18 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
                       w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
     }
 
-    const bool return_to_menu = kernel->Ipc().ExitToMenuRequested() || (is_nro && kernel->GuestExitedProcess());
+    const bool soft_restart = kernel->Ipc().SoftRestartRequested();
+    const bool return_to_menu =
+        !soft_restart && (kernel->Ipc().ExitToMenuRequested() || (is_nro && kernel->GuestExitedProcess()));
+    if (out_soft_restart) *out_soft_restart = soft_restart;
     if (out_return_to_menu) *out_return_to_menu = return_to_menu;
-    if (return_to_menu) {
+    if (soft_restart) {
+        platform::Log("bringup: soft_restart requested (preserving VkContext + HotConfig + HotLoader)");
+    } else if (return_to_menu) {
         platform::Log("bringup: returning to Main Menu (shortcut triggered)");
     }
 
-    const bool normal_exit = return_to_menu || kernel->GuestExitedProcess();
+    const bool normal_exit = soft_restart || return_to_menu || kernel->GuestExitedProcess();
     if (ticker_started) {
         ticker_ctx.stop.store(true, std::memory_order_release);
         pthread_join(ticker_thread, nullptr);
@@ -881,6 +993,7 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
         debug_server->State()->dump_threads_user = nullptr;
         debug_server->Stop();
     }
+    jit->StopWarmup();
     kernel->Shutdown();
     if (gpu_ready) {
         recorder->SetDebugState(nullptr);
@@ -892,6 +1005,7 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
             owned_vk_ctx->Shutdown();
         }
     }
+    if (normal_exit) (void)jit->SaveTranslationPlan();
     jit->Shutdown();
 #ifdef MARIACHII_PGO_GEN
     {

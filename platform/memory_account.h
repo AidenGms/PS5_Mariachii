@@ -21,14 +21,17 @@ enum class MemPool : uint32_t {
     GpuSparseChunks = 8, // Bound physical chunks in demand-backed sparse DeviceBumpBuffers
     HeapPw = 9,          // Piecewise Direct Memory fallback allocations (heap_fallback.cpp)
     PackedDm = 10,       // Physical slabs backing packed pages outside the guest block pool
-    FlexPack = 11,       // Flexible memory slab and read cache capacity (informational)
+    JitDirect = 11,      // Committed lazy JIT backing in Direct Memory
+    ShaderReserve = 12,  // Pre-reserved Direct Memory arenas for shader compilation fallback
+    VolPool = 13,        // Dedicated 3D/Cube/2D-Array volume render target Direct Memory
+    DepthDedicated = 14, // Dedicated non-arena depth/shadow buffer Direct Memory
+    FlexPack = 15,       // Flexible memory slab and read cache capacity (informational)
     // Additional views of physical owners or reservations, excluded from the budget sum.
-    JitReserved = 12,    // Virtual bytes across RX/RW mappings
-    JitDirect = 13,      // Committed lazy backing in SDK direct allocations
-    JitFlex = 14,        // Eager JIT shared backing, counted once for both views
-    SparseReserved = 15, // Sparse ring VA, including unbound chunks
-    TexRetired = 16,     // Pending reaping at last texture eviction check
-    Count = 17
+    JitReserved = 16,    // Virtual bytes across RX/RW mappings
+    JitFlex = 17,        // Eager JIT shared backing, counted once for both views
+    SparseReserved = 18, // Sparse ring VA, including unbound chunks
+    TexRetired = 19,     // Pending reaping at last texture eviction check
+    Count = 20
 };
 
 constexpr bool IsDirectMemoryPool(MemPool pool) {
@@ -96,6 +99,46 @@ void LogScoreboard(const char* tag, uint64_t frame_id = 0);
 void MaybeLogPeriodic(uint64_t frame_id = 0);
 
 } // namespace MemoryAccount
+
+using GuestPrefetchHintFn = void (*)(const uint8_t* fastmem_ptr, size_t len, uint8_t priority, void* ctx);
+struct GuestPrefetchHintReg {
+    std::atomic<GuestPrefetchHintFn> fn{nullptr};
+    std::atomic<void*> ctx{nullptr};
+};
+inline GuestPrefetchHintReg& GlobalGuestPrefetchHint() {
+    static GuestPrefetchHintReg reg{};
+    return reg;
+}
+inline void RegisterGuestPrefetchHint(GuestPrefetchHintFn fn, void* ctx) {
+    GlobalGuestPrefetchHint().ctx.store(ctx, std::memory_order_relaxed);
+    GlobalGuestPrefetchHint().fn.store(fn, std::memory_order_release);
+}
+inline void PrefetchGuestRange(const uint8_t* fastmem_ptr, size_t len, uint8_t priority = 1u) {
+    auto fn = GlobalGuestPrefetchHint().fn.load(std::memory_order_acquire);
+    if (fn != nullptr) {
+        fn(fastmem_ptr, len, priority, GlobalGuestPrefetchHint().ctx.load(std::memory_order_relaxed));
+    }
+}
+
+using GuestGpuActiveFn = void (*)(uint64_t cpu_va, size_t bytes, void* ctx);
+struct GuestGpuActiveReg {
+    std::atomic<GuestGpuActiveFn> fn{nullptr};
+    std::atomic<void*> ctx{nullptr};
+};
+inline GuestGpuActiveReg& GlobalGuestGpuActive() {
+    static GuestGpuActiveReg reg{};
+    return reg;
+}
+inline void RegisterGuestGpuActiveHook(GuestGpuActiveFn fn, void* ctx) {
+    GlobalGuestGpuActive().ctx.store(ctx, std::memory_order_relaxed);
+    GlobalGuestGpuActive().fn.store(fn, std::memory_order_release);
+}
+inline void MarkGuestGpuActiveRange(uint64_t cpu_va, size_t bytes) {
+    auto fn = GlobalGuestGpuActive().fn.load(std::memory_order_acquire);
+    if (fn != nullptr) {
+        fn(cpu_va, bytes, GlobalGuestGpuActive().ctx.load(std::memory_order_relaxed));
+    }
+}
 
 enum class StallWaitKind : uint32_t {
     None = 0,

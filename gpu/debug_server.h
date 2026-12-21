@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gpu/draw_packet.h"
+#include "platform/hot_config.h"
 #include "shader/lichii_sass_bridge.h"
 
 #include <algorithm>
@@ -8,6 +9,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <pthread.h>
 #include <string>
 #include <vector>
@@ -315,6 +318,7 @@ struct DebugControlState {
     std::atomic<uint32_t> flag_hle_dp_skip{1};
     std::atomic<uint32_t> flag_async_present{0};
     std::atomic<uint32_t> flag_profile_once{0};
+    std::atomic<uint32_t> flag_sync_mode{1}; // 0=C1 conservative+shadow, 1=Milestone 1 sound, 2=diag A/B probe
 
     // On-demand GPU thread requests (serviced on next frame)
     // Low two bits hold the scale. A generation rejects late deliveries after timeout.
@@ -323,6 +327,28 @@ struct DebugControlState {
     uint32_t burst_remaining = 0;
     std::vector<uint8_t> screenshot_ppm;
     bool screenshot_done = false;
+
+    // The render thread owns the Vulkan allocation. A network reader may pin the
+    // mapped bytes after the last fence, but never the device or command buffers.
+    struct NativeBurst {
+        std::mutex lock;
+        const uint8_t* pixels = nullptr;
+        uint64_t width = 0, height = 0, bgra = 0, count = 0;
+        uint64_t ids[16]{};
+    };
+    std::atomic<uint32_t> native_request{0}; // generation and low 5 bits of count
+    std::shared_ptr<NativeBurst> native_result;
+    bool native_done = false;
+
+    void PublishNativeBurst(uint32_t request, const std::shared_ptr<NativeBurst>& result) {
+        pthread_mutex_lock(&mtx);
+        if (request && native_request.load(std::memory_order_relaxed) == request) {
+            native_result = result;
+            native_done = true;
+            pthread_cond_broadcast(&cv);
+        }
+        pthread_mutex_unlock(&mtx);
+    }
 
     std::atomic<uint32_t> req_pass_dump{0};
     bool pass_dump_done = false;
@@ -344,6 +370,32 @@ struct DebugControlState {
 
     std::atomic<uint32_t> req_return_to_menu{0};
     std::atomic<bool> req_quit{false};
+    std::atomic<bool> req_soft_restart{false};
+    std::atomic<uint32_t> req_jit_invalidate{0}; // 0=none, 1=tier2, 2=all
+    std::atomic<uint64_t> req_shader_invalidate_va{0};
+
+    // Optional hot-module loader hooks (wired in Phase 2/3; nullptr if unused)
+    struct HotSlotState {
+        bool has_pending = false;
+        uint32_t active_gen = 0u;
+        uint64_t applied_frame = 0ull;
+        uint64_t invocations = 0ull;
+        bool faulted = false;
+    };
+    using HotLoadFn = bool (*)(void* user, const char* slot_name, const uint8_t* elf_bytes,
+                               size_t len, std::string* out_json);
+    using HotUnloadModFn = bool (*)(void* user, const char* slot_name, std::string* out_json);
+    using HotRollbackModFn = bool (*)(void* user, const char* slot_name, std::string* out_json);
+    using HotRestoreBaselineFn = bool (*)(void* user, std::string* out_json);
+    using HotSlotStateFn = bool (*)(void* user, const char* slot_name, HotSlotState* out_state);
+    using HotStatusModFn = std::string (*)(void* user);
+    void* hot_user = nullptr;
+    HotLoadFn hot_load_fn = nullptr;
+    HotUnloadModFn hot_unload_fn = nullptr;
+    HotRollbackModFn hot_rollback_fn = nullptr;
+    HotRestoreBaselineFn hot_restore_baseline_fn = nullptr;
+    HotSlotStateFn hot_slot_state_fn = nullptr;
+    HotStatusModFn hot_status_fn = nullptr;
 
     // Live remote controller injection via TCP debug server (`pad [--player 1..8] <BTN> [ms] [lx,ly] [rx,ry]`).
     static constexpr uint32_t kMaxRemotePads = 8;
@@ -450,6 +502,7 @@ struct DebugControlState {
     // pass_image: full RT of the nth pass (-1 = last) rendering to req_pass_image_va, as "MRT1",w,h,vkfmt + texels.
     std::atomic<uint64_t> req_pass_image_va{0};
     std::atomic<int32_t> req_pass_image_nth{-1};
+    std::atomic<uint32_t> req_pass_image_flags{0}; // bit 0: center crop, bit 1: compute writes
     std::vector<uint8_t> pass_image;
     bool pass_image_done = false;
 
@@ -540,6 +593,7 @@ private:
     void HandleCommand(int fd, const std::string& line);
     friend struct DebugControlState;
     static bool SendAll(int fd, const void* data, size_t len);
+    static bool RecvExact(int fd, uint8_t* dst, size_t len, const std::atomic<bool>& stop);
     void SendText(int fd, const std::string& text);
     void SendBin(int fd, const void* data, size_t len);
     void SendErr(int fd, const char* msg);

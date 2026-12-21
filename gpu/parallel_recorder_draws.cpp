@@ -1,19 +1,49 @@
 #include "kernel/frame_timeline.h"
+#include "kernel/cpu_trace.h"
+#include "kernel/deadline_sched.h"
 #include "gpu/parallel_recorder_internal.h"
 #include "gpu/constant_plan.h"
+#include "platform/hot_config.h"
+#include "platform/hot_loader.h"
 #include "platform/ps5/log.h"
 
 #ifndef MARIACHII_HOST_BUILD
 #include <ps5platform/kernel.h>
+extern "C" int scePthreadSetaffinity(pthread_t thread, uint64_t mask);
 extern "C" int scePthreadSetprio(pthread_t thread, int prio);
+extern "C" int sceKernelUsleep(uint32_t microseconds);
+#else
+#include <unistd.h>
 #endif
+#include "platform/memory_account.h"
 #include <cstring>
 #include <immintrin.h>
+#include <sched.h>
 
 namespace mariachii::gpu {
 
+static inline void WaitSpinOrBackoff(uint32_t& spins, uint32_t spin_limit = 8192u) noexcept {
+    if (spins < spin_limit) {
+        _mm_pause();
+        ++spins;
+    } else if (spins < spin_limit * 8u) {
+        sched_yield();
+        ++spins;
+    } else {
+#ifdef MARIACHII_HOST_BUILD
+        usleep(50);
+#else
+        sceKernelUsleep(50);
+#endif
+    }
+}
+
 void ParallelRecorder::WakeWorkers() {
-    job_epoch_.fetch_add(1, std::memory_order_seq_cst);
+    // An inactive worker may see the next job's active count before its
+    // release. Publish membership and generation as a single ticket.
+    static_assert(kMaxWorkers < 8u);
+    const uint64_t next = (job_epoch_.load(std::memory_order_relaxed) & ~7ull) + 8ull;
+    job_epoch_.store(next | active_workers_.load(std::memory_order_relaxed), std::memory_order_seq_cst);
     if (workers_sleeping_.load(std::memory_order_seq_cst) > 0) {
         pthread_mutex_lock(&worker_mtx_);
         pthread_cond_broadcast(&worker_cv_);
@@ -178,6 +208,8 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
             if (qs < kMaxOccQueries) occ_qslot_state_[qs].fetch_or(2u, std::memory_order_relaxed);
         }
     };
+    uint32_t local_bp_hits = 0u;
+    uint32_t local_bp_bypasses = 0u;
     for (uint32_t i = 0; i < draw_count; ++i) {
         if (__builtin_expect(use_occ, 0)) {
             const uint32_t gdi = global_first_draw + i;
@@ -199,7 +231,8 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
         const DrawPacket& d = draws[i];
         if (__builtin_expect(has_rejected, 0) && dbg_state_->IsShaderRejected(d.vs_gpu_va, d.fs_gpu_va)) { mark_occ_skip(); continue; }
         const DrawResources* dr = (draw_res != nullptr) ? &draw_res[i] : nullptr;
-        VkPipeline want_pipe = pipeline_;
+        VkPipeline want_pipe = d.pipeline_id == 0 && pass.zeta_va == 0 && pass.HasAnyColorRt()
+                                   ? color_only_pipeline_ : pipeline_;
         VkPipelineLayout want_layout = pipe_layout_;
         const shader::CompiledPipeline* cp = nullptr;
         if (d.pipeline_id > 0) {
@@ -587,8 +620,13 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
         uint32_t eff_desc_off = d_desc_off;
         bool reused_desc = false;
         uint64_t dset_hash = 0ull;
-        const bool can_reuse_desc = (worker != nullptr && cp != nullptr && dr != nullptr && use_packed_desc &&
-                                     cur_draws_ != nullptr && cur_draw_res_ != nullptr);
+        const bool bp_enabled = (frame_hot_cfg_.binding_plan_cache != 0u);
+        const bool can_reuse_desc = (bp_enabled && worker != nullptr && cp != nullptr && dr != nullptr &&
+                                     use_packed_desc && cur_draws_ != nullptr && cur_draw_res_ != nullptr);
+        if (!bp_enabled && worker != nullptr && cp != nullptr && dr != nullptr && use_packed_desc &&
+            (i & 63u) == 0u) {
+            ++local_bp_bypasses;
+        }
         const DrawCbufBlock* const dr_cb = (dr != nullptr) ? dr->cbufs : nullptr;
         if (can_reuse_desc) {
             auto match_desc = [&](uint32_t cdi) -> bool {
@@ -690,6 +728,9 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
             }
         }
         if (reused_desc) {
+            if ((i & 63u) == 0u) {
+                ++local_bp_hits;
+            }
             // Descriptor set bytes already populated in desc_buf_ by this worker in this frame.
         } else if (cp == nullptr) {
             VkDescriptorAddressInfoEXT addr_info{};
@@ -1039,17 +1080,19 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
         ctx_->CmdEndQuery(cb, occ_query_pool_, qs);
         if (qs < kMaxOccQueries) occ_qslot_state_[qs].fetch_or(1u, std::memory_order_release);
     }
+    if (local_bp_hits || local_bp_bypasses) {
+        hot::GlobalHotConfig().RecordBindingPlanBatch(local_bp_hits, local_bp_bypasses);
+    }
 }
 
 void* ParallelRecorder::WorkerEntry(void* arg) {
     auto* w = static_cast<Worker*>(arg);
 #ifndef MARIACHII_HOST_BUILD
     // Worker 0 runs inline on the renderer. Only workers 1..3 enter here.
-    // Avoid CPU 5 where PresentThreadLoop (prio 355) & WSI flip thread (prio 350) preempt prio 384!
-    static constexpr uint32_t kWorkerCpus[4] = {12u, 1u, 3u, 7u};
-    const uint64_t mask = 1ull << kWorkerCpus[w->id & 3u];
+    // Respects HOT_PARAM(aff_workers_mask) (default {9, 7, 3}, strictly off CPU 5 and even guest CPUs).
+    const uint64_t mask = sched::WorkerAffinity(w->id, HOT_PARAM(aff_workers_mask));
     scePthreadSetaffinity(pthread_self(), mask);
-    scePthreadSetprio(pthread_self(), 384);
+    scePthreadSetprio(pthread_self(), sched::kPrioFrameCritical);
 #endif
     w->owner->WorkerLoop(*w);
     return nullptr;
@@ -1104,21 +1147,32 @@ void ParallelRecorder::DispatchWorkers(WorkerJobKind kind, uint32_t worker_count
 void ParallelRecorder::BeginWorkerJob(WorkerJobKind kind, uint32_t worker_count) {
     job_kind_.store(static_cast<uint32_t>(kind), std::memory_order_relaxed);
     active_workers_.store(worker_count, std::memory_order_relaxed);
-    completed_workers_.store(0, std::memory_order_relaxed);
+    completed_workers_.Reset();
     if (worker_count > 1u) {
         WakeWorkers();
     }
 }
 
 void ParallelRecorder::JoinWorkerJob(uint32_t worker_count) {
-    completed_workers_.fetch_add(1, std::memory_order_release);
-    while (completed_workers_.load(std::memory_order_acquire) < worker_count) {
-        _mm_pause();
+    cpu_trace::Span wait(cpu_trace::Work::WaitWorker, worker_count);
+    completed_workers_.Finish();
+    const uint32_t sm = HOT_PARAM(stage2_spin_mode);
+    const uint32_t spin_limit = (sm == 1u) ? 0u : ((sm == 2u) ? 24576u : 8192u);
+    uint32_t spins = 0u;
+    while (completed_workers_.Count() < worker_count) {
+        if (spins < spin_limit) {
+            _mm_pause();
+            ++spins;
+        } else {
+            completed_workers_.Wait(worker_count);
+            break;
+        }
     }
 }
 
 void ParallelRecorder::PrepareDeferredConstants(const std::vector<DrawPacket>& draws,
                                                  std::vector<DrawResources>& resources) {
+    frame_hot_cfg_ = hot::GlobalHotConfig().ActiveSnapshot();
     if (++shared_def_cb_epoch_ >= 0x3FFFFFFFu) {
         for (auto& entry : shared_def_cb_) entry.state.store(0u, std::memory_order_relaxed);
         shared_def_cb_epoch_ = 1u;
@@ -1174,7 +1228,7 @@ void ParallelRecorder::BeginBgSsboRefresh(const uint8_t* fastmem, TranslateSpanW
     next_ssbo_ref_.store(0u, std::memory_order_relaxed);
     job_ssbo_copy_bytes_.store(0ull, std::memory_order_relaxed);
     job_ssbo_skip_bytes_.store(0ull, std::memory_order_relaxed);
-    bg_ssbo_workers_done_.store(0u, std::memory_order_relaxed);
+    bg_ssbo_workers_done_.Reset();
     bg_prev_slot_idle_ = PollSlotFence(cur_slot_ ^ 1u);
     large_ssbo_slices_.clear();
     next_large_ssbo_slice_.store(0u, std::memory_order_relaxed);
@@ -1436,8 +1490,18 @@ void ParallelRecorder::JoinBgSsboRefresh() {
     }
     if (bg_chain_constants_) {
         // Workers 1..3 continue directly into CopyDeferredConstants without sleeping/waking.
-        while (bg_ssbo_workers_done_.load(std::memory_order_acquire) < (kMaxWorkers - 1u)) {
-            _mm_pause();
+        uint32_t spins = 0u;
+        while (bg_ssbo_workers_done_.Count() < (kMaxWorkers - 1u)) {
+            if (spins < 2048u) {
+                _mm_pause();
+                ++spins;
+            } else {
+                platform::ScopedStallNote note(
+                    platform::StallWaitKind::PipelineCompile,
+                    0xB60000ull | static_cast<uint64_t>(bg_ssbo_workers_done_.Count()));
+                bg_ssbo_workers_done_.Wait((kMaxWorkers - 1u));
+                break;
+            }
         }
     } else {
         JoinWorkerJob(kMaxWorkers);
@@ -1549,6 +1613,8 @@ void ParallelRecorder::CopyDeferredConstants(uint32_t wid) {
     };
     struct LocalDefCb { uint64_t gva; uint64_t hva; uint32_t sz; };
     LocalDefCb loc_dcb[256]{};
+    uint32_t local_bp_hits_dc = 0u;
+    uint32_t local_bp_byp_dc = 0u;
     for (;;) {
         const uint32_t base = next_def_cb_.fetch_add(128u, std::memory_order_relaxed);
         if (base >= n_draws) break;
@@ -1565,12 +1631,19 @@ void ParallelRecorder::CopyDeferredConstants(uint32_t wid) {
                 indirect[count++] = di;
             }
             if (d.pipeline_id == 0 || dr.cbufs == nullptr || dr.cbufs->owner_draw != di) continue;
-            if (job_constant_plan_ && job_constant_plan_->Apply(di, d.pipeline_id, dr, alloc_def_cb,
-                    [&](const ConstantPlan::Slot& slot, uint8_t* dst) {
-                        if (slot.cpu) std::memcpy(dst, fastmem + slot.cpu, slot.bytes);
-                        else copy_def_cb(slot.gva, slot.bytes, dst);
-                        ++local_dcb_cnt;
-                    })) continue;
+            if (frame_hot_cfg_.binding_plan_cache != 0u) {
+                if (job_constant_plan_ && job_constant_plan_->Apply(di, d.pipeline_id, dr, alloc_def_cb,
+                        [&](const ConstantPlan::Slot& slot, uint8_t* dst) {
+                            if (slot.cpu) std::memcpy(dst, fastmem + slot.cpu, slot.bytes);
+                            else copy_def_cb(slot.gva, slot.bytes, dst);
+                            ++local_dcb_cnt;
+                        })) {
+                    ++local_bp_hits_dc;
+                    continue;
+                }
+            } else if (job_constant_plan_ != nullptr && (di & 63u) == 0u) {
+                ++local_bp_byp_dc;
+            }
             DrawCbufBlock* blk = dr.cbufs;
             const uint32_t pend0 = blk->guest_mask[0] & ~blk->valid_mask[0];
             const uint32_t pend1 = blk->guest_mask[1] & ~blk->valid_mask[1];
@@ -1642,8 +1715,9 @@ void ParallelRecorder::CopyDeferredConstants(uint32_t wid) {
                                 break;
                             }
                         }
+                        uint32_t claim_spins = 0u;
                         while (cur_st == want_claim) {
-                            _mm_pause();
+                            WaitSpinOrBackoff(claim_spins, 1024u);
                             cur_st = he.state.load(std::memory_order_acquire);
                         }
                         if (cur_st == want_ready && he.gva == gva) {
@@ -1693,6 +1767,9 @@ void ParallelRecorder::CopyDeferredConstants(uint32_t wid) {
         }
     }
     if (local_dcb_cnt) job_def_cb_cnt_.fetch_add(local_dcb_cnt, std::memory_order_relaxed);
+    if (local_bp_hits_dc || local_bp_byp_dc) {
+        hot::GlobalHotConfig().RecordBindingPlanBatch(local_bp_hits_dc >> 6u, local_bp_byp_dc);
+    }
 }
 
 void ParallelRecorder::CopyVertexTransfers() {
@@ -1959,8 +2036,9 @@ void ParallelRecorder::RunWorkerCopyAndRefresh(Worker& w) {
             }
         }
         large_copy_done_.fetch_add(1u, std::memory_order_acq_rel);
+        uint32_t lc_spins = 0u;
         while (large_copy_done_.load(std::memory_order_acquire) < n_workers) {
-            _mm_pause();
+            WaitSpinOrBackoff(lc_spins, 2048u);
         }
         if (wid == 0u) {
             for (uint32_t li = 0; li < n_large; ++li) {
@@ -2160,6 +2238,9 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
     uint64_t l_tic_pool_va = 0ull;
     const bool gw_bloom_all = gpu_written_bloom_all_;
     const bool allow_bset_cache = (capture_reads_ == nullptr);
+    const bool patch_views = HOT_PARAM(defer_image_views) != 0u;
+    auto& pending = pending_views_[wid];
+    pending.Reset();
 
     auto match_cbufs = [&](const DrawResources& a, const DrawResources& b, const uint32_t mask[3]) -> bool {
         const DrawCbufBlock* ab = a.cbufs;
@@ -2221,6 +2302,8 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
         reinterpret_cast<const CachedTexture*>(static_cast<uintptr_t>(1u));
 
     const uint32_t tex_chunk = (n >= 512u) ? 64u : 32u;
+    TextureCache::SourceHints sources;
+    const bool warm_sources = HOT_PARAM(tex_warm_sources) && fastmem;
     for (;;) {
         const uint32_t base = next_tex_draw_.fetch_add(tex_chunk, std::memory_order_relaxed);
         if (base >= n) break;
@@ -2529,6 +2612,7 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
             uint64_t stage_ssbo_gva[3][kMaxShaderBindings];
             uint32_t stage_ssbo_cnt[3]{};
             uint8_t need_serial = 0u;
+            const uint32_t view_begin = pending.Size();
             uint32_t cached_cb_key = UINT32_MAX;
             const uint8_t* cached_cb_ptr = nullptr;
             uint32_t cached_cb_sz = 0;
@@ -2977,17 +3061,26 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                 }
                 sq.exclude_depth_va = cur_pass_zeta;
                 const SurfaceMatch sm = image_registry_.Find(sq);
-                if (sm.matched) {
-                    if (sm.kind == SurfaceKind::Rt &&
-                        ((tex_type == 5u && depth >= 2u && depth <= 24u) ||
-                         ((tex_type == 3u || tex_type == 8u) && width == height &&
-                          width >= 16u && width <= 512u && depth >= 1u && depth <= 4u))) {
+                bool skip_sm_to_tex_cache = false;
+                if (sm.matched && sm.kind == SurfaceKind::Rt) {
+                    const auto& prt = rt_pool_[sm.slot];
+                    const bool cached_no_promo =
+                        (prt.promo_no_promote_rev == rt_struct_epoch_ &&
+                         prt.promo_no_promote_tex_type == tex_type &&
+                         prt.promo_no_promote_depth == depth &&
+                         prt.promo_fallback_kind != 0u);
+                    if (cached_no_promo) {
+                        if (prt.promo_fallback_kind == 2u) {
+                            skip_sm_to_tex_cache = true;
+                        }
+                        // promo_fallback_kind == 1u: serial already verified single-layer 2D-Array RT fallback -> resolve sm in parallel!
+                    } else if (((tex_type == 5u && depth >= 2u && depth <= 24u) ||
+                                ((tex_type == 3u || tex_type == 8u) && width == height &&
+                                 width >= 16u && width <= 512u && depth >= 1u && depth <= 4u))) {
                         need_serial = 10u;
                         break;
-                    }
-                    if (sm.kind == SurfaceKind::Rt &&
-                        (tex_type == 1u || tex_type == 7u) && ((tic[3] >> 28) & 0xFu) >= 1u &&
-                        width <= 2048u && height <= 2048u && sq.want_vk_fmt != VK_FORMAT_UNDEFINED) {
+                    } else if ((tex_type == 1u || tex_type == 7u) && ((tic[3] >> 28) & 0xFu) >= 1u &&
+                               width <= 2048u && height <= 2048u && sq.want_vk_fmt != VK_FORMAT_UNDEFINED) {
                         const uint32_t bh_2 = 1u << ((tic[3] >> 3) & 7u);
                         const uint32_t tws_2 = (tic[3] >> 10) & 7u;
                         const uint32_t nmip_2 = ((tic[3] >> 28) & 0xFu) + 1u;
@@ -3003,15 +3096,26 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                             }
                         }
                     }
+                }
+                if (sm.matched && !skip_sm_to_tex_cache) {
                     const uint32_t reg_ct = (sm.kind == SurfaceKind::Depth)
                                                 ? tegra::TicSampledCompType(tic[0]) : comp_type;
                     const CachedTexture* found = ResolveRegistryMatchSwizzled(
                         sm, swizzle_bits, tic_fmt, reg_ct, cur_rt_frame, /*allow_create=*/false,
-                        b.tex_type == 3u);
+                        b.tex_type == 3u, d.pass_index);
                     if (found != nullptr) {
                         draw_live_flags |= (sm.kind == SurfaceKind::Depth || is_depth_pool_tex(found)) ? 3u : 1u;
                         out_slot.a = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(found));
                         publish_tic(found, 1u);
+                        continue;
+                    }
+                    // Every promotion, feedback or self-sampling hazard above
+                    // still goes to the full ordered resolver. Do not expose
+                    // a pending binding through the worker or shared TIC cache.
+                    if (patch_views && pending.Append({sm, ViewOwner(sm), di,
+                            static_cast<uint16_t>(&out_slot - db), static_cast<uint16_t>(swizzle_bits),
+                            static_cast<uint8_t>(tic_fmt), static_cast<uint8_t>(reg_ct), b.tex_type == 3u})) {
+                        draw_live_flags |= sm.kind == SurfaceKind::Depth ? 3u : 1u;
                         continue;
                     }
                     need_serial = 11u;
@@ -3085,11 +3189,14 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                 const auto* cached = tex_cache_.Find(tex_gva, width, height, vkey);
                 if (cached == nullptr) {
                     if (!(tex_type == 5u && depth >= 2u)) {
-                        const uint64_t tcpu = translate_ro(tex_gva);
+                        uint64_t contig = 0;
+                        const uint64_t tcpu = tspan(tex_gva, &contig, wid, user);
                         if (tcpu < 0x100000ull || tcpu >= 0x4000000000ull) {
                             publish_tic(kUnmappedTexSentinel, 0u);
                             continue;
                         }
+                        if (warm_sources)
+                            sources.Add(tcpu, contig, width, height, tic_fmt, comp_type, srgb);
                     }
                     need_serial = 6u;
                     break;
@@ -3136,13 +3243,16 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                 if (need_serial != 0u) break;
             }
             if (need_serial != 0u) {
+                pending.CancelDraw(view_begin);
                 tex_needs_serial_[di] = need_serial;
             } else {
                 if (!draw_writes_depth && (draw_live_flags & 2u) != 0u &&
                     d.pass_index < pass_has_depth_sample_.size()) {
                     __atomic_store_n(&pass_has_depth_sample_[d.pass_index], 1u, __ATOMIC_RELAXED);
                 }
-                if (allow_bset_cache) {
+                if (pending.Size() != view_begin) {
+                    tex_needs_serial_[di] = static_cast<uint8_t>(kPendingViewLane + wid);
+                } else if (allow_bset_cache) {
                     const uint32_t ef = (epoch << 2) | (draw_live_flags & 3u);
                     l_bset[all_bset_h & (kWorkerBindSetSlots - 1u)] = {all_bset_h, di, ef};
                     if (can_tex_cache && !tex_cached) {
@@ -3156,6 +3266,9 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                 }
             }
         }
+        sources.Publish([fastmem](uint64_t cpu, uint32_t size) {
+            platform::PrefetchGuestRange(fastmem + cpu, size, /*priority=*/0u);
+        });
     }
 }
 
@@ -3284,11 +3397,17 @@ void ParallelRecorder::RecordSecondaryChunk(Worker& w, uint32_t ci, uint32_t& lo
 
 void ParallelRecorder::WorkerLoop(Worker& w) {
     uint64_t seen_epoch = 0;
+#ifndef MARIACHII_HOST_BUILD
+    uint64_t applied_aff = sched::WorkerAffinity(w.id, HOT_PARAM(aff_workers_mask));
+#endif
     for (;;) {
         uint64_t ep = job_epoch_.load(std::memory_order_acquire);
         if (ep == seen_epoch) {
-            // Very short spin (~8 us) keeps intra-frame dispatches low-latency while yielding SMT cycles to guest cores 2..5
-            for (int spin = 0; spin < 512 && ep == seen_epoch; ++spin) {
+            cpu_trace::Span wait(cpu_trace::Work::WaitJobs, w.id);
+            const uint32_t sm = HOT_PARAM(stage2_spin_mode);
+            const int spin_limit = (sm == 1u) ? 0 : ((sm == 2u) ? 4096 : 512);
+            // Short spin keeps intra-frame dispatches low-latency while yielding SMT cycles to guest cores.
+            for (int spin = 0; spin < spin_limit && ep == seen_epoch; ++spin) {
                 _mm_pause();
                 ep = job_epoch_.load(std::memory_order_acquire);
             }
@@ -3306,32 +3425,42 @@ void ParallelRecorder::WorkerLoop(Worker& w) {
         if (stop_workers_.load(std::memory_order_acquire)) {
             return;
         }
+#ifndef MARIACHII_HOST_BUILD
+        {
+            const uint64_t want_aff = sched::WorkerAffinity(w.id, HOT_PARAM(aff_workers_mask));
+            if (want_aff != applied_aff) {
+                applied_aff = want_aff;
+                scePthreadSetaffinity(pthread_self(), applied_aff);
+            }
+        }
+#endif
 
-        if (w.id < active_workers_.load(std::memory_order_relaxed)) {
+        if (w.id < (ep & 7u)) {
             const auto kind = static_cast<WorkerJobKind>(job_kind_.load(std::memory_order_relaxed));
+            cpu_trace::Span job(cpu_trace::Work::Worker, w.id * 16u + static_cast<uint32_t>(kind));
             if (kind == WorkerJobKind::SnapshotConstants) {
                 CopyDeferredConstants(w.id);
-                completed_workers_.fetch_add(1, std::memory_order_release);
+                completed_workers_.Finish();
                 continue;
             }
             if (kind == WorkerJobKind::BgRefreshSsbos) {
                 RunWorkerBgRefreshSsbos(w);
                 const bool chain = bg_chain_constants_;
-                bg_ssbo_workers_done_.fetch_add(1u, std::memory_order_release);
+                bg_ssbo_workers_done_.Finish();
                 if (chain) {
                     CopyDeferredConstants(w.id);
                 }
-                completed_workers_.fetch_add(1, std::memory_order_release);
+                completed_workers_.Finish();
                 continue;
             }
             if (kind == WorkerJobKind::CopyCbufsAndRefreshSsbos) {
                 RunWorkerCopyAndRefresh(w);
-                completed_workers_.fetch_add(1, std::memory_order_release);
+                completed_workers_.Finish();
                 continue;
             }
             if (kind == WorkerJobKind::ResolveTextures) {
                 RunWorkerResolveTextures(w);
-                completed_workers_.fetch_add(1, std::memory_order_release);
+                completed_workers_.Finish();
                 continue;
             }
             if (kind == WorkerJobKind::CustomFor) {
@@ -3339,7 +3468,7 @@ void ParallelRecorder::WorkerLoop(Worker& w) {
                 const uint32_t b0 = (pfor_count_ * w.id) / nw;
                 const uint32_t b1 = (pfor_count_ * (w.id + 1u)) / nw;
                 if (b0 < b1) pfor_fn_(b0, b1, w.id, pfor_user_);
-                completed_workers_.fetch_add(1, std::memory_order_release);
+                completed_workers_.Finish();
                 continue;
             }
             const uint32_t fslot = cur_slot_;
@@ -3363,7 +3492,7 @@ void ParallelRecorder::WorkerLoop(Worker& w) {
                 RecordSecondaryChunk(w, ci, local_cb, fslot, pool_ok, passes, draws, res_base);
             }
             timeline::Worker(next_present_seq_, w.id, recording_start, platform::NowNs());
-            completed_workers_.fetch_add(1, std::memory_order_release);
+            completed_workers_.Finish();
         }
     }
 }

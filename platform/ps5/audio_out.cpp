@@ -1,4 +1,6 @@
 #include "platform/ps5/audio_out.h"
+#include "kernel/deadline_sched.h"
+#include "platform/hot_config.h"
 #include "platform/ps5/log.h"
 
 #include <algorithm>
@@ -119,9 +121,12 @@ void Ps5AudioOut::PushStereoS16(const int16_t* interleaved_lr, size_t stereo_fra
     if (!running_.load(std::memory_order_acquire)) return;
 
     pthread_mutex_lock(&ring_mtx_);
-    // Cap ring lag to ~80 ms so audio never drifts behind gameplay after a pause or load spike.
-    if (buffered_ + stereo_frames > kMaxLatencyFrames) {
-        const size_t target = kMaxLatencyFrames > stereo_frames ? (kMaxLatencyFrames - stereo_frames) : 0u;
+    // Cap ring lag (default ~80 ms) so audio never drifts behind gameplay after a pause or load spike.
+    const size_t lat_ms = HOT_PARAM(hle_audio_latency_ms);
+    const size_t max_latency_frames =
+        std::clamp<size_t>(lat_ms * (kSampleRate / 1000u), kGrainFrames, kRingFrames - kGrainFrames);
+    if (buffered_ + stereo_frames > max_latency_frames) {
+        const size_t target = max_latency_frames > stereo_frames ? (max_latency_frames - stereo_frames) : 0u;
         if (buffered_ > target) {
             const size_t drop = buffered_ - target;
             read_pos_ = (read_pos_ + drop) & (kRingFrames - 1u);
@@ -147,10 +152,16 @@ void* Ps5AudioOut::ThreadEntry(void* arg) {
 
 void Ps5AudioOut::ThreadLoop() {
 #ifndef MARIACHII_HOST_BUILD
-    (void)scePthreadSetaffinity(pthread_self(), 0x0022ull); // Background CCX-0 SMT CPUs 1,5
-    (void)scePthreadSetprio(pthread_self(), 550);           // Above guest (600) so audio never starves; below GPU (384)
+    uint64_t audio_mask = sched::SanitizeAffinityMask(HOT_PARAM(aff_audio_mask), sched::kAudioCpuMask);
+    (void)scePthreadSetaffinity(pthread_self(), audio_mask); // Dedicated off CPU 5 and off solo CPU 12
+    (void)scePthreadSetprio(pthread_self(), sched::kPrioAudio); // Above guest (600) so audio never starves; below GPU (384)
     int16_t grain[kGrainFrames * kChannels]{};
     while (!stop_.load(std::memory_order_acquire)) {
+        const uint64_t want_mask = sched::SanitizeAffinityMask(HOT_PARAM(aff_audio_mask), sched::kAudioCpuMask);
+        if (want_mask != audio_mask) {
+            audio_mask = want_mask;
+            (void)scePthreadSetaffinity(pthread_self(), audio_mask);
+        }
         size_t got = 0;
         pthread_mutex_lock(&ring_mtx_);
         got = (buffered_ >= kGrainFrames) ? kGrainFrames : buffered_;

@@ -114,6 +114,10 @@ public:
     inline FastSlot GetFastSlot(uint32_t slot) const {
         return slot < Mme64Interpreter::kMaxMacros ? fast_slots_[slot] : FastSlot{};
     }
+    FastSlot CachedShadowSlot(uint32_t slot) const {
+        if (slot >= Mme64Interpreter::kMaxMacros || !shadow_compiled_[slot]) return {};
+        return shadow_fast_slots_[slot];
+    }
     Mme64JitFn GetSlot(uint32_t slot) const {
         return slot < Mme64Interpreter::kMaxMacros ? slots_[slot] : nullptr;
     }

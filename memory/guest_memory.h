@@ -49,6 +49,9 @@ struct FaultStats {
     uint64_t signal_ns = 0, pin_ns = 0, lazy_ns = 0, swap_ns = 0, lazy_swap_ns = 0, writes_ns = 0;
     uint64_t lock_ns = 0, map_ns = 0, alloc_ns = 0, decomp_ns = 0;
     uint64_t swap_reads = 0, swap_writes = 0, lazy_reads = 0;
+    uint64_t prefetch_warmed = 0, prefetch_useful = 0, prefetch_wasted = 0;
+    uint64_t prefetch_enqueued = 0, prefetch_coalesced = 0, prefetch_cancelled = 0;
+    uint64_t prefetch_preempted = 0, prefetch_throttled = 0;
 };
 
 // Lock-free atomic dirty-page bitmap (1 bit per 4 KiB guest page).
@@ -232,15 +235,57 @@ public:
     // unthrottled in-RAM Zstd packing + 2 MiB DmBlock compaction until the new 3D scene begins.
     void BeginSceneTransitionReclaim();
     void EndSceneTransitionReclaim();
+    void SetSteadyRendering(bool steady) { steady_rendering_.store(steady, std::memory_order_relaxed); }
 
     // External Direct Memory waiter (e.g. JIT code-cache lazy commit) requesting immediate
     // release of stocked/trapped 64 KiB DM sub-units and emergency compaction back to PS5 OS DM.
     void BeginExternalDmWait() { external_dm_waiters_.fetch_add(1u, std::memory_order_acq_rel); }
     void EndExternalDmWait() { external_dm_waiters_.fetch_sub(1u, std::memory_order_release); }
 
+    static constexpr uint64_t kGameplayColdWater = 5120ull << 20;
+    static constexpr uint64_t kGameplayColdEnterWater = 4864ull << 20;
+    static constexpr uint64_t kGameplayColdExitWater = 5376ull << 20;
+    static constexpr uint64_t kGameplaySwapCapWater = 5120ull << 20;
+    static constexpr uint64_t kPrefetchMinFreeDm = 512ull << 20;
+    static constexpr size_t kPrefetchMinStockUnits = 128u;
+    static constexpr size_t kPrefetchQueueCap = 64u;
+
+    // 256 MiB hysteresis band around 2560 MiB during active gameplay (enter < 2432 MiB, exit > 2688 MiB).
+    bool UpdateGameplayColdBand(uint64_t dm_free_bytes, bool gameplay);
+
+    // Parking revokes working mappings but frees no physical memory itself.
+    // Continue reclaiming already parked units while the reserve is healthy.
+    static constexpr bool KeepActiveMappings(bool gameplay, bool emergency, uint64_t free_bytes,
+                                              uint64_t largest, uint32_t reserve_mib) {
+        return gameplay && !emergency && free_bytes >= (uint64_t{reserve_mib} << 20) &&
+               largest >= (64ull << 20);
+    }
+
+    // Asynchronous coalescing/cancellable predictive residency queue (Packed Flex/Clean-RO/Swap + Parked).
+    bool EnqueuePrefetchUnits(size_t first_unit, size_t unit_count, uint8_t priority = 1u,
+                              uint64_t epoch = 0ull);
+    bool PrefetchFastmemRange(const uint8_t* fastmem_ptr, size_t len, uint8_t priority = 1u);
+    void CancelPendingPrefetch();
+    void SetPrefetchEnabled(bool enabled) { prefetch_enabled_.store(enabled, std::memory_order_release); }
+    uint64_t CurrentPrefetchEpoch() const { return prefetch_epoch_.load(std::memory_order_acquire); }
+
+    // Lock-free hot working-set protection for GPU-referenced guest ranges (VB/IB/SSBO/textures).
+    void MarkGpuActiveUnits(uint64_t cpu_va, size_t bytes, uint32_t now_sec = 0u);
+
+#ifndef MARIACHII_PUBLIC_BUILD
+    // Dev-only PS5 Fat/Slim Direct Memory simulator: reserves/releases real unmapped kernel
+    // Direct Memory ballast so ps5_memory_query(), RADV, TextureCache, and zstd1_packer hit
+    // the exact non-Pro DM ceiling. Returns actual held ballast in MiB.
+    uint32_t SyncSimDmBallast(uint32_t target_mib);
+    uint32_t SimDmBallastMiB() const {
+        return static_cast<uint32_t>(sim_dm_ballast_bytes_.load(std::memory_order_relaxed) >> 20);
+    }
+#endif
+
 private:
 #ifdef MARIACHII_HOST_BUILD
     friend struct GuestResidencyTest;
+    friend struct ResidencyUnitTest;
 #endif
     static constexpr uint64_t kStateMask = 0x3ull;
     static constexpr uint64_t kBusyBit = 0x4ull;
@@ -262,6 +307,8 @@ private:
     void ProtectFromSwap(size_t u, uint32_t until_sec);
 
     bool PopStockUnit(int64_t* out_phys);
+    size_t PopStockRun(size_t limit, int64_t& first_phys);
+    bool TryWarmStockRun(size_t first, uint64_t gva, size_t count, WarmTimings* timings);
     void StockWorkerLoop();
     static void* StockWorkerEntry(void* arg);
     void PackWorkerLoop();
@@ -354,11 +401,13 @@ private:
     std::atomic<uint16_t>* pin_count_ = nullptr;
 
     // 1-bit per-unit incompressible memo (skips redundant Zstd attempts on Parked ASTC/BCn/.zs data),
-    // 1-bit uploaded-texture cold hint, and 1-bit clean-RO discardable file-backing hint (48 KiB each).
+    // 1-bit uploaded-texture cold hint, 1-bit clean-RO discardable file-backing hint, and
+    // 1-bit speculative prefetch tracking (48 KiB each).
     static constexpr size_t kUnitBitWords = (kTotalUnits + 63u) / 64u;
     std::atomic<uint64_t> incompressible_bits_[kUnitBitWords]{};
     std::atomic<uint64_t> tex_cold_bits_[kUnitBitWords]{};
     std::atomic<uint64_t> clean_ro_bits_[kUnitBitWords]{};
+    std::atomic<uint64_t> prefetched_bits_[kUnitBitWords]{};
 
     struct CleanRoMeta {
         uint64_t tag_off = 0; // high 8 bits = (fd_slot + 1), 0 = none; low 56 bits = byte offset
@@ -407,6 +456,31 @@ private:
         if (v) clean_ro_bits_[u >> 6].fetch_or(mask, std::memory_order_relaxed);
         else clean_ro_bits_[u >> 6].fetch_and(~mask, std::memory_order_relaxed);
     }
+    bool ClearUnitPrefetched(size_t u) {
+        if (u >= kTotalUnits) return false;
+        const uint64_t mask = 1ull << (u & 63u);
+        if ((prefetched_bits_[u >> 6].load(std::memory_order_relaxed) & mask) == 0ull) return false;
+        return (prefetched_bits_[u >> 6].fetch_and(~mask, std::memory_order_relaxed) & mask) != 0ull;
+    }
+    void SetUnitPrefetched(size_t u) {
+        if (u >= kTotalUnits) return;
+        prefetched_bits_[u >> 6].fetch_or(1ull << (u & 63u), std::memory_order_relaxed);
+    }
+    void RecordPrefetchConsumed(size_t u) {
+        if (ClearUnitPrefetched(u)) residency_.prefetch_useful.fetch_add(1u, std::memory_order_relaxed);
+    }
+    void RecordPrefetchWasted(size_t u) {
+        if (ClearUnitPrefetched(u)) residency_.prefetch_wasted.fetch_add(1u, std::memory_order_relaxed);
+    }
+    size_t StockCount() const {
+        const uint64_t head = stock_head_.load(std::memory_order_acquire);
+        const uint64_t tail = stock_tail_.load(std::memory_order_acquire);
+        return (tail > head) ? static_cast<size_t>(tail - head) : 0u;
+    }
+    bool IsPrefetchThrottled(uint8_t priority) const;
+    bool PrefetchSingleUnit(size_t u, uint64_t req_epoch);
+    void PushSignalSafeStrideHint(size_t first_unit, uint8_t unit_count);
+    void DrainStrideRingLocked();
     void SyncMemoryAccount() const;
 
     // Pre-allocated slab table for zstd-1 + SSD-swap packed cold units (never resized; safe in SIGSEGV).
@@ -467,12 +541,16 @@ private:
     uint16_t TryReuseSwap(size_t u, const uint8_t* src);
     void NoteStorageLatency(uint64_t end_ns, uint64_t duration_ns);
     static constexpr uint64_t kSpeculativeWriteLimit = (6144ull << 20) / kUnitSize;
-    bool BackgroundWriteAllowed(uint64_t now_ns, uint64_t free_bytes, bool transition) const;
+    bool BackgroundWriteAllowed(uint64_t now_ns, uint64_t free_bytes,
+                                bool transition, bool gameplay = false) const;
     struct ResidencyCounters {
         std::atomic<uint64_t> faults{}, fault_ns{}, max_fault_ns{}, lock_ns{}, alloc_ns{}, map_ns{}, unpack_ns{};
         std::atomic<uint64_t> pins{}, pin_ns{}, overwritten{}, lazy_ns{}, lazy_lock_ns{}, lazy_unpack_ns{};
         std::atomic<uint64_t> reads{}, read_ns{}, max_read_ns{}, lazy_reads{}, lazy_read_ns{}, errors{};
         std::atomic<uint64_t> coalesced{}, hits{}, prefetched{}, prefetch_hits{}, prefetch_ns{};
+        std::atomic<uint64_t> prefetch_warmed{}, prefetch_useful{}, prefetch_wasted{};
+        std::atomic<uint64_t> prefetch_enqueued{}, prefetch_coalesced{}, prefetch_cancelled{};
+        std::atomic<uint64_t> prefetch_preempted{}, prefetch_throttled{};
         std::atomic<uint64_t> shortages{}, emergency_packed{}, emergency_spills{}, released{}, partial_remap_failures{};
         std::atomic<uint64_t> writes{}, write_ns{}, max_write_ns{}, cancelled{}, refaults{}, compact_ns{};
         std::atomic<uint64_t> reused_blocks{}, image_spills{}, storage_backoffs{}, gathered{};
@@ -500,7 +578,8 @@ private:
     // Lock-free single-producer / multi-consumer stock ring of pre-zeroed 64 KiB phys offsets
     struct StockSlot {
         std::atomic<uint64_t> seq{0};
-        int64_t phys = -1;
+        // A range consumer can inspect an offset before winning the head CAS.
+        std::atomic<int64_t> phys{-1};
     };
     StockSlot stock_ring_[kStockCapacity]{};
     std::atomic<uint64_t> stock_head_{0};
@@ -550,7 +629,7 @@ private:
                                    const LazyRangeSnap* ranges, size_t range_cnt,
                                    uint32_t cur_now_sec, uint64_t dm_free_bytes,
                                    size_t max_slabs, size_t max_units, bool pace_sleep,
-                                   bool allow_flex_rotate = false);
+                                   bool allow_flex_rotate = false, bool gameplay = false);
     bool FindLazyRangeForVa(uint64_t gva, size_t len, LazyRangeSnap* out) const;
     bool FindLazyRangeForUnit(size_t u, LazyRangeSnap* out) const;
 
@@ -568,8 +647,45 @@ private:
     std::atomic<uint32_t> packer_parking_{0};
     std::atomic<uint32_t> emergency_reclaim_waiters_{0};
     std::atomic<uint32_t> external_dm_waiters_{0};
+    std::atomic<uint32_t> fault_active_{0};
+    std::atomic<bool> gameplay_cold_active_{false};
+    std::atomic<bool> steady_rendering_{false};
+    std::atomic<bool> prefetch_enabled_{true};
+
+    struct PrefetchRequest {
+        size_t unit_begin = 0;
+        uint16_t unit_count = 0;
+        uint8_t priority = 2u; // 0 = demand-ahead, 1 = resource-plan, 2 = stride
+        uint8_t flags = 0u;
+        uint64_t epoch = 0ull;
+    };
+    pthread_mutex_t prefetch_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t prefetch_cv_ = PTHREAD_COND_INITIALIZER;
+    PrefetchRequest prefetch_q_[kPrefetchQueueCap]{};
+    size_t prefetch_q_count_ = 0;
+    std::atomic<uint64_t> prefetch_epoch_{1};
+    std::atomic<uint64_t> prefetch_inflight_bits_[4]{};
+    static constexpr size_t kStrideRingCap = 16u;
+    std::atomic<uint64_t> stride_ring_[kStrideRingCap]{};
+    std::atomic<uint32_t> stride_ring_write_{0};
+    std::atomic<uint32_t> stride_ring_pending_{0};
+    std::atomic<size_t> last_fault_unit_{SIZE_MAX};
+    std::atomic<uint32_t> stride_streak_{0};
+
     pthread_mutex_t park_io_mtx_ = PTHREAD_MUTEX_INITIALIZER;
     uint64_t launch_ns_ = 0;
+
+#ifndef MARIACHII_PUBLIC_BUILD
+    struct SimDmBallastChunk {
+        int64_t phys = -1;
+        size_t bytes = 0;
+    };
+    static constexpr size_t kMaxSimDmBallastChunks = 512u;
+    pthread_mutex_t sim_dm_ballast_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    SimDmBallastChunk sim_dm_ballast_chunks_[kMaxSimDmBallastChunks]{};
+    size_t sim_dm_ballast_count_ = 0u;
+    std::atomic<uint64_t> sim_dm_ballast_bytes_{0ull};
+#endif
 
     bool initialized_ = false;
 };

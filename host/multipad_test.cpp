@@ -490,8 +490,9 @@ int RunLocalContentSelfTest() {
     uint32_t sm = 0;
     std::memcpy(ram.data() + 0x2000, "sm:", 4);
     bool ok = ipc->ConnectToNamedPort(&sm, 0x2000) == 0 && sm != 0;
-    auto request = [&](uint32_t handle, uint32_t object, uint32_t cmd, uint32_t result) {
-        const uint32_t args[] = {0, 1};
+    auto request = [&](uint32_t handle, uint32_t object, uint32_t cmd, uint32_t result,
+                       uint32_t offset = 0) {
+        const uint32_t args[] = {offset, 1};
         if (object) BuildDomainReq(tls, object, cmd, args, 2);
         else BuildCmifReq(tls, cmd, args, 2);
         if (ipc->SendSyncRequest(handle, tls_va) || ReadSfcoWord(tls, 2) != result) {
@@ -516,6 +517,10 @@ int RunLocalContentSelfTest() {
             request(manager, root, cmd, 0);
             ok &= ReadSfcoWord(tls, 4) == 0 && !ReadCopyHandle(tls);
         }
+        request(manager, root, 3u, 0x280u, 1u);
+        ipc->SetProgramId(0x0100000000020001ull);
+        request(manager, root, 5u, 0);
+        ok &= ReadSfcoWord(tls, 4) == 0x21000u && ReadSfcoWord(tls, 5) == 0x01000000u;
         request(manager, root, 50u, 0);
         ok &= !ReadCopyHandle(tls) && !ReadMoveHandle(tls);
         for (uint32_t cmd : {7u, 11u, 12u, 110u, 999u}) request(manager, root, cmd, unsupported);

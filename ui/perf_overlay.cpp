@@ -1,6 +1,9 @@
 #include "ui/perf_overlay.h"
 #include "ui/creator.h"
 #include "platform/ps5/log.h"
+#ifndef MARIACHII_PUBLIC_BUILD
+#include "platform/hot_config.h"
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -137,6 +140,41 @@ void PerfOverlay::Render(VkCommandBuffer cb, VkImageView target_view,
     if (m == OverlayMode::Compact) { pw = fg_active ? 470.0f : 372.0f; ph = fg_active ? 92.0f : 86.0f; }
     else if (m == OverlayMode::Full) { pw = 468.0f; ph = fg_active ? 308.0f : 274.0f; }
 
+#ifndef MARIACHII_PUBLIC_BUILD
+    const uint32_t sim_dm_cfg = HOT_PARAM(sim_dm_ballast_mib);
+    const uint32_t sim_gpu_cfg = HOT_PARAM(sim_gpu_scale_pct);
+    const bool sim_fat_active = (sim_dm_cfg > 0u) || (sim_gpu_cfg > 100u);
+    const auto sim_tel = ::mariachii::hot::GlobalHotConfig().TelemetrySnapshot();
+    const uint32_t sim_dm_act = sim_tel.sim_dm_ballast_actual_mib;
+    const Color hw_fill = sim_fat_active ? Color::Hex(0xFF8A2B, 0.28f) : Color::Hex(0x4DABF7, 0.18f);
+    const Color hw_border = sim_fat_active ? Color::Hex(0xFFC83D, 0.85f) : Color::Hex(0x4DABF7, 0.58f);
+    const Color hw_text = sim_fat_active ? Color::Hex(0xFFE066) : Color::Hex(0x8CE9FF);
+    const char* hw_short = sim_fat_active ? "PS5 FAT/SLIM" : "PS5 PRO";
+    char hw_full[48];
+    if (!sim_fat_active) {
+        std::snprintf(hw_full, sizeof(hw_full), "PS5 PRO");
+    } else if (sim_dm_act > 0u && sim_gpu_cfg > 100u) {
+        if ((sim_dm_act % 1024u) == 0u) {
+            std::snprintf(hw_full, sizeof(hw_full), "PS5 FAT/SLIM -%uG %u%%", sim_dm_act / 1024u, sim_gpu_cfg);
+        } else {
+            std::snprintf(hw_full, sizeof(hw_full), "PS5 FAT/SLIM -%.1fG %u%%",
+                          static_cast<float>(sim_dm_act) / 1024.0f, sim_gpu_cfg);
+        }
+    } else if (sim_dm_act > 0u) {
+        std::snprintf(hw_full, sizeof(hw_full), "PS5 FAT/SLIM -%uM", sim_dm_act);
+    } else if (sim_gpu_cfg > 100u) {
+        std::snprintf(hw_full, sizeof(hw_full), "PS5 FAT/SLIM %u%%", sim_gpu_cfg);
+    } else {
+        std::snprintf(hw_full, sizeof(hw_full), "PS5 FAT/SLIM");
+    }
+    const float hw_short_w = sim_fat_active ? 124.0f : 90.0f;
+    if (m == OverlayMode::Minimal) {
+        pw += hw_short_w + 14.0f;
+    } else if (m == OverlayMode::Compact) {
+        pw = fg_active ? (470.0f + (sim_fat_active ? 68.0f : 38.0f)) : 418.0f;
+    }
+#endif
+
     constexpr float kMargin = 28.0f;
     float px = kMargin;
     float py = kMargin;
@@ -158,6 +196,16 @@ void PerfOverlay::Render(VkCommandBuffer cb, VkImageView target_view,
         const float ty = by + (bh - font_px) * 0.5f - 1.0f;
         renderer_->DrawText(bx + bw * 0.5f, ty, fg_name, font_px, fg_text, true, TextAlign::Center);
     };
+#ifndef MARIACHII_PUBLIC_BUILD
+    auto draw_hw_badge = [&](float bx, float by, float bw, float bh, const char* label, float max_font_px) {
+        renderer_->DrawRect(bx, by, bw, bh, 7.0f, hw_fill, hw_border, 1.2f);
+        const float room = std::max(1.0f, bw - 12.0f);
+        const float tw = std::max(1.0f, renderer_->MeasureText(label, max_font_px, true));
+        const float font_px = max_font_px * std::min(1.0f, room / tw);
+        const float ty = by + (bh - font_px) * 0.5f - 1.0f;
+        renderer_->DrawText(bx + bw * 0.5f, ty, label, font_px, hw_text, true, TextAlign::Center);
+    };
+#endif
 
     char buf[128];
     if (m == OverlayMode::Minimal) {
@@ -165,22 +213,43 @@ void PerfOverlay::Render(VkCommandBuffer cb, VkImageView target_view,
         renderer_->DrawRect(px + 16.0f, py + 21.0f, 12.0f, 12.0f, 6.0f, fps_col);
         if (fg_active) {
             std::snprintf(buf, sizeof(buf), "%.0f -> %.0f FPS", base_fps, gen_fps);
+#ifndef MARIACHII_PUBLIC_BUILD
+            const float hw_x = px + pw - 14.0f - hw_short_w;
+            const float fg_x = hw_x - 8.0f - 108.0f;
+            const float room = fg_x - (px + 44.0f);
+            const float sz = 23.0f * std::min(1.0f, room / std::max(1.0f, renderer_->MeasureText(buf, 23.0f, true)));
+            renderer_->DrawText(px + 36.0f, py + 13.0f, buf, sz, fps_col, true);
+            draw_fg_badge(fg_x, py + 12.0f, 108.0f, 30.0f, 15.0f);
+            draw_hw_badge(hw_x, py + 12.0f, hw_short_w, 30.0f, hw_short, 14.0f);
+#else
             const float room = pw - 166.0f;
             const float sz = 23.0f * std::min(1.0f, room / std::max(1.0f, renderer_->MeasureText(buf, 23.0f, true)));
             renderer_->DrawText(px + 36.0f, py + 13.0f, buf, sz, fps_col, true);
             draw_fg_badge(px + pw - 122.0f, py + 12.0f, 108.0f, 30.0f, 15.0f);
+#endif
         } else {
             std::snprintf(buf, sizeof(buf), "%.1f", fps);
             renderer_->DrawText(px + 38.0f, py + 9.0f, buf, 30.0f, fps_col, true);
             renderer_->DrawText(px + 118.0f, py + 15.0f, "FPS", 18.0f, text_sub, true);
+#ifndef MARIACHII_PUBLIC_BUILD
+            draw_hw_badge(px + pw - 14.0f - hw_short_w, py + 12.0f, hw_short_w, 28.0f, hw_short, 14.0f);
+#endif
         }
     } else if (m == OverlayMode::Compact) {
         renderer_->DrawRect(px + 16.0f, py + 19.0f, 10.0f, 10.0f, 5.0f, fps_col);
         if (fg_active) {
             std::snprintf(buf, sizeof(buf), "Base %.0f -> %.0f FPS", base_fps, gen_fps);
+#ifndef MARIACHII_PUBLIC_BUILD
+            const float hw_x = px + pw - 114.0f - hw_short_w;
+            const float room = std::max(40.0f, hw_x - (px + 42.0f));
+            const float sz = 22.5f * std::min(1.0f, room / std::max(1.0f, renderer_->MeasureText(buf, 22.5f, true)));
+            renderer_->DrawText(px + 34.0f, py + 11.0f, buf, sz, fps_col, true);
+            draw_hw_badge(hw_x, py + 12.0f, hw_short_w, 26.0f, hw_short, 13.5f);
+#else
             const float room = pw - 150.0f;
             const float sz = 22.5f * std::min(1.0f, room / std::max(1.0f, renderer_->MeasureText(buf, 22.5f, true)));
             renderer_->DrawText(px + 34.0f, py + 11.0f, buf, sz, fps_col, true);
+#endif
             std::snprintf(buf, sizeof(buf), "%.2f ms", ema_dt_ms_);
             renderer_->DrawText(px + pw - 16.0f, py + 13.0f, buf, 20.0f, text_hi, true, TextAlign::Right);
 
@@ -193,6 +262,9 @@ void PerfOverlay::Render(VkCommandBuffer cb, VkImageView target_view,
         } else {
             std::snprintf(buf, sizeof(buf), "%.1f FPS", fps);
             renderer_->DrawText(px + 34.0f, py + 10.0f, buf, 25.0f, fps_col, true);
+#ifndef MARIACHII_PUBLIC_BUILD
+            draw_hw_badge(px + 158.0f, py + 12.0f, hw_short_w, 26.0f, hw_short, 13.5f);
+#endif
             std::snprintf(buf, sizeof(buf), "%.2f ms", ema_dt_ms_);
             renderer_->DrawText(px + pw - 18.0f, py + 12.0f, buf, 22.0f, text_hi, true, TextAlign::Right);
             std::snprintf(buf, sizeof(buf), "CPU %.1fms  |  GPU %.1fms  |  %u draws",
@@ -207,10 +279,18 @@ void PerfOverlay::Render(VkCommandBuffer cb, VkImageView target_view,
             const float w_num = renderer_->MeasureText(buf, 26.0f, true);
             renderer_->DrawText(px + 34.0f, py + 11.0f, buf, 26.0f, fps_col, true);
             renderer_->DrawText(px + 41.0f + w_num, py + 17.0f, "FPS", 16.0f, text_sub, true);
+#ifndef MARIACHII_PUBLIC_BUILD
+            const float bw = sim_fat_active ? 114.0f : 86.0f;
+            draw_hw_badge(px + pw - 114.0f - bw, py + 13.0f, bw, 26.0f, hw_short, 13.5f);
+#endif
         } else {
             std::snprintf(buf, sizeof(buf), "%.1f", fps);
             renderer_->DrawText(px + 34.0f, py + 9.0f, buf, 30.0f, fps_col, true);
             renderer_->DrawText(px + 108.0f, py + 16.0f, "FPS", 17.0f, text_sub, true);
+#ifndef MARIACHII_PUBLIC_BUILD
+            const float bw = sim_fat_active ? 190.0f : 94.0f;
+            draw_hw_badge(px + 154.0f, py + 13.0f, bw, 26.0f, hw_full, 14.0f);
+#endif
         }
 
         std::snprintf(buf, sizeof(buf), "%.2f ms", ema_dt_ms_);

@@ -3,6 +3,7 @@
 #include "platform/ps5/log.h"
 #include "platform/shader_reserve.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -235,7 +236,9 @@ bool PipelineCache::Init(gpu::VkContext* ctx, VkPipelineLayout pipe_layout, VkFo
         }
 #endif
     }
-    return ctx_ != nullptr && pipe_layout_ != VK_NULL_HANDLE;
+    const bool ok = ctx_ != nullptr && pipe_layout_ != VK_NULL_HANDLE;
+    if (ok) PrewarmSpirvDiskCache(program_id);
+    return ok;
 }
 
 // Issued once, after all compiler and recording threads have stopped. Even
@@ -591,6 +594,9 @@ const CompiledPipeline* PipelineCache::PublishCompiledPipeline(CompiledPipeline&
     if (out_is_new) *out_is_new = true;
     const uint32_t pid = static_cast<uint32_t>(entries_.size() + 1);
     cp.pipeline_id = pid;
+    cp.vs_gpu_va = vs_gpu_va;
+    cp.gs_gpu_va = gs_gpu_va;
+    cp.fs_gpu_va = fs_gpu_va;
     if (cp.ptr_list_fill.valid) {
         has_ptr_list_fill_ = true;
         platform::Log("pipe_cache: IR pointer-list scatter-fill id=%u vs=0x%llx cb%u[0x%x] stride=%u words=%u [%u %u %u %u %u]",
@@ -1502,6 +1508,7 @@ const CompiledPipeline* PipelineCache::GetOrCompileSwitch2Compute(uint64_t cs_gp
     }
     const uint32_t pid = static_cast<uint32_t>(entries_.size() + 1);
     cp.pipeline_id = pid;
+    cp.cs_gpu_va = cs_gpu_va;
     const double aco_us = cp.radv_aco_us;
     entries_.push_back(std::move(cp));
     platform::Log("pipe_cache: RADV ACO COMPUTE PASS id=%u cs=0x%llx wg=(%u,%u,%u) | cs=%zuB bindings=%zu dsize=%zuB aco=%.2f ms",
@@ -1547,6 +1554,7 @@ const CompiledPipeline* PipelineCache::ReflectAndEnqueueSwitch2Compute(uint64_t 
     CompiledPipeline cp{};
     cp.key = key;
     cp.pipeline_id = pid;
+    cp.cs_gpu_va = cs_gpu_va;
     cp.is_compute = true;
     cp.uses_hmma = cs_out.uses_hmma;
     cp.vs_spirv_bytes = cs_out.spirv.size() * 4;
@@ -2325,6 +2333,38 @@ void PipelineCache::CommitPendingAco(PendingAcoJob&& job, CompiledPipeline&& bui
 const CompiledPipeline* PipelineCache::FindById(uint32_t pipeline_id) const {
     if (pipeline_id == 0 || pipeline_id > entries_.size()) return nullptr;
     return &entries_[pipeline_id - 1];
+}
+
+uint32_t PipelineCache::InvalidateShaderByVa(uint64_t gpu_va) {
+    if (gpu_va == 0ull) return 0u;
+    const bool all = (gpu_va == UINT64_MAX);
+    uint32_t evicted = 0u;
+    for (auto& e : entries_) {
+        const bool match = all || (e.vs_gpu_va == gpu_va) || (e.gs_gpu_va == gpu_va) ||
+                           (e.fs_gpu_va == gpu_va) || (e.cs_gpu_va == gpu_va);
+        if (!match) continue;
+        if (e.key == 0ull && e.pipeline == VK_NULL_HANDLE &&
+            e.mesh_cs_pipeline == VK_NULL_HANDLE && e.task_cs_pipeline == VK_NULL_HANDLE &&
+            e.dist_cs_pipeline == VK_NULL_HANDLE) {
+            continue;
+        }
+        DestroyCompiledPipeline(e);
+        e.key = 0ull;
+        e.vs_gpu_va = 0ull;
+        e.gs_gpu_va = 0ull;
+        e.fs_gpu_va = 0ull;
+        e.cs_gpu_va = 0ull;
+        ++evicted;
+    }
+    if (!pending_aco_.empty()) {
+        pending_aco_.erase(
+            std::remove_if(pending_aco_.begin(), pending_aco_.end(), [&](const PendingAcoJob& j) {
+                return all || (j.vs_gpu_va == gpu_va) || (j.gs_gpu_va == gpu_va) ||
+                       (j.fs_gpu_va == gpu_va);
+            }),
+            pending_aco_.end());
+    }
+    return evicted;
 }
 
 namespace {

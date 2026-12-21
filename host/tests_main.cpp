@@ -10,6 +10,7 @@
 #include "cpu/cpu_state.h"
 #include "cpu/jit_memory.h"
 #include "gpu/arena_allocator.h"
+#include "gpu/attachment.hpp"
 #include "gpu/debug_server.h"
 #include "gpu/framegen/adaptive_scheduler.h"
 #include "gpu/framegen/dxbc_to_spirv.h"
@@ -28,7 +29,9 @@
 #include "gpu/mme64.h"
 #include "gpu/mme64_jit.h"
 #include "gpu/image_registry.h"
+#include "gpu/pending_views.h"
 #include "gpu/parallel_recorder_internal.h"
+#include "gpu/sync_classifier.h"
 #include "gpu/tegra_regs.h"
 #include "gpu/tegra_swizzle.h"
 #include "gpu/test_shaders.h"
@@ -42,6 +45,7 @@
 #include "platform/shader_reserve.h"
 #include "shader/lichii_sass_bridge.h"
 #include "shader/pending_records.h"
+#include "shader/spirv_prewarm.h"
 #include "shader/spirv_builder.h"
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
@@ -49,6 +53,7 @@
 #pragma GCC diagnostic pop
 #include "ui/config.h"
 #include "video/nx2_vdec.h"
+#include "platform/ps5/log.h"
 
 #include <spirv-tools/libspirv.hpp>
 #include <sys/mman.h>
@@ -78,6 +83,86 @@ int g_failures = 0;
             ++g_failures;                                                                   \
         }                                                                                   \
     } while (0)
+
+void TestTranslationPlan() {
+    using Plan = cpu::TranslationPlan;
+    constexpr size_t base = 0x08000000, bytes = 64u << 10, entries = 1024;
+    char directory[] = "/tmp/mariachii-jit-XXXXXX";
+    if (!mkdtemp(directory)) { CHECK(false, "temporary directory for translation plan"); return; }
+    const std::string file = std::string(directory) + "/plan.idx";
+    auto* mem = static_cast<uint8_t*>(mmap(nullptr, base + bytes, PROT_READ | PROT_WRITE,
+                                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    if (mem == MAP_FAILED) { CHECK(false, "map translation plan test text"); rmdir(directory); return; }
+    auto* code = reinterpret_cast<uint32_t*>(mem + base);
+    for (size_t i = 0; i < entries; ++i) {
+        code[i * 2] = 0xd2800000u | (static_cast<uint32_t>(i) << 5); // MOVZ X0, #i
+        code[i * 2 + 1] = 0xd4000001u; // SVC #0
+    }
+    const Plan::Text text{base, bytes};
+    platform::UpdateCachedDmStats(8ull << 30, 4ull << 30, 3ull << 30);
+    {
+        cpu::A64Jit jit;
+        CHECK(jit.Init(mem, 8u << 20), "initialize cold translator");
+        CHECK(jit.StartTranslationPlan(&text, 1, file.c_str()) && !jit.Warming(), "new plan records demand");
+        for (size_t i = 0; i < entries; ++i)
+            CHECK(jit.GetOrCompile(base + 8*i) != nullptr, "cold translation");
+        CHECK(jit.SaveTranslationPlan(), "save measured execution order");
+    }
+    {
+        Plan p;
+        CHECK(p.Init(mem, base, 256u << 20, &text, 1) && p.Load(file.c_str()), "load validated offsets");
+        CHECK(p.Size() == entries && p.Pc(1) == base + 8, "retains only observed entry points");
+        CHECK(!p.Eligible(base - 4) && !p.Eligible(base + 1) &&
+              p.Eligible(base + bytes - Plan::kDecodeBytes) &&
+              !p.Eligible(base + bytes - Plan::kDecodeBytes + 4), "bounded instruction window");
+        p.Note(base);
+        CHECK(!p.Save(file.c_str()), "a short session preserves the longer plan");
+    }
+    {
+        cpu::A64Jit jit;
+        CHECK(jit.Init(mem, 8u << 20) && jit.StartTranslationPlan(&text, 1, file.c_str()), "start warm translator");
+        for (unsigned i = 0; i < 1000 && jit.Warming(); ++i) usleep(1000);
+        jit.StopWarmup();
+        CHECK(jit.GetStats().compiles == entries, "all observed blocks rebuilt from guest text");
+        cpu::CpuState s{};
+        jit.InitState(s, 0, base + 8*99, base + bytes);
+        CHECK(jit.RunUntilHalt(s) == cpu::HaltReason::Svc && s.x[0] == 99 &&
+              jit.GetStats().compiles == entries, "prebuilt block executes without another compile");
+        (void)jit.InvalidateCache(0);
+        CHECK(!jit.SaveTranslationPlan(), "invalidated epoch cannot replace saved hints");
+    }
+    {
+        cpu::A64Jit jit;
+        CHECK(jit.Init(mem, 8u << 20) && jit.StartTranslationPlan(&text, 1, file.c_str()), "concurrent warmup");
+        for (size_t i = entries; i > 0; --i)
+            CHECK(jit.GetOrCompile(base + 8*(i - 1)) != nullptr, "foreground overtakes warmup");
+        jit.StopWarmup();
+        CHECK(jit.GetStats().compiles == entries, "exactly one publication per PC");
+    }
+    code[0] ^= 32u;
+    {
+        cpu::A64Jit jit;
+        CHECK(jit.Init(mem, 8u << 20) && jit.StartTranslationPlan(&text, 1, file.c_str()) &&
+              !jit.Warming() && !jit.GetStats().compiles, "changed executable invalidates plan");
+        cpu::CpuState s{};
+        jit.InitState(s, 0, base, base + bytes);
+        CHECK(jit.RunUntilHalt(s) == cpu::HaltReason::Svc && s.x[0] == 1, "changed code executes");
+    }
+    code[0] ^= 32u;
+    {
+        Plan p;
+        CHECK(p.Init(mem, base, 256u << 20, &text, 1), "initialize corrupt-file checks");
+        if (FILE* f = std::fopen(file.c_str(), "ab")) {
+            std::fputc(1, f);
+            std::fclose(f);
+        }
+        CHECK(!p.Load(file.c_str()) && !p.Size(), "reject appended records");
+        CHECK(!truncate(file.c_str(), 16) && !p.Load(file.c_str()) && !p.Size(), "reject truncated header");
+    }
+    std::remove(file.c_str());
+    rmdir(directory);
+    munmap(mem, base + bytes);
+}
 
 void TestGeometryPlan() {
     auto g = std::make_unique<gpu::GeometryPlan>();
@@ -1358,6 +1443,69 @@ void TestImageRegistryAndGob() {
     std::printf("[TEST] ImageRegistry + Tegra GOB Layout\n");
     using namespace mariachii::gpu;
 
+    {
+        constexpr auto fresh = VK_IMAGE_LAYOUT_UNDEFINED;
+        ColorFirstUse use{4};
+        use.Sample(8, fresh);
+        use.Sample(4, fresh);
+        CHECK(!use.NeedsInitialLoad(fresh), "ordinary writes and self-feedback have separate load paths");
+        use.Sample(3, fresh);
+        use.Sample(9, fresh);
+        CHECK(use.NeedsInitialLoad(fresh), "an early history read survives later samples");
+        CHECK(!use.NeedsInitialLoad(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL), "preserve a later upload");
+        use = {};
+        use.Sample(0, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        CHECK(!use.NeedsInitialLoad(fresh), "preserve defined previous frames");
+        use.Sample(0, fresh);
+        CHECK(use.NeedsInitialLoad(fresh), "a sampled target without a producer needs defined contents");
+    }
+
+    {
+        const auto a = feedback_slice(1280, 720, 1, 3, false, 640, 360);
+        CHECK(a.srcSubresource.mipLevel == 1 && a.srcSubresource.baseArrayLayer == 3 &&
+              a.srcOffset.z == 0 && a.dstSubresource.baseArrayLayer == 0 &&
+              a.dstSubresource.mipLevel == 0 && a.extent.width == 640 && a.extent.height == 360 &&
+              a.extent.depth == 1, "mip feedback must copy the attached array layer into a flat scratch");
+        const auto b = feedback_slice(33, 3, 2, 3, true, 32, 8);
+        CHECK(b.srcSubresource.baseArrayLayer == 0 && b.srcSubresource.layerCount == 1 &&
+              b.srcOffset.z == 3 && b.dstOffset.z == 0 && b.extent.width == 8 &&
+              b.extent.height == 1 && b.extent.depth == 1, "3D feedback must select one Z slice");
+        const auto c = feedback_slice(800, 608, 0, 0, false, 800, 600);
+        CHECK(c.srcSubresource.mipLevel == 0 && c.srcOffset.z == 0 && c.extent.width == 800 &&
+              c.extent.height == 600, "2D feedback must fit the scratch even with padded source rows");
+    }
+
+    // A failed draw discards its outstanding requests without poisoning the
+    // following draw or writing an invalid lane into a shared bind-set cache.
+    {
+        PendingViews<3> pending;
+        PendingView a{};
+        a.draw = 7;
+        CHECK(!pending.Append(a), "a null image cannot own a pending view");
+        a.owner = (VkImage)(uintptr_t)0x10;
+        a.match.matched = true;
+        a.binding = 3;
+        CHECK(pending.Append(a), "missing first view");
+        a.binding = 6;
+        CHECK(pending.Append(a), "missing second view");
+        const auto mark = pending.Size();
+        a.draw = 8;
+        CHECK(pending.Append(a) && !pending.Append(a), "bounded view fallback");
+        pending.CancelDraw(mark);
+        a.draw = 9;
+        a.array = true;
+        CHECK(pending.Append(a), "rollback did not free the cancelled draw");
+        unsigned calls = 0;
+        CHECK(!pending.FinishDraw(7, [&](const PendingView& v) {
+            ++calls;
+            return v.binding != 3;
+        }) && calls == 1, "a failed view must discard the remainder of that draw");
+        CHECK(pending.FinishDraw(9, [](const PendingView& v) { return v.array && v.binding == 6; }),
+              "the next draw lost its binding");
+        pending.Reset();
+        CHECK(!pending.FinishDraw(9, [](const PendingView&) { return true; }), "stale view after reset");
+    }
+
     // 1. Format byte-per-pixel table
     CHECK(SurfaceFormatBpp(VK_FORMAT_R8_UNORM) == 1u, "R8 bpp != 1");
     CHECK(SurfaceFormatBpp(VK_FORMAT_R8G8_UNORM) == 2u, "R8G8 bpp != 2");
@@ -1866,6 +2014,68 @@ void TestUnifiedMemoryAndGovernor() {
     std::printf("  PASS (Unified memory ledger, slabs, sparse reclaim, stall watchdog & governor SPIR-V verified)\n");
 }
 
+static void TestShaderPrewarm() {
+    using Cache = shader::SpirvPrewarm;
+    char directory[] = "/tmp/mariachii-prewarm-XXXXXX";
+    if (!mkdtemp(directory)) { CHECK(false, "temporary directory for prewarm"); return; }
+    const auto file = std::string(directory) + "/order.idx";
+    constexpr Cache::Location a{24, 16, 101}, b{64, 16, 102}, c{128, 16, 103};
+    auto plan = std::make_unique<Cache>();
+    for (auto loc : {a, b, c, b, a}) plan->Remember(loc);
+    CHECK(plan->Observed() == 3 && plan->Save(file.c_str()), "deduplicated shader offsets");
+    auto load = [&] {
+        auto p = std::make_unique<Cache>();
+        CHECK(p->Load(file.c_str()), "load shader access order");
+        for (auto loc : {a, b, c}) p->Validate(loc, 132);
+        return p;
+    };
+    auto loaded = load();
+    size_t reads = 0;
+    auto read = [&](Cache::Location loc, std::vector<uint8_t>& out, size_t limit) {
+        ++reads;
+        if (loc.payload_bytes > limit) return false;
+        out.resize(loc.payload_bytes, static_cast<uint8_t>(loc.checksum));
+        return true;
+    };
+    loaded->Fill(read);
+    CHECK(reads == 2 && loaded->Prepared() == 2, "never read past committed end");
+    std::vector<uint8_t> bytes;
+    CHECK(!loaded->Take(c, bytes) && !loaded->Take({24, 16, 777}, bytes) &&
+          !loaded->Take({24, 15, 101}, bytes), "match complete record identity");
+    CHECK(loaded->Take(a, bytes) && bytes.size() == 16 && bytes[0] == 101 &&
+          !loaded->Take(a, bytes), "payload consumed exactly once");
+    loaded = load();
+    loaded->Fill(read, 16);
+    CHECK(loaded->Prepared() == 1 && !loaded->Take(b, bytes), "respect bounded cache budget");
+    loaded = load();
+    size_t waits = 0;
+    loaded->Follow(read, [&] {
+        ++waits;
+        return waits == 1 && loaded->Take(a, bytes) && bytes.size() == 16 && bytes[0] == 101;
+    }, 16);
+    CHECK(waits == 1 && loaded->Prepared() == 2 && loaded->Take(b, bytes) &&
+          bytes.size() == 16 && bytes[0] == 102, "reuse only released prefetch bytes");
+    loaded = load();
+    std::atomic<unsigned> stage{0};
+    std::thread worker([&] {
+        loaded->Fill([&](Cache::Location loc, std::vector<uint8_t>& out, size_t limit) {
+            stage.store(1);
+            while (stage.load() == 1) std::this_thread::yield();
+            return read(loc, out, limit);
+        });
+    });
+    while (!stage.load()) std::this_thread::yield();
+    CHECK(!loaded->Take(a, bytes), "foreground never waits for in-flight prefetch");
+    loaded->Stop();
+    stage.store(2);
+    worker.join();
+    CHECK(!loaded->Take(a, bytes) && !loaded->Prepared(), "no late publication after foreground miss");
+    CHECK(!truncate(file.c_str(), 19) && !std::make_unique<Cache>()->Load(file.c_str()),
+          "truncated offset list ignored");
+    unlink(file.c_str());
+    rmdir(directory);
+}
+
 static void TestPendingRecords() {
     shader::PendingRecords<7, 4> log;
     uint8_t input[28]{}, output[28]{};
@@ -1908,6 +2118,28 @@ static void TestStorageSpan() {
         uint64_t host_va[1]{1};
     };
     constexpr uint64_t base = 0x8000000000ull;
+    struct Move { uint64_t old_hva; uint32_t old_sz; uint64_t new_hva; uint32_t new_sz; };
+    std::vector<Move> moves{
+        {base + 4092, 12, base + 8192, 16},
+        {base + 8192, 16, base + 8192, 32},
+        {base + 8200, 24, base + 16384, 24}
+    };
+    for (unsigned pass = 0; pass != 2; ++pass) {
+        const gpu::StorageRelocations apply(moves);
+        for (uint64_t off = 0; off <= 0x400000; off += (off < 0x8000 ? 1 : 253)) {
+            uint64_t expected = base + off, actual = expected;
+            uint32_t sz = 4, got = sz;
+            for (const auto& m : moves) {
+                if (expected < m.old_hva || expected >= m.old_hva + m.old_sz) continue;
+                const uint64_t delta = expected - m.old_hva;
+                expected = m.new_hva + delta;
+                if (delta < m.new_sz) sz = std::max(sz, m.new_sz - static_cast<uint32_t>(delta));
+            }
+            apply(actual, got);
+            CHECK(actual == expected && sz == got, "ordered storage relocation across page boundaries");
+        }
+        moves.push_back({base, 0x300000, base + 0x800000, 0x1000});
+    }
     const std::vector<uint32_t> indices{99, 0, 1, 2, 3, 4, 5};
     std::vector<View> views{{base + 0x12000, 0x6000}, {base + 0xc000, 0x6000},
                             {base + 0x6000, 0x8000}, {base, 0x6000},
@@ -1921,6 +2153,45 @@ static void TestStorageSpan() {
     CHECK(!span.Expand(indices, views) && span.bytes == 0x10000, "untracked tail leaves plan unchanged");
     views[0] = {base - 4, 8};
     CHECK(!span.Expand(indices, views), "do not slide base past an owner");
+
+    struct Owner { uint64_t gva, end, prefix_max_end; uint32_t entry_idx; };
+    std::vector<Owner> owners;
+    auto isolated = [&](uint64_t start, uint32_t size, uint32_t id, uint32_t old_size) {
+        return gpu::StorageSpan{start, size}.IsolatedGrowthIndex(owners, id, old_size);
+    };
+    CHECK(isolated(base, 64, 1, 32) == owners.size(), "empty index");
+    owners = {{base - 80, base, base, 3}, {base - 24, base - 16, base, 4},
+              {base, base + 32, base + 32, 1}, {base + 64, base + 80, base + 80, 2}};
+    CHECK(isolated(base, 64, 1, 32) == 2, "adjacent owners permit growth");
+    CHECK(isolated(base, 65, 1, 32) == owners.size(), "tail overlaps following owner");
+    CHECK(isolated(base, 64, 1, 16) == owners.size(), "stale owner size");
+    CHECK(isolated(base, 64, 2, 32) == owners.size(), "wrong owner");
+    CHECK(isolated(base + 64, 4096, 2, 16) == 3, "last owner");
+    owners[1].prefix_max_end = owners[0].end = owners[0].prefix_max_end = base + 1;
+    CHECK(isolated(base, 64, 1, 32) == owners.size(), "earlier owner extends past predecessor");
+    // Compare with a full scan, including duplicate starts, gaps and nested ranges.
+    uint32_t seed = 7;
+    auto random_word = [&]() { return seed = seed * 1664525u + 1013904223u; };
+    for (unsigned trial = 0; trial < 1000; ++trial) {
+        owners.clear();
+        uint64_t start = base, prefix = 0;
+        for (uint32_t i = 0; i < 32; ++i) {
+            start += random_word() >> 25;
+            const uint64_t end = start + 1 + (random_word() >> 26);
+            prefix = std::max(prefix, end);
+            owners.push_back({start, end, prefix, i});
+        }
+        for (const auto& r : owners) {
+            const uint32_t size = static_cast<uint32_t>(r.end - r.gva);
+            const uint32_t next = size + 1 + (random_word() >> 26);
+            size_t expected = r.entry_idx;
+            for (const auto& other : owners) {
+                if (other.entry_idx != r.entry_idx && other.gva < r.gva + next && other.end > r.gva)
+                    expected = owners.size();
+            }
+            CHECK(isolated(r.gva, next, r.entry_idx, size) == expected, "isolated owner scan mismatch");
+        }
+    }
 }
 
 static void TestBatch07Invariants() {
@@ -2229,9 +2500,57 @@ void TestPhase3MemoryInvariants() {
         for (uint32_t i = 0; i < 64u; ++i) ctrl.OnFrameEnd(128u + i, 2u);
         CHECK(ctrl.stale_age == 720u, "heavy sustained reuploads cap backoff at 720f");
     }
+    {
+        using Cache = gpu::TextureCache;
+        constexpr uint64_t m = 1ull << 20;
+        CHECK(Cache::ReuseAge(150, 150) == 0 && Cache::ReuseAge(2100, 180) == 0 &&
+              Cache::ReuseAge(401, 1) == 900 && Cache::ReuseAge(681, 1) == 1360 &&
+              Cache::ReuseAge(1020, 1) == 1800, "only recent refaults get bounded protection");
+        gpu::CachedTexture e{};
+        e.last_frame = 50;
+        CHECK(!Cache::KeepReused(e, 400), "one-shot texture remains reclaimable");
+        e.reuse_age = Cache::ReuseAge(50, UINT32_MAX - 449u);
+        CHECK(Cache::KeepReused(e, 1050) && !Cache::KeepReused(e, 1051),
+              "reuse window expires across frame wrap");
+        e.sparse_idx = 0;
+        CHECK(!Cache::KeepReused(e, 400), "sparse residency stays independent");
+        auto eligible = [](bool playing, uint64_t free, uint64_t largest, uint64_t slack,
+                           uint64_t total, size_t slots) {
+            return Cache::AllowReuse(playing, free*m, largest*m, slack*m, total*m, 2750*m, slots);
+        };
+        CHECK(eligible(true, 1024, 512, 60, 1550, 1024) &&
+              !eligible(false, 1024, 512, 60, 1550, 1024) &&
+              !eligible(true, 895, 512, 60, 1550, 1024) &&
+              !eligible(true, 1024, 64, 60, 1550, 1024) &&
+              !eligible(true, 1024, 512, 161, 1550, 1024) &&
+              !eligible(true, 1024, 512, 60, 2750, 1024) &&
+              !eligible(true, 1024, 512, 60, 1550, 16384),
+              "load, pressure, fragmentation and slot limits take precedence");
+        CHECK(Cache::AllowReuse(true, 640*m, 256*m, 32*m, 1600*m, 2750*m, 1024, true) &&
+              !Cache::AllowReuse(true, 639*m, 256*m, 32*m, 1600*m, 2750*m, 1024, true) &&
+              !Cache::AllowReuse(true, 800*m, 191*m, 32*m, 1600*m, 2750*m, 1024, true) &&
+              !Cache::AllowReuse(true, 800*m, 256*m, 32*m, 2500*m, 2750*m, 1024, true) &&
+              !Cache::AllowReuse(true, 800*m, UINT64_MAX, 32*m, 1600*m, 2750*m, 1024, true),
+              "retention in the soft-pressure band needs verified spare capacity");
+        CHECK(Cache::CameraReturnAge(360, true, true, 704*m, 192*m, 1600*m, 2750*m) == 900 &&
+              Cache::CameraReturnAge(360, true, true, 703*m, 192*m, 1600*m, 2750*m) == 360 &&
+              Cache::CameraReturnAge(360, false, true, 900*m, 192*m, 1600*m, 2750*m) == 360 &&
+              Cache::CameraReturnAge(1100, true, true, 900*m, 192*m, 1600*m, 2750*m) == 1100,
+              "protect the initial return without extending pressure or shortening learned lifetimes");
+    }
 
     // 5. Tier-2 Lever 3: Quiesced-epoch A64Jit cold cache reclamation under 4 concurrent threads.
     {
+        constexpr uint64_t mib = 1ull << 20;
+        CHECK(!cpu::A64Jit::ShouldReclaimCode(1106 * mib, 284 * mib, false) &&
+              !cpu::A64Jit::ShouldReclaimCode(320 * mib, 448 * mib, false),
+              "retain hot code during gameplay with sufficient free memory");
+        CHECK(cpu::A64Jit::ShouldReclaimCode(319 * mib, 192 * mib, false) &&
+              !cpu::A64Jit::ShouldReclaimCode(319 * mib, 191 * mib, false),
+              "only reset a substantial cache under sustained pressure");
+        CHECK(cpu::A64Jit::ShouldReclaimCode(1106 * mib, 160 * mib, true) &&
+              !cpu::A64Jit::ShouldReclaimCode(8192 * mib, 160 * mib, true),
+              "preserve transition reclamation and ample-memory exemption");
         constexpr uint64_t kFlatVa = 0x08000000ull;
         constexpr size_t kMapSz = 4u << 20;
         void* raw = mmap(nullptr, kMapSz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -3314,12 +3633,95 @@ void TestAdaptiveFrameGen() {
     std::printf("  PASS\n");
 }
 
+void TestTruthfulSyncClassifier() {
+    std::printf("[TEST] Truthful sync_classifier (kProdCpuReadSsbo + 2-page mirror InputsConsumed)...\n");
+    constexpr uint64_t kPage1Va = 0x20000040ull;
+    constexpr uint64_t kPage2Va = 0x20001040ull;
+
+    gpu::CrossPageSemaphoreOrder order;
+
+    // 1. Completion with kProdCpuReadSsbo under sync_mode=1 must defer (DeferCpuReadSsbo).
+    gpu::SemClassifyInput in1{};
+    in1.cpu_va = kPage2Va;
+    in1.mirror_va = 0ull; // page-1 word is a direct word, so page-2 release does not mirror to page-1
+    in1.point = gpu::ReleasePoint::Completion;
+    in1.producer_mask = static_cast<uint8_t>(gpu::kProdGpuSsboWrite | gpu::kProdCpuReadSsbo);
+    in1.slot_has_any_ssbo_rb = true;
+    in1.slot_has_cpu_ssbo_rb = true;
+    in1.snapshot_ready = true;
+    in1.sync_mode = 1u;
+    const auto r1 = gpu::ClassifySemaphore(in1, order);
+    CHECK(r1.defer && r1.verdict == gpu::SyncVerdict::DeferCpuReadSsbo,
+          "Expected DeferCpuReadSsbo for Completion+kProdCpuReadSsbo (defer=%u verdict=%u)",
+          r1.defer ? 1u : 0u, static_cast<unsigned>(r1.verdict));
+
+    // 2. InputsConsumed on the opposite 2-page mirror (mirror_va != cpu_va) must NOT be falsely alias-blocked.
+    gpu::SemClassifyInput in2{};
+    in2.cpu_va = kPage1Va;
+    in2.mirror_va = kPage2Va;
+    in2.point = gpu::ReleasePoint::InputsConsumed;
+    in2.producer_mask = gpu::kProdGpuSsboWrite;
+    in2.slot_has_any_ssbo_rb = true;
+    in2.slot_has_cpu_ssbo_rb = true;
+    in2.snapshot_ready = true;
+    in2.sync_mode = 1u;
+    const auto r2 = gpu::ClassifySemaphore(in2, order);
+    CHECK(!r2.defer && r2.verdict == gpu::SyncVerdict::ReleaseInputConsumed,
+          "Expected ReleaseInputConsumed on opposite 2-page mirror (defer=%u verdict=%u)",
+          r2.defer ? 1u : 0u, static_cast<unsigned>(r2.verdict));
+
+    // 3. InputsConsumed on the SAME address as the earlier deferred release must STILL block (DeferAliasOrder).
+    gpu::SemClassifyInput in3{};
+    in3.cpu_va = kPage2Va;
+    in3.mirror_va = kPage1Va;
+    in3.point = gpu::ReleasePoint::InputsConsumed;
+    in3.producer_mask = gpu::kProdNone;
+    in3.slot_has_any_ssbo_rb = true;
+    in3.slot_has_cpu_ssbo_rb = true;
+    in3.snapshot_ready = true;
+    in3.sync_mode = 1u;
+    const auto r3 = gpu::ClassifySemaphore(in3, order);
+    CHECK(r3.defer && r3.verdict == gpu::SyncVerdict::DeferAliasOrder,
+          "Expected DeferAliasOrder for same-address InputsConsumed overlap (defer=%u verdict=%u)",
+          r3.defer ? 1u : 0u, static_cast<unsigned>(r3.verdict));
+
+    // 4. Completion with only passive kProdGpuSsboWrite (no kProdCpuReadSsbo, no DMA) releases at Snapshot.
+    gpu::SemClassifyInput in4{};
+    in4.cpu_va = 0x20002040ull;
+    in4.point = gpu::ReleasePoint::Completion;
+    in4.producer_mask = gpu::kProdGpuSsboWrite;
+    in4.slot_has_any_ssbo_rb = true;
+    in4.snapshot_ready = true;
+    in4.sync_mode = 1u;
+    const auto r4 = gpu::ClassifySemaphore(in4, order);
+    CHECK(!r4.defer && r4.verdict == gpu::SyncVerdict::ReleaseNoCpuReadback,
+          "Expected ReleaseNoCpuReadback for passive SSBO write (defer=%u verdict=%u)",
+          r4.defer ? 1u : 0u, static_cast<unsigned>(r4.verdict));
+
+    // 5. InputsConsumed with kProdDmaReadback on its own channel must still defer (DeferDma).
+    gpu::SemClassifyInput in5{};
+    in5.cpu_va = 0x20003040ull;
+    in5.point = gpu::ReleasePoint::InputsConsumed;
+    in5.producer_mask = gpu::kProdDmaReadback;
+    in5.slot_has_dma_rb = true;
+    in5.snapshot_ready = true;
+    in5.sync_mode = 1u;
+    const auto r5 = gpu::ClassifySemaphore(in5, order);
+    CHECK(r5.defer && r5.verdict == gpu::SyncVerdict::DeferDma,
+          "Expected DeferDma for InputsConsumed with own-channel kProdDmaReadback (defer=%u verdict=%u)",
+          r5.defer ? 1u : 0u, static_cast<unsigned>(r5.verdict));
+
+    std::printf("  PASS\n");
+}
+
 int main(int argc, char** argv) {
+    TestTruthfulSyncClassifier();
     TestAdaptiveFrameGen();
     TestFrameStatsCollector();
     TestColdCacheInvariants();
     TestWave4And5PerformanceInvariants();
     TestPendingRecords();
+    TestShaderPrewarm();
     TestStorageSpan();
     TestMeshBudget();
     TestBatch07Invariants();
@@ -3355,6 +3757,7 @@ int main(int argc, char** argv) {
     TestPhase2NupVdecAndNativeOrder();
     TestConfigQuitHotkey();
     g_failures += static_cast<int>(RunA64JitTests());
+    TestTranslationPlan();
     if (argc >= 2) {
         TestMframeShaderSweep(argv[1]);
     }

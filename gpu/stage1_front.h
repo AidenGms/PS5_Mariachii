@@ -5,13 +5,44 @@
 #include "gpu/mme64.h"
 #include "gpu/mme64_jit.h"
 #include "gpu/rcu_cache.h"
+#include "gpu/sync_classifier.h"
 #include "gpu/ubo_ring.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <vector>
 
+namespace mariachii::hot { class HotLoader; }
+
 namespace mariachii::gpu {
+
+// A non-waiting report must never pass an older, overlapping deferred report.
+// Keep the low page offset so that the two semaphore pages and their aliases
+// always collide. False positives simply keep the later write on the fence.
+class SemaphoreOrder {
+public:
+    bool Defer(ReleasePoint point, uint64_t cpu_va, bool long_report) {
+        const uint32_t first = static_cast<uint32_t>(cpu_va >> 2u) & 1023u;
+        const uint32_t count = (long_report ? 4u : 1u) + ((cpu_va & 3u) != 0u);
+        if (point == ReleasePoint::InputsConsumed && cpu_va != 0u) {
+            bool conflict = false;
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint32_t w = (first + i) & 1023u;
+                conflict |= (pending_[w / 64u] & (1ull << (w % 64u))) != 0u;
+            }
+            if (!conflict) return false;
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t w = (first + i) & 1023u;
+            pending_[w / 64u] |= 1ull << (w % 64u);
+        }
+        return true;
+    }
+
+private:
+    uint64_t pending_[16]{};
+};
 
 struct Stage1FrameStats {
     uint32_t submits = 0;
@@ -42,7 +73,11 @@ public:
     static constexpr size_t kNumRegs = 0xE00;
     static constexpr size_t kJitRegCap = 0x1000;
 
-    using SemaphoreCallbackFn = void (*)(uint64_t gpu_va, uint32_t payload, bool long_report, void* user);
+    using SemaphoreCallbackFn = void (*)(uint64_t gpu_va, uint32_t payload, bool long_report,
+                                         ReleasePoint point, void* user);
+    using SemaphoreExCallbackFn = void (*)(uint64_t gpu_va, uint32_t payload, bool long_report,
+                                           ReleasePoint point, uint8_t producer_mask,
+                                           int32_t channel_id, void* user);
     using SemFirstPageFn = bool (*)(uint64_t gpu_va, void* user);
     using GpuVaToCpuFn = uint8_t* (*)(uint64_t gpu_va, void* user);
     using GpuVaToSpanFn = uint8_t* (*)(uint64_t gpu_va, uint64_t* out_contig, void* user);
@@ -69,6 +104,20 @@ public:
         sem_cb_ = cb;
         sem_cb_user_ = user;
     }
+    void SetSemaphoreExCallback(SemaphoreExCallbackFn cb, void* user) {
+        sem_ex_cb_ = cb;
+        sem_ex_cb_user_ = user;
+    }
+    uint8_t ChannelProducerMask(int32_t channel_id) const {
+        for (uint32_t s = 0; s < channel_count_; ++s) {
+            if (channels_[s].id == channel_id) return channels_[s].producer_mask;
+        }
+        return kProdNone;
+    }
+    uint8_t CurrentChannelProducerMask() const {
+        return cur_channel_ < channel_count_ ? channels_[cur_channel_].producer_mask
+                                             : static_cast<uint8_t>(kProdNone);
+    }
     void SetSemFirstPageCallback(SemFirstPageFn fn, void* user) {
         sem_first_page_fn_ = fn;
         sem_first_page_user_ = user;
@@ -94,6 +143,18 @@ public:
     void RestoreConstBuffer(uint32_t stage, uint32_t slot, uint64_t va, uint32_t size, bool enabled);
     // Call before a channel's pushbuffer words: binds that channel's compute registers and macro data RAM.
     void SelectChannel(int32_t id);
+    // A parked channel can resume inside another submit, even on the same channel
+    // with several queued runs. Keep the fence interval with the words it covers.
+    struct SubmissionStamp {
+        uint32_t seq, before, after;
+        uint8_t syncpt;
+    };
+    void SetSubmissionStamp(SubmissionStamp stamp) { submission_ = stamp; }
+    SubmissionStamp CurrentSubmission() const { return submission_; }
+    static constexpr uint32_t kTrackedSyncpoints = 32;
+    uint8_t ResumedProducerMask(uint32_t sp) const {
+        return sp < kTrackedSyncpoints ? resumed_producers_[sp] : static_cast<uint8_t>(kProdNone);
+    }
     // Semaphore-ordered channels: a channel stops at a semaphore acquire that is not met yet and its remaining
     // words are parked; a release from another channel (or a guest CPU store) resumes it. Titles order work
     // across channels this way, e.g. compute jobs that must run after the pass whose output they read.
@@ -128,9 +189,17 @@ public:
         last_seen_tlb_epoch_ = ptr ? ptr->load(std::memory_order_acquire) : 0ull;
     }
     void ProcessPushbuffer(const uint32_t* words, size_t count, uint64_t base_gpu_va = 0, uint32_t next_hdr = 0);
+    // Service a completed frame between entries, outside ParseWords and
+    // parked-channel recursion. The parser is still the sole owner.
+    struct Progress {
+        std::atomic<bool>& pending;
+        void (*service)(void*);
+        void* owner;
+        uint64_t service_ns = 0;
+    };
     void ProcessSubmissionEntries(const uint32_t* words, size_t total_words,
                                   const uint32_t* lengths, const uint64_t* gvas,
-                                  size_t gvas_size, size_t n_ent);
+                                  size_t gvas_size, size_t n_ent, Progress* progress = nullptr);
     void EndFrame();
 
     struct DiscoveredShader {
@@ -146,9 +215,6 @@ public:
     std::vector<DrawResources>& MutableDrawResources() { return draw_resources_; }
     const DrawFrameArenas& DrawArenas() const { return draw_arenas_; }
     DrawFrameArenas& MutableDrawArenas() { return draw_arenas_; }
-    void EnqueueCompute(const ComputeDispatchPacket& pkt) {
-        if (computes_.size() < 2048u) computes_.push_back(pkt);
-    }
     const std::vector<ComputeDispatchPacket>& Computes() const { return computes_; }
     std::vector<ComputeDispatchPacket>& MutableComputes() { return computes_; }
     const std::vector<GpuCopyPacket>& GpuCopies() const { return gpu_copies_; }
@@ -239,6 +305,12 @@ private:
         return seen_maxwell_class_ && !seen_ampere_class_;
     }
     void ExecuteMaxwellMme32(uint32_t slot, const uint32_t* params, size_t param_count);
+    void UploadInlineWords(const uint32_t* words, size_t n);
+    bool ExecuteIndirectMacro(uint32_t slot, const uint32_t* params, size_t param_count, uint64_t param1_gva);
+#ifndef MARIACHII_PUBLIC_BUILD
+    hot::HotLoader* macro_loader_ = nullptr;
+    bool stage1_hot_active_ = false;
+#endif
     void ExecuteMacroSlow(uint32_t method, const uint32_t* params, size_t count, uint32_t subch,
                           uint64_t param1_gva, bool param1_indirect);
     void ExecuteMacroCall(uint32_t method, const uint32_t* params, size_t param_count, uint32_t subch = 0, uint64_t param1_gva = 0, bool param1_indirect = false);
@@ -364,16 +436,9 @@ private:
     bool hle_dp_skip_cached_ = true;
     uint64_t last_hle_cb_va_ = 0ull;
     uint32_t last_hle_cb_bank_ = 0u;
-    struct LastCbufEntry {
-        uint64_t gva;
-        uint64_t hva;
-        uint32_t sz;
-        uint32_t need_sz;
-        uint32_t snap_sz;
-        uint8_t st;
-        uint8_t sl;
-        uint8_t flat_idx;
-        uint8_t valid;
+    struct CbufSizePlan {
+        uint32_t need;
+        uint32_t snapshot;
     };
     inline void WriteInlineCbufWord(uint32_t value);
     void PrepareInlineCbuf(uint64_t cb_va, uint32_t cb_sz);
@@ -386,9 +451,14 @@ private:
         PrepareInlineCbuf(cb_va, cb_sz);
     }
     inline bool TryFastM3dAction(uint32_t m, uint32_t v);
-    LastCbufEntry last_cbuf_entries_[54]{};
+    // This template belongs exclusively to the parser. A draw gets an
+    // immutable copy, never a pointer into a prior batch being prepared.
+    DrawCbufEntry last_cbuf_entries_[54]{};
+    CbufSizePlan last_cbuf_sizes_[54]{};
     uint8_t last_cbuf_slot_idx_[3][18]{};
     uint32_t last_cbuf_count_ = 0;
+    uint32_t last_inline_count_ = 0;
+    uint8_t last_inline_indices_[54]{};
     uint64_t prep_cache_va_ = 0;
     uint64_t prep_cache_end_ = 0;
     uint32_t prep_cache_mask_[4]{};
@@ -477,6 +547,7 @@ private:
     const ShaderCbufHint* last_hint_ptr_ = nullptr;
     Mme64JitCtx jit_ctx_{};
     uint64_t program_region_va_ = 0;
+    uint64_t stage1_frame_seq_ = 0;
     uint64_t last_ubo_gpu_va_ = 0;
     uint32_t last_ubo_size_ = 128;
     std::vector<DiscoveredShader> discovered_shaders_;
@@ -704,11 +775,14 @@ private:
         uint64_t sem_addr = 0;
         uint32_t sem_payload = 0;
         bool suspended = false, running = false;
+        uint8_t producer_mask = kProdNone;
         uint64_t acq_addr = 0;
         uint32_t acq_op = 0, acq_value = 0;
+        uint64_t cpu_poll_generation = 0;
         struct Run {
             size_t first, count;
             uint64_t base_gpu_va;
+            SubmissionStamp submission;
         };
         std::vector<uint32_t> parked;
         std::vector<Run> parked_runs;
@@ -755,6 +829,8 @@ private:
     };
     uint64_t last_mme_bank_hash_ = 0;
     static constexpr uint32_t kMaxChannels = 16;
+    SubmissionStamp submission_{};
+    uint8_t resumed_producers_[kTrackedSyncpoints]{};
     std::vector<ChannelState> channels_ = std::vector<ChannelState>(kMaxChannels);
     uint32_t channel_count_ = 1;
     uint32_t cur_channel_ = 0;
@@ -763,15 +839,18 @@ private:
     void SwitchChannel(uint32_t slot);
     size_t ParseWords(const uint32_t* words, size_t count, uint64_t base_gpu_va, uint32_t next_hdr = 0);
     void ParkWords(ChannelState& ch, const uint32_t* words, size_t count, uint64_t base_gpu_va);
-    void ReleaseSemaphore(uint64_t addr, uint32_t payload, bool long_report);
+    void ReleaseSemaphore(uint64_t addr, uint32_t payload, bool long_report,
+                          ReleasePoint point = ReleasePoint::Completion);
     bool SemaphoreWord(uint64_t addr, uint32_t* out) const; // last released value, else guest memory
-    bool AcquireMet(uint64_t addr, uint32_t op, uint32_t value) const;
+    bool AcquireMet(uint64_t addr, uint32_t op, uint32_t value, uint8_t* out_prod_mask = nullptr,
+                    uint64_t* cpu_poll_generation = nullptr) const;
     bool IsGpuReleasedSemaphore(uint64_t addr) const;
     void MarkExternalUnmetSemaphore(uint64_t addr);
     struct SemEntry {
         uint64_t addr = 0;
         uint32_t value = 0;
         uint8_t flags = 0; // bit 0: released by a GPU channel; bit 1: external/CPU-only acquire forced at EndFrame
+        uint8_t producer_mask = kProdNone;
     };
     static constexpr uint32_t kSemSlots = 8192;
     std::vector<SemEntry> sem_table_ = std::vector<SemEntry>(kSemSlots); // GPU-released values (large enough for 700+ queries/frame)
@@ -860,7 +939,9 @@ private:
             UpdateShadowActive();
         }
     }
-    uint32_t parked_channels_ = 0;
+    static_assert(kMaxChannels <= 32);
+    uint32_t parked_channels_ = 0; // bit per channel with queued runs
+    uint64_t report_generation_ = 1;
     uint32_t forced_acquires_ = 0;
     uint32_t parse_depth_ = 0;
     bool suspend_now_ = false;   // the current channel hit an unmet acquire: stop at the next header
@@ -942,6 +1023,8 @@ private:
     bool rcu_dirty_ = false;
     SemaphoreCallbackFn sem_cb_ = nullptr;
     void* sem_cb_user_ = nullptr;
+    SemaphoreExCallbackFn sem_ex_cb_ = nullptr;
+    void* sem_ex_cb_user_ = nullptr;
     SemFirstPageFn sem_first_page_fn_ = nullptr;
     void* sem_first_page_user_ = nullptr;
     GpuVaToCpuFn gpu_va_fn_ = nullptr;
@@ -952,6 +1035,7 @@ private:
     bool prof_frame_ = false;
     bool prof_next_frame_ = false;
     uint32_t prof_pb_calls_ = 0;
+    uint32_t prof_polls_ = 0, prof_fast_polls_ = 0;
     uint64_t prof_macro_ns_ = 0;
     uint64_t prof_macro_slot_ns_[256]{};
     uint32_t prof_macro_slot_cnt_[256]{};

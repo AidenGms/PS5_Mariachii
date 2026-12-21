@@ -45,7 +45,7 @@ See the [media notices](LICENSES/Media-components.txt) for individual dav1d, FFm
 The following notices are in `ui/` in the PS5 package and `ui/assets/` in the source tree.
 
 - The gamepad adapts [PS5 Controller](https://sketchfab.com/3d-models/ps5-controller-b7bb9c5102a04cb0b1966c6d02bad7d6) by [Taohid Animation](https://sketchfab.com/taohidanimation), under [CC BY 4.0](LICENSES/CC-BY-4.0.txt). Mariachii changed the geometry, materials, controls and markings. See `Controllers.txt` for the complete credit and modifications.
-- `LICENSE-GameDB.txt` covers the Noto typefaces, FreeType, bzip2 and libpng. The Noto Sans files in `sources/fonts/` retain the SIL Open Font License 1.1. The glyph atlas uses their Medium, Bold and Black weights. `LICENSE-bootstrap-icons.txt`, `LICENSE-flag-icons.txt` and `LICENSE-octicons.txt` credit the icon sets. Brand names and marks identify their respective owners.
+- `LICENSE-GameDB.txt` covers the Noto typefaces, FreeType, bzip2 and libpng. The Noto Sans files in `sources/fonts/` retain the SIL Open Font License 1.1. The glyph atlas uses their Medium, Bold and Black weights. Mariachii Sans adds controller symbols to the Medium font under the same license. `LICENSE-bootstrap-icons.txt`, `LICENSE-flag-icons.txt` and `LICENSE-octicons.txt` credit the icon sets. Brand names and marks identify their respective owners.
 - `GameDB.txt` identifies the structured Wikidata labels and identifiers in `gamedb.cc0`, released under [CC0 1.0](LICENSES/CC0-1.0.txt). Separate provider terms apply to downloaded names, images and other content. No grant to republish them is implied.
 
 See [Downloads and local data](DOWNLOADS.md) for automatic requests, shared caches and offline controls.

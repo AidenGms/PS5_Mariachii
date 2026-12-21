@@ -1,17 +1,22 @@
 #include "cpu/a64_jit.h"
 #include "cpu/x64_emitter.h"
+#include "kernel/deadline_sched.h"
+#include "platform/hot_config.h"
+#include "platform/hot_loader.h"
 #include "platform/ps5/clock.h"
 #include "platform/ps5/log.h"
 
 #include <ps5platform/kernel.h>
 #ifndef MARIACHII_HOST_BUILD
 extern "C" int scePthreadSetprio(pthread_t thread, int prio);
+extern "C" int scePthreadSetaffinity(pthread_t thread, uint64_t mask);
 #endif
 
 #include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <new>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <vector>
@@ -229,45 +234,19 @@ void MariachiiSimdCrypto(CpuState* st, uint32_t insn) {
     }
 }
 
-void MariachiiAdcSbc(CpuState* st, uint32_t insn) {
-    const bool is64 = (insn >> 31) != 0;
-    const bool is_sub = ((insn >> 30) & 1u) != 0;
-    const bool set_flags = ((insn >> 29) & 1u) != 0;
-    const uint32_t rm = (insn >> 16) & 31u;
-    const uint32_t rn = (insn >> 5) & 31u;
-    const uint32_t rd = insn & 31u;
-    const uint64_t carry_in = (st->nzcv >> 29) & 1u;
-    uint64_t a = (rn == 31u) ? 0ull : st->x[rn];
-    uint64_t b = (rm == 31u) ? 0ull : st->x[rm];
-    if (!is64) { a &= 0xFFFFFFFFull; b &= 0xFFFFFFFFull; }
-    const uint64_t op2 = is_sub ? (is64 ? ~b : (~b & 0xFFFFFFFFull)) : b;
-    uint64_t res = 0;
-    bool c_out = false, v_out = false;
-    if (is64) {
-        const __uint128_t sum = static_cast<__uint128_t>(a) + op2 + carry_in;
-        res = static_cast<uint64_t>(sum);
-        c_out = (sum >> 64) != 0;
-        const int64_t sa = static_cast<int64_t>(a);
-        const int64_t sb = static_cast<int64_t>(op2);
-        const int64_t sr = static_cast<int64_t>(res);
-        v_out = ((sa >= 0 && sb >= 0 && sr < 0) || (sa < 0 && sb < 0 && sr >= 0));
-    } else {
-        const uint64_t sum = a + op2 + carry_in;
-        res = sum & 0xFFFFFFFFull;
-        c_out = (sum >> 32) != 0;
-        const int32_t sa = static_cast<int32_t>(a);
-        const int32_t sb = static_cast<int32_t>(op2);
-        const int32_t sr = static_cast<int32_t>(res);
-        v_out = ((sa >= 0 && sb >= 0 && sr < 0) || (sa < 0 && sb < 0 && sr >= 0));
-    }
-    if (rd != 31u) st->x[rd] = res;
-    if (set_flags) {
-        const bool n = is64 ? ((res >> 63) != 0) : ((res >> 31) != 0);
-        const bool z = (res == 0);
-        st->nzcv = (n ? (1u << 31) : 0u) | (z ? (1u << 30) : 0u) |
-                   (c_out ? (1u << 29) : 0u) | (v_out ? (1u << 28) : 0u);
-    }
+// Use the result of LAHF and SETO in the JIT, with x86 subtraction's
+// borrow convention. Architectural NZCV is materialized only at boundaries.
+constexpr uint32_t PackJitFlags(uint32_t nzcv) {
+    return (((nzcv >> 28) * 0x1081u) & 0xc101u) ^ 0x300u;
 }
+constexpr uint32_t GuestFlags(uint32_t native) {
+    return (((native & 0xc101u) * 0x10210000u) & 0xf0000000u) ^ 0x20000000u;
+}
+static_assert([] {
+    for (uint32_t i = 0; i < 16; ++i)
+        if (GuestFlags(PackJitFlags(i << 28)) != (i << 28)) return false;
+    return true;
+}());
 
 void MariachiiSimdLdStMulti(CpuState* st, uint32_t insn) {
     const bool is_q = ((insn >> 30) & 1u) != 0;
@@ -322,7 +301,19 @@ void MariachiiSimdLdStMulti(CpuState* st, uint32_t insn) {
             for (int r = 0; r < nregs; ++r) std::memcpy(&st->v[(rt + r) & 31u], regs[r], 16);
         }
     }
-    if (!is_load) {
+    if (is_load) {
+        if (st->read_watch_table != nullptr && st->read_watch_fn != nullptr && rn != 31u) {
+            const uint64_t bytes = static_cast<uint64_t>(nregs * reg_bytes);
+            const uint64_t b0 = addr >> kReadWatchShift;
+            const uint64_t b1 = (addr + (bytes > 0u ? bytes - 1ull : 0ull)) >> kReadWatchShift;
+            for (uint64_t b = b0; b <= b1; ++b) {
+                if (st->read_watch_table[b & kReadWatchMask] != 0u) {
+                    st->read_watch_fn(addr, st->read_watch_ctx);
+                    break;
+                }
+            }
+        }
+    } else {
         uint8_t* dp = (st->dirty_pages_ptr != nullptr) ? *st->dirty_pages_ptr : st->dirty_pages;
         if (dp != nullptr) {
             MarkGuestDirtyPages(dp, addr, static_cast<uint64_t>(nregs * reg_bytes));
@@ -1990,8 +1981,8 @@ extern "C" void MariachiiScalarFp16(CpuState* st, uint32_t insn) {
         const bool is_ccmp = (insn & 0xFF200C00u) == 0x1E200400u;
         if (is_ccmp) {
             const uint32_t cond = (insn >> 12) & 15u;
-            if (!EvalA64CondHost(st->nzcv, cond)) {
-                st->nzcv = (insn & 15u) << 28;
+            if (!EvalA64CondHost(GuestFlags(st->jit_flags), cond)) {
+                st->jit_flags = PackJitFlags((insn & 15u) << 28);
                 return;
             }
         }
@@ -1999,10 +1990,10 @@ extern "C" void MariachiiScalarFp16(CpuState* st, uint32_t insn) {
         const uint32_t rm = (insn >> 16) & 31u;
         const float a = ArmF16ToF32(read_h(rn));
         const float b = cmp_zero ? 0.0f : ArmF16ToF32(read_h(rm));
-        if (std::isnan(a) || std::isnan(b)) st->nzcv = 0x30000000u;
-        else if (a == b) st->nzcv = 0x60000000u;
-        else if (a < b) st->nzcv = 0x80000000u;
-        else st->nzcv = 0x20000000u;
+        if (std::isnan(a) || std::isnan(b)) st->jit_flags = PackJitFlags(0x30000000u);
+        else if (a == b) st->jit_flags = PackJitFlags(0x60000000u);
+        else if (a < b) st->jit_flags = PackJitFlags(0x80000000u);
+        else st->jit_flags = PackJitFlags(0x20000000u);
         return;
     }
 
@@ -2321,30 +2312,40 @@ void MariachiiSimdTbl(CpuState* st, uint32_t insn) {
     std::memcpy(&st->v[rd], dst, 16);
 }
 
-constexpr int32_t kOffX(uint32_t rn) { return static_cast<int32_t>(offsetof(CpuState, x) + rn * 8); }
-constexpr int32_t kOffSp = static_cast<int32_t>(offsetof(CpuState, sp));
-constexpr int32_t kOffPc = static_cast<int32_t>(offsetof(CpuState, pc));
-constexpr int32_t kOffNzcv = static_cast<int32_t>(offsetof(CpuState, nzcv));
-constexpr int32_t kOffHalt = static_cast<int32_t>(offsetof(CpuState, halt_reason));
-constexpr int32_t kOffSvc = static_cast<int32_t>(offsetof(CpuState, svc_num));
-constexpr int32_t kOffCoreId = static_cast<int32_t>(offsetof(CpuState, core_id));
-constexpr int32_t kOffTpidr = static_cast<int32_t>(offsetof(CpuState, tpidr_el0));
-constexpr int32_t kOffTpidrro = static_cast<int32_t>(offsetof(CpuState, tpidrro_el0));
-constexpr int32_t kOffFastmem = static_cast<int32_t>(offsetof(CpuState, fastmem_base));
-constexpr int32_t kOffCntMul = static_cast<int32_t>(offsetof(CpuState, cntpct_mul));
-constexpr int32_t kOffCntBase = static_cast<int32_t>(offsetof(CpuState, cntpct_base));
-constexpr int32_t kOffExclAddr = static_cast<int32_t>(offsetof(CpuState, excl_addr));
-constexpr int32_t kOffExclVal = static_cast<int32_t>(offsetof(CpuState, excl_val));
-constexpr int32_t kOffExclValid = static_cast<int32_t>(offsetof(CpuState, excl_valid));
-constexpr int32_t kOffPreemptPtr = static_cast<int32_t>(offsetof(CpuState, preempt_ptr));
-constexpr int32_t kOffDirtyPages = static_cast<int32_t>(offsetof(CpuState, dirty_pages));
-constexpr int32_t kOffDirtyPagesPtr = static_cast<int32_t>(offsetof(CpuState, dirty_pages_ptr));
-constexpr int32_t kOffWaitersPtr = static_cast<int32_t>(offsetof(CpuState, waiters_ptr));
+constexpr int32_t kOffX(uint32_t rn) { return static_cast<int32_t>(offsetof(CpuState, x) + rn * 8) - kJitStateBias; }
+static_assert(kOffX(4) >= -128 && kOffX(30) <= 127);
+
+void EmitStateArg(X64Emitter& e) {
+    e.Lea(RDI, R14, -kJitStateBias, true);
+}
+
+constexpr int32_t kOffSp = static_cast<int32_t>(offsetof(CpuState, sp)) - kJitStateBias;
+constexpr int32_t kOffPc = static_cast<int32_t>(offsetof(CpuState, pc)) - kJitStateBias;
+constexpr int32_t kOffNzcv = static_cast<int32_t>(offsetof(CpuState, nzcv)) - kJitStateBias;
+constexpr int32_t kOffJitFlags = static_cast<int32_t>(offsetof(CpuState, jit_flags)) - kJitStateBias;
+constexpr int32_t kOffHalt = static_cast<int32_t>(offsetof(CpuState, halt_reason)) - kJitStateBias;
+constexpr int32_t kOffSvc = static_cast<int32_t>(offsetof(CpuState, svc_num)) - kJitStateBias;
+constexpr int32_t kOffCoreId = static_cast<int32_t>(offsetof(CpuState, core_id)) - kJitStateBias;
+constexpr int32_t kOffTpidr = static_cast<int32_t>(offsetof(CpuState, tpidr_el0)) - kJitStateBias;
+constexpr int32_t kOffTpidrro = static_cast<int32_t>(offsetof(CpuState, tpidrro_el0)) - kJitStateBias;
+constexpr int32_t kOffFastmem = static_cast<int32_t>(offsetof(CpuState, fastmem_base)) - kJitStateBias;
+constexpr int32_t kOffCntMul = static_cast<int32_t>(offsetof(CpuState, cntpct_mul)) - kJitStateBias;
+constexpr int32_t kOffCntBase = static_cast<int32_t>(offsetof(CpuState, cntpct_base)) - kJitStateBias;
+constexpr int32_t kOffExclAddr = static_cast<int32_t>(offsetof(CpuState, excl_addr)) - kJitStateBias;
+constexpr int32_t kOffExclVal = static_cast<int32_t>(offsetof(CpuState, excl_val)) - kJitStateBias;
+constexpr int32_t kOffExclValid = static_cast<int32_t>(offsetof(CpuState, excl_valid)) - kJitStateBias;
+constexpr int32_t kOffPreemptPtr = static_cast<int32_t>(offsetof(CpuState, preempt_ptr)) - kJitStateBias;
+constexpr int32_t kOffDirtyPages = static_cast<int32_t>(offsetof(CpuState, dirty_pages)) - kJitStateBias;
+constexpr int32_t kOffDirtyPagesPtr = static_cast<int32_t>(offsetof(CpuState, dirty_pages_ptr)) - kJitStateBias;
+constexpr int32_t kOffWaitersPtr = static_cast<int32_t>(offsetof(CpuState, waiters_ptr)) - kJitStateBias;
+constexpr int32_t kOffReadWatchTable = static_cast<int32_t>(offsetof(CpuState, read_watch_table)) - kJitStateBias;
+constexpr int32_t kOffReadWatchFn = static_cast<int32_t>(offsetof(CpuState, read_watch_fn)) - kJitStateBias;
+constexpr int32_t kOffReadWatchCtx = static_cast<int32_t>(offsetof(CpuState, read_watch_ctx)) - kJitStateBias;
 std::atomic<uint32_t> g_zero_preempt{0};
-constexpr int32_t kOffVMem(uint32_t vn) { return static_cast<int32_t>(offsetof(CpuState, v) + vn * 16); }
+constexpr int32_t kOffVMem(uint32_t vn) { return static_cast<int32_t>(offsetof(CpuState, v) + vn * 16) - kJitStateBias; }
 
 struct ColdStub {
-    enum Kind : uint8_t { PreemptPc, PreemptReg, ChainPc, FlatLookupOnly, DynJump, DynCall, JmpRcx, RetMiss, RetMismatch, DirtyCross };
+    enum Kind : uint8_t { PreemptPc, PreemptReg, ChainPc, FlatLookupOnly, DynJump, DynCall, JmpRcx, RetMiss, RetMismatch, DirtyCross, ReadWatch };
     Kind kind;
     size_t patch_off = 0;
     uint64_t pc = 0;
@@ -2545,10 +2546,10 @@ inline void EmitReloadPinnedV(X64Emitter& e) {
     for (uint32_t v = 0; v < kNumPinnedV; ++v) e.MovdquLoad(PinnedV(v), R14, kOffVMem(v));
     e.Load64(R9, R14, kOffX(19));
 }
-constexpr int32_t kOffTrampolineRsp = static_cast<int32_t>(offsetof(CpuState, trampoline_rsp));
-constexpr int32_t kOffRspLimit = static_cast<int32_t>(offsetof(CpuState, rsb_guest)); // trampoline_rsp - 512
+constexpr int32_t kOffTrampolineRsp = static_cast<int32_t>(offsetof(CpuState, trampoline_rsp)) - kJitStateBias;
+constexpr int32_t kOffRspLimit = static_cast<int32_t>(offsetof(CpuState, rsb_guest)) - kJitStateBias; // trampoline_rsp - 512
 constexpr int32_t kHwRsbMaxBytes = 512; // 32 nested BL/BLR calls * 16 B (matches Zen 2 32-entry HW RAS)
-constexpr int32_t kOffIcacheGuest = static_cast<int32_t>(offsetof(CpuState, icache));
+constexpr int32_t kOffIcacheGuest = static_cast<int32_t>(offsetof(CpuState, icache)) - kJitStateBias;
 constexpr int32_t kOffIcacheHost = kOffIcacheGuest + 8;
 
 // BEGIN exclusive-8-16 (byte/halfword LDXR/LDAXR + STXR/STLXR; tested standalone under x86-64)
@@ -2585,10 +2586,10 @@ inline void EmitStoreExclusiveNarrow(X64Emitter& e, uint32_t size, uint8_t track
 }
 // END exclusive-8-16
 
-// 7 hot A64 guest registers pinned into Zen 2 host registers across all blocks:
-//   X0 -> RBX, X1 -> RBP, X2 -> R12, X3 -> R13, X8 -> R11, SP -> RSI, X29(FP) -> RDI
-//   R14 = CpuState*, R15 = fastmem_base
-//   Scratch: RAX, RCX, RDX, R8, R10 (R9 pinned to X19)
+// 8 hot A64 guest registers pinned into Zen 2 host registers across all blocks:
+//   X0 -> RBX, X1 -> RBP, X2 -> R12, X3 -> R13, X8 -> R11, X19 -> R9, SP -> RSI, X29(FP) -> RDI
+//   R14 = biased CpuState base, R15 = fastmem_base
+//   Scratch: RAX, RCX, RDX, R8, R10
 inline bool GetPinnedReg(uint32_t rn, bool sp_mode, Reg* out) {
     if (rn == 0) { *out = RBX; return true; }
     if (rn == 1) { *out = RBP; return true; }
@@ -2683,8 +2684,13 @@ void LoadGuestReg(X64Emitter& e, Reg dst, uint32_t rn, bool is64, bool sp_mode =
         e.Xor(dst, dst, false);
         return;
     }
-    if (is64) e.Load64(dst, R14, kOffX(rn));
-    else e.Load32(dst, R14, kOffX(rn));
+    if (e.ForwardGpr(rn, dst, is64)) return;
+    if (is64) {
+        e.Load64(dst, R14, kOffX(rn));
+        e.RememberGpr(rn, dst);
+    } else {
+        e.Load32(dst, R14, kOffX(rn));
+    }
 }
 
 // Returns either the pinned host register directly (if is64) or loads into `scratch`.
@@ -2710,42 +2716,46 @@ void StoreGuestReg(X64Emitter& e, uint32_t rd, Reg src, bool is64, bool sp_mode 
     if (rd == 31) {
         return;
     }
-    if (is64) {
-        e.Store64(R14, kOffX(rd), src);
-    } else {
+    if (!is64) {
         // Single aligned 64-bit zero-extended store eliminates Zen 2 store-to-load forwarding stalls.
         const bool is_scratch = (src == RAX || src == RCX || src == RDX || src == R8 || src == R10);
-        if (is_scratch) {
-            e.Mov(src, src, false);
-            e.Store64(R14, kOffX(rd), src);
-        } else {
-            e.Mov(RAX, src, false);
-            e.Store64(R14, kOffX(rd), RAX);
-        }
+        const Reg tmp = is_scratch ? src : RAX;
+        e.Mov(tmp, src, false);
+        src = tmp;
     }
+    e.StoreGpr(rd, src, kOffX(rd));
 }
 
-void CaptureFlags(X64Emitter& e, bool invert_carry, bool clear_cv = false) {
-    e.Setcc(CC_S, R8);
-    e.Setcc(CC_E, RDX);
-    if (!clear_cv) {
-        e.Setcc(invert_carry ? CC_AE : CC_B, R10);
-        e.Setcc(CC_O, RCX);
-    }
-    e.Movzx8To32(R8, R8);
-    e.ShlImm(R8, 31, false);
-    e.Movzx8To32(RDX, RDX);
-    e.ShlImm(RDX, 30, false);
-    e.Or(R8, RDX, false);
-    if (!clear_cv) {
-        e.Movzx8To32(R10, R10);
-        e.ShlImm(R10, 29, false);
-        e.Or(R8, R10, false);
-        e.Movzx8To32(RCX, RCX);
-        e.ShlImm(RCX, 28, false);
-        e.Or(R8, RCX, false);
-    }
-    e.Store32(R14, kOffNzcv, R8);
+// LAHF, SETO and MOV leave EFLAGS intact, so a following branch or
+// conditional move can consume the original CMP directly.
+void SaveCompareFlags(X64Emitter& e) {
+    e.Lahf();
+    e.Setcc(CC_O, RAX);
+    e.Store32(R14, kOffJitFlags, RAX);
+}
+
+void CaptureFlags(X64Emitter& e, bool is_sub) {
+    e.Mov(RDX, RAX);
+    // ADD returns carry, AND clears carry and overflow. Both need !CF.
+    if (!is_sub) e.Cmc();
+    SaveCompareFlags(e);
+    e.Mov(RAX, RDX);
+}
+
+void ReadNzcv(X64Emitter& e) {
+    e.Load32(RAX, R14, kOffJitFlags);
+    e.AndImm32(RAX, 0xc101, false);
+    e.ImulImm32(RAX, RAX, 0x10210000);
+    e.AndImm32(RAX, static_cast<int32_t>(0xf0000000u), false);
+    e.XorImm32(RAX, 1u << 29, false);
+}
+
+void WriteNzcv(X64Emitter& e) {
+    e.ShrImm(RAX, 28, false);
+    e.ImulImm32(RAX, RAX, 0x1081);
+    e.AndImm32(RAX, 0xc101, false);
+    e.XorImm32(RAX, 0x300, false);
+    e.Store32(R14, kOffJitFlags, RAX);
 }
 
 // Maps A64 condition code directly to x86_64 Jcc after native SUB/CMP (exact 1:1!)
@@ -2788,6 +2798,10 @@ bool AreFlagsDeadAt(const uint32_t* code, size_t count, size_t start_idx) {
         if ((w & 0x7E000000u) == 0x36000000u) return false; // TBZ/TBNZ
         if ((w & 0xFFFFFC1Fu) == 0xD61F0000u || (w & 0xFFFFFB1Fu) == 0xD61F081Fu ||
             (w & 0xFFFFFB00u) == 0xD71F0800u) return false; // BR/BRAA*
+        // The guest can observe NZCV across an ABI boundary even if its
+        // calling convention permits the callee to clobber those flags.
+        if ((w & 0xFC000000u) == 0x94000000u || (w & 0xFE000000u) == 0xD6000000u ||
+            (w & 0xFF000000u) == 0xD4000000u) return false; // BL, register branches, exceptions
         // Flag clobberers -> provably DEAD
         if ((w & 0x3F000000u) == 0x31000000u) return true;  // ADDS/SUBS imm
         if ((w & 0x3F200000u) == 0x2B000000u) return true;  // ADDS/SUBS shifted reg
@@ -2795,16 +2809,12 @@ bool AreFlagsDeadAt(const uint32_t* code, size_t count, size_t start_idx) {
         if ((w & 0x7F800000u) == 0x72000000u) return true;  // ANDS imm
         if ((w & 0x7F000000u) == 0x6A000000u) return true;  // ANDS/BICS shifted reg
         if ((w & 0xFF20FC07u) == 0x1E202000u) return true;  // FCMP
-        if ((w & 0xFC000000u) == 0x94000000u) return true;  // BL (AAPCS64 clobbers NZCV)
-        if ((w & 0xFFFFFC1Fu) == 0xD63F0000u) return true;  // BLR
-        if ((w & 0xFFFFFC1Fu) == 0xD65F0000u || (w & 0xFFFFFBFFu) == 0xD65F0BFFu) return true; // RET
-        if ((w & 0xFFE0001Fu) == 0xD4000001u) return true;  // SVC
     }
     return false;
 }
 
 // BEGIN exclusive-pairs (LDXP/LDAXP + STXP/STLXP; tested standalone under x86-64)
-constexpr int32_t kOffExclValHi = static_cast<int32_t>(offsetof(CpuState, excl_val_hi));
+constexpr int32_t kOffExclValHi = static_cast<int32_t>(offsetof(CpuState, excl_val_hi)) - kJitStateBias;
 // In: RCX = guest address. Out: RAX = first register's value, RDX = second's. Arms the monitor
 // (32-bit pair: one 64-bit value in excl_val; 64-bit pair: excl_val + excl_val_hi).
 inline void EmitLoadExclusivePair(X64Emitter& e, bool is64) {
@@ -2853,55 +2863,24 @@ inline void EmitStoreExclusivePair(X64Emitter& e, bool is64, uint8_t track_dirty
 }
 // END exclusive-pairs
 
-void EvalA64Cond(X64Emitter& e, uint32_t cond) {
-    const uint32_t base = cond & 0xEu;
-    const bool inv = (cond & 1u) != 0;
-    if (base == 0xE) {
-        e.MovImm32(RAX, 1);
-        e.Test(RAX, RAX, false);
-        return;
+// Simple predicates read AH or AL directly. For signed comparisons,
+// AL is exactly 0 or 1. Adding 127 restores OF, then SAHF restores SF/ZF.
+Cc EmitCondition(X64Emitter& e, uint32_t cond) {
+    if (cond < 10u) {
+        constexpr uint8_t masks[] = {0x40, 0x01, 0x80, 0x01, 0x41};
+        e.TestMem8Imm(R14, kOffJitFlags + (cond / 2u == 3u ? 0 : 1), masks[cond >> 1]);
+        const bool inverted = cond / 2u == 1u || cond / 2u == 4u;
+        return ((cond & 1u) != 0u) != inverted ? CC_E : CC_NE;
     }
-
-    e.Load32(RAX, R14, kOffNzcv);
-    switch (base) {
-    case 0x0: e.ShrImm(RAX, 30, false); e.AndImm32(RAX, 1, false); break;
-    case 0x2: e.ShrImm(RAX, 29, false); e.AndImm32(RAX, 1, false); break;
-    case 0x4: e.ShrImm(RAX, 31, false); break;
-    case 0x6: e.ShrImm(RAX, 28, false); e.AndImm32(RAX, 1, false); break;
-    case 0x8:
-        e.Mov(RCX, RAX, false);
-        e.ShrImm(RAX, 29, false);
-        e.ShrImm(RCX, 30, false);
-        e.XorImm32(RCX, 1, false);
-        e.And(RAX, RCX, false);
-        e.AndImm32(RAX, 1, false);
-        break;
-    case 0xA:
-        e.Mov(RCX, RAX, false);
-        e.ShrImm(RAX, 31, false);
-        e.ShrImm(RCX, 28, false);
-        e.Xor(RAX, RCX, false);
-        e.XorImm32(RAX, 1, false);
-        e.AndImm32(RAX, 1, false);
-        break;
-    case 0xC:
-        e.Mov(RCX, RAX, false);
-        e.Mov(RDX, RAX, false);
-        e.ShrImm(RAX, 31, false);
-        e.ShrImm(RCX, 28, false);
-        e.Xor(RAX, RCX, false);
-        e.XorImm32(RAX, 1, false);
-        e.ShrImm(RDX, 30, false);
-        e.XorImm32(RDX, 1, false);
-        e.And(RAX, RDX, false);
-        e.AndImm32(RAX, 1, false);
-        break;
-    default:
-        e.MovImm32(RAX, 1);
-        break;
+    if (cond < 14u) {
+        e.Load32(RAX, R14, kOffJitFlags);
+        e.AddAlImm8(127);
+        e.Sahf();
+        constexpr Cc codes[] = {CC_GE, CC_L, CC_G, CC_LE};
+        return codes[cond - 10];
     }
-    if (inv) e.XorImm32(RAX, 1, false);
-    e.Test(RAX, RAX, false);
+    e.Xor(RAX, RAX, false);
+    return CC_E;
 }
 
 void EmitExit(X64Emitter& e, uint64_t next_pc, HaltReason reason, uint32_t svc_num = 0) {
@@ -3170,6 +3149,113 @@ inline void EmitLoadConst128(X64Emitter& e, Xmm dst, Xmm tmp, uint64_t lo, uint6
     e.Punpcklqdq(dst, tmp);
 }
 
+// XTN and the non-saturating shift-narrow instructions share the final
+// deinterleave. A byte-aligned shift can be folded into the shuffle.
+void EmitNarrow(X64Emitter& e, uint32_t rd, uint32_t rn, unsigned size, bool high,
+                unsigned shift = 0, bool round = false) {
+    const unsigned bytes = 1u << size;
+    EmitLoadV128(e, XMM0, rn);
+    if (round) {
+        // The discarded carry is beyond the retained bits even at the
+        // largest legal shift, so a wrapping lane addition is exact.
+        uint64_t value = 1ull << (shift - 1);
+        if (size == 0) value |= value << 16;
+        if (size <= 1) value |= value << 32;
+        e.MovImm64(RAX, value);
+        e.MovGprToXmm(XMM1, RAX);
+        e.Punpcklqdq(XMM1, XMM1);
+        if (size == 0) e.Paddw(XMM0, XMM1);
+        if (size == 1) e.Paddd(XMM0, XMM1);
+        if (size == 2) e.Paddq(XMM0, XMM1);
+    }
+    if (const auto bits = static_cast<uint8_t>(shift & 7u)) {
+        if (size == 0) e.Psrlw(XMM0, bits);
+        if (size == 1) e.Psrld(XMM0, bits);
+        if (size == 2) e.Psrlq(XMM0, bits);
+    }
+    uint64_t mask = 0;
+    for (unsigned i = 0; i < 8; ++i)
+        mask |= static_cast<uint64_t>(i + (i / bytes) * bytes + (shift >> 3)) << (8 * i);
+    EmitLoadConst128(e, XMM2, XMM3, mask, 0x8080808080808080ull);
+    e.Pshufb(XMM0, XMM2);
+    if (high) {
+        EmitLoadV128(e, XMM1, rd);
+        e.Punpcklqdq(XMM1, XMM0);
+        EmitStoreV128(e, rd, XMM1);
+    } else {
+        EmitStoreV128(e, rd, XMM0);
+    }
+}
+
+// Each adjacent input pair occupies one output lane. Extend the halves
+// independently to avoid saturation or cross-lane carry.
+void EmitPairwiseLong(X64Emitter& e, uint32_t rd, uint32_t rn, uint32_t sz,
+                      bool is_u, bool accumulate, bool q) {
+    EmitLoadV128(e, XMM0, rn);
+    if (sz == 2) {
+        e.Pshufd(XMM1, XMM0, 0xdd);
+        e.Pshufd(XMM0, XMM0, 0x88);
+        if (is_u) { e.Pmovzxdq(XMM0, XMM0); e.Pmovzxdq(XMM1, XMM1); }
+        else { e.Pmovsxdq(XMM0, XMM0); e.Pmovsxdq(XMM1, XMM1); }
+    } else {
+        e.Movdqa(XMM1, XMM0);
+        if (!sz) {
+            e.Psllw(XMM0, 8);
+            if (is_u) { e.Psrlw(XMM0, 8); e.Psrlw(XMM1, 8); }
+            else { e.Psraw(XMM0, 8); e.Psraw(XMM1, 8); }
+        } else {
+            e.Pslld(XMM0, 16);
+            if (is_u) { e.Psrld(XMM0, 16); e.Psrld(XMM1, 16); }
+            else { e.Psrad(XMM0, 16); e.Psrad(XMM1, 16); }
+        }
+    }
+    auto add = [&] {
+        if (!sz) e.Paddw(XMM0, XMM1);
+        else if (sz == 1) e.Paddd(XMM0, XMM1);
+        else e.Paddq(XMM0, XMM1);
+    };
+    add();
+    if (accumulate) {
+        EmitLoadV128(e, XMM1, rd);
+        add();
+    }
+    EmitStoreV128(e, rd, XMM0);
+    if (!q) EmitZeroVHi64(e, rd);
+}
+
+void EmitTableLookup(X64Emitter& e, uint32_t rd, uint32_t rn, uint32_t rm,
+                     uint32_t len, bool keep, bool q) {
+    auto splat = [&](Xmm dst, uint32_t byte) {
+        e.MovImm32(RAX, byte * 0x01010101u);
+        e.MovGprToXmm(dst, RAX, false);
+        e.Pshufd(dst, dst, 0);
+    };
+    EmitLoadV128(e, XMM1, rm);
+    splat(XMM2, 0x70u);
+    if (keep) {
+        // Preserve only out-of-range destination bytes for TBX.
+        splat(XMM0, len * 16);
+        e.Pmaxub(XMM0, XMM1);
+        e.Pcmpeqb(XMM0, XMM1);
+        EmitLoadV128(e, XMM3, rd);
+        e.Pand(XMM0, XMM3);
+    }
+    if (len > 1) splat(XMM5, 16);
+    for (uint32_t i = 0; i < len; ++i) {
+        // Wrap previous indices high. The saturating addition then maps
+        // only indices in this 16-byte table to nonzero PSHUFB lanes.
+        if (i) e.Psubb(XMM1, XMM5);
+        const Xmm table = i || keep ? XMM3 : XMM0;
+        EmitLoadV128(e, table, (rn + i) & 31u);
+        e.Movdqa(XMM4, XMM1);
+        e.Paddusb(XMM4, XMM2);
+        e.Pshufb(table, XMM4);
+        if (table != XMM0) e.Por(XMM0, table);
+    }
+    EmitStoreV128(e, rd, XMM0);
+    if (!q) EmitZeroVHi64(e, rd);
+}
+
 } // namespace
 
 // ----------------------------------------------------------------- A64Jit
@@ -3178,7 +3264,7 @@ A64Jit::~A64Jit() {
     Shutdown();
 }
 
-bool A64Jit::Init(uint8_t* fastmem_base, size_t cache_bytes) {
+bool A64Jit::Init(uint8_t* fastmem_base, size_t cache_bytes, uint64_t max_code_va) {
     if (initialized_) {
         return true;
     }
@@ -3188,24 +3274,38 @@ bool A64Jit::Init(uint8_t* fastmem_base, size_t cache_bytes) {
     }
 
     SetGuestCounterHz(kSwitch2CounterHz);
+    leaves_.reset(new (std::nothrow) Leaf[kLeafCount]{});
+    inlined_calls_.store(0, std::memory_order_relaxed);
     cntpct_base_ = __rdtsc();
 
-    void* ft = mmap(nullptr, kFlatTableMaxEntries * sizeof(uint32_t), PROT_READ | PROT_WRITE,
+    // Size the flat dispatch table to the loaded executable span (1M-entry / 4 MiB granularity,
+    // +1M headroom) instead of eagerly reserving 256 MiB of PS5 Flexible Memory for every title.
+    constexpr size_t kFlatTableMinEntries = 4u * 1024u * 1024u;
+    size_t want_entries = kFlatTableMaxEntries;
+    if (max_code_va > kFlatTableBase) {
+        const uint64_t raw_entries = ((max_code_va - kFlatTableBase) + 3ull) >> 2;
+        const uint64_t aligned = ((raw_entries + (1ull << 20)) & ~((1ull << 20) - 1ull));
+        if (aligned <= kFlatTableMinEntries) want_entries = kFlatTableMinEntries;
+        else if (aligned >= kFlatTableMaxEntries) want_entries = kFlatTableMaxEntries;
+        else want_entries = static_cast<size_t>(aligned);
+    }
+    void* ft = mmap(nullptr, want_entries * sizeof(uint32_t), PROT_READ | PROT_WRITE,
                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (ft != MAP_FAILED) {
         flat_table_ = static_cast<uint32_t*>(ft);
-        flat_table_entries_ = kFlatTableMaxEntries;
+        flat_table_entries_ = want_entries;
         flat_table_mmapped_ = true;
     } else {
-        ft = mmap(nullptr, kFlatTableFallbackEntries * sizeof(uint32_t), PROT_READ | PROT_WRITE,
+        const size_t fb = std::min(want_entries, kFlatTableFallbackEntries);
+        ft = mmap(nullptr, fb * sizeof(uint32_t), PROT_READ | PROT_WRITE,
                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (ft != MAP_FAILED) {
             flat_table_ = static_cast<uint32_t*>(ft);
-            flat_table_entries_ = kFlatTableFallbackEntries;
+            flat_table_entries_ = fb;
             flat_table_mmapped_ = true;
         } else {
-            flat_table_ = static_cast<uint32_t*>(std::calloc(kFlatTableFallbackEntries, sizeof(uint32_t)));
-            flat_table_entries_ = flat_table_ ? kFlatTableFallbackEntries : 0u;
+            flat_table_ = static_cast<uint32_t*>(std::calloc(fb, sizeof(uint32_t)));
+            flat_table_entries_ = flat_table_ ? fb : 0u;
             flat_table_mmapped_ = false;
         }
     }
@@ -3235,6 +3335,8 @@ bool A64Jit::Init(uint8_t* fastmem_base, size_t cache_bytes) {
     }
     EmitTrampoline();
     EmitFastSvcStub();
+    EmitDirtyStubs();
+    EmitReadWatchStub();
     trampoline_end_offset_ = jit_mem_.UsedBytes();
     flat_table_hi_ = 0;
     for (auto& slot : core_active_) {
@@ -3246,6 +3348,8 @@ bool A64Jit::Init(uint8_t* fastmem_base, size_t cache_bytes) {
     last_reclaim_ns_ = 0;
     quiet_sample_ns_ = init_ns_;
     quiet_sample_compiles_ = 0;
+    std::memset(hot_pcs_, 0, sizeof(hot_pcs_));
+    tier2_promotions_.store(0u, std::memory_order_relaxed);
     initialized_ = true;
     platform::Log("a64_jit: init OK (6-reg pinned + CMP/B.cond fusion + %zuM flat zero-collision dispatch) | trampoline=%p",
                   flat_table_entries_ >> 20, reinterpret_cast<void*>(trampoline_));
@@ -3253,7 +3357,12 @@ bool A64Jit::Init(uint8_t* fastmem_base, size_t cache_bytes) {
 }
 
 void A64Jit::Shutdown() {
+    StopWarmup();
+    plan_.reset();
+    plan_path_.clear();
     pending_patches_.clear();
+    leaves_.reset();
+    std::memset(hot_pcs_, 0, sizeof(hot_pcs_));
     jit_mem_.Shutdown();
     if (flat_table_) {
         if (flat_table_mmapped_) {
@@ -3269,6 +3378,7 @@ void A64Jit::Shutdown() {
     preempt_mask_rx_ = nullptr;
     trampoline_ = nullptr;
     fast_svc_stub_ = nullptr;
+    read_watch_stub_ = nullptr;
     fast_svc_fn_.store(nullptr, std::memory_order_release);
     fast_svc_user_ = nullptr;
     initialized_ = false;
@@ -3288,6 +3398,9 @@ void A64Jit::InitState(CpuState& state, uint32_t core_id, uint64_t entry_pc, uin
     state.fastmem_base = fastmem_base_;
     state.dirty_pages = dirty_pages_;
     state.dirty_pages_ptr = reinterpret_cast<uint8_t* const*>(dirty_pages_ptr_);
+    state.read_watch_table = read_watch_table_;
+    state.read_watch_fn = read_watch_fn_;
+    state.read_watch_ctx = read_watch_ctx_;
     state.cntpct_mul = cntpct_mul_;
     state.cntpct_base = cntpct_base_;
     state.preempt_ptr = reinterpret_cast<const volatile uint32_t*>(&g_zero_preempt);
@@ -3321,11 +3434,11 @@ void A64Jit::EmitTrampoline() {
     e.Push(R15);
     e.SubImm32(RSP, 8, true);
 
-    e.Mov(R14, RDI, true);
+    e.Lea(R14, RDI, kJitStateBias, true);
     e.Mov(R10, RSI, true);
     e.Load64(R15, R14, kOffFastmem);
 
-    // Load 7 pinned guest registers once on JIT entry
+    // Load 8 pinned guest registers once on JIT entry
     e.Load64(RBX, R14, kOffX(0));
     e.Load64(RBP, R14, kOffX(1));
     e.Load64(R12, R14, kOffX(2));
@@ -3371,7 +3484,7 @@ void A64Jit::EmitTrampoline() {
     e.PatchRel32(j_exit2, exit_off);
     e.PatchRel32(j_exit3, exit_off);
 
-    // Store 7 pinned guest registers back on JIT exit
+    // Store 8 pinned guest registers back on JIT exit
     e.Store64(R14, kOffX(0), RBX);
     e.Store64(R14, kOffX(1), RBP);
     e.Store64(R14, kOffX(2), R12);
@@ -3426,6 +3539,8 @@ void A64Jit::EmitFastSvcStub() {
     X64Emitter e(slice.rw, slice.capacity);
 
     e.Store32(R14, kOffSvc, RCX);
+    ReadNzcv(e);
+    e.Store32(R14, kOffNzcv, RAX);
 
     e.MovImm64(RAX, reinterpret_cast<uint64_t>(&fast_svc_fn_));
     e.Load64(RAX, RAX, 0);
@@ -3443,12 +3558,14 @@ void A64Jit::EmitFastSvcStub() {
     EmitFlushPinnedV(e); // does not clobber RAX or RCX
 
     // SysV AMD64 call: bool fast_svc_fn(RDI=CpuState*, ESI=svc_num, RDX=user)
-    e.Mov(RDI, R14, true);
+    EmitStateArg(e);
     e.Mov(RSI, RCX, false);
     e.MovImm64(RDX, reinterpret_cast<uint64_t>(&fast_svc_user_));
     e.Load64(RDX, RDX, 0);
     e.CallReg(RAX);
     e.Movzx8To32(R10, RAX);
+    e.Load32(RAX, R14, kOffNzcv);
+    WriteNzcv(e);
 
     // Unconditionally reload ALL pinned GPRs + XMMs BEFORE branching so slow exit's
     // trampoline flush writes intact architectural state back to CpuState.
@@ -3476,6 +3593,149 @@ void A64Jit::EmitFastSvcStub() {
     fast_svc_stub_ = slice.rx;
 }
 
+void A64Jit::EmitDirtyStubs() {
+    // All regions share the exact same short-store checks. Keep these with
+    // the trampoline so that even an epoch reset leaves each target valid.
+    std::memset(dirty_stubs_, 0, sizeof(dirty_stubs_));
+    JitSlice slice = jit_mem_.Reserve(2u * kDirtyStubLimit * 128u);
+    if (!slice.rw || !slice.rx) return;
+    X64Emitter e(slice.rw, slice.capacity);
+    for (uint8_t mode = 1u; mode <= 2u; ++mode) {
+        for (uint32_t width = 1; width <= kDirtyStubLimit; ++width) {
+            while (!e.Overflowed() && (e.Size() & 15u)) e.Emit8(0x90);
+            dirty_stubs_[mode - 1u][width] = slice.rx + e.Size();
+            // R8 holds the first guest byte. Only R8, R10 and flags change.
+            EmitMarkDirtyPage(e, mode, R8, 0, width);
+            e.Ret();
+        }
+    }
+    if (e.Overflowed()) {
+        std::memset(dirty_stubs_, 0, sizeof(dirty_stubs_));
+        return;
+    }
+    jit_mem_.Commit(slice, e.Size());
+}
+
+void A64Jit::EmitReadWatchStub() {
+    // Shared cold stub invoked via CallRel32Imm when a non-stack guest load hits a 1 KiB
+    // watched SSBO bloom entry. Entry: R8 = exact 64-bit guest cpu_va, RSP % 16 == 0 or 8
+    // (odd HW-RSB BL nesting depth shifts RSP by 8 bytes, so align dynamically via RBP).
+    // Preserves all live guest GPRs (RBX, RBP, R12..R15 callee-saved; RCX, RDX, RSI, RDI,
+    // R11, RAX pushed; R9 + XMM6..XMM15 flushed to CpuState). Clobbers only R8, R10, EFLAGS.
+    read_watch_stub_ = nullptr;
+    JitSlice slice = jit_mem_.Reserve(512);
+    if (!slice.rw || !slice.rx) return;
+    X64Emitter e(slice.rw, slice.capacity);
+
+    e.Push(RBP);
+    e.Mov(RBP, RSP, true);
+    e.AndImm32(RSP, -16, true);
+    e.Push(RCX);
+    e.Push(RDX);
+    e.Push(RSI);
+    e.Push(RDI);
+    e.Push(R11);
+    e.Push(RAX);
+    EmitFlushPinnedV(e);
+
+    e.Load64(RAX, R14, kOffReadWatchFn);
+    e.Test(RAX, RAX, true);
+    const size_t j_null = e.JccRel8Placeholder(CC_E);
+    e.Mov(RDI, R8, true);
+    e.Load64(RSI, R14, kOffReadWatchCtx);
+    e.CallReg(RAX);
+    e.PatchRel8(j_null, e.Size());
+
+    EmitReloadPinnedV(e);
+    e.Pop(RAX);
+    e.Pop(R11);
+    e.Pop(RDI);
+    e.Pop(RSI);
+    e.Pop(RDX);
+    e.Pop(RCX);
+    e.Mov(RSP, RBP, true);
+    e.Pop(RBP);
+    e.Ret();
+
+    if (e.Overflowed()) return;
+    jit_mem_.Commit(slice, e.Size());
+    read_watch_stub_ = slice.rx;
+}
+
+bool A64Jit::StartTranslationPlan(const TranslationPlan::Text* text, size_t n, const char* path) {
+    if (!initialized_ || !flat_table_ || !path || !*path || plan_ || !HOT_PARAM(jit_warm_plan))
+        return false;
+    auto plan = std::unique_ptr<TranslationPlan>(new (std::nothrow) TranslationPlan);
+    if (!plan || !plan->Init(fastmem_base_, kFlatTableBase, kFlatTableMaxEntries * 4ull, text, n))
+        return false;
+    plan_path_ = path;
+    plan_epoch_ = JitEpoch();
+    plan_ = std::move(plan);
+    if (!plan_->Load(path)) return true;
+    warm_stop_.store(false, std::memory_order_release);
+    warming_.store(true, std::memory_order_release);
+    warm_started_ = pthread_create(&warm_thread_, nullptr, [](void* ctx) -> void* {
+        auto* jit = static_cast<A64Jit*>(ctx);
+        jit->WarmStaticRegions();
+        jit->warming_.store(false, std::memory_order_release);
+        return nullptr;
+    }, this) == 0;
+    if (!warm_started_) warming_.store(false, std::memory_order_release);
+    return true;
+}
+
+void A64Jit::StopWarmup() {
+    if (!warm_started_) return;
+    warm_stop_.store(true, std::memory_order_release);
+    pthread_join(warm_thread_, nullptr);
+    warm_started_ = false;
+}
+
+bool A64Jit::SaveTranslationPlan() const {
+    return plan_ && !warm_started_ && JitEpoch() == plan_epoch_ && plan_->Save(plan_path_.c_str());
+}
+
+void A64Jit::WarmStaticRegions() {
+#ifndef MARIACHII_HOST_BUILD
+    (void)scePthreadSetaffinity(pthread_self(), sched::kBgAcoCpuMasks[0]);
+    (void)scePthreadSetprio(pthread_self(), sched::kPrioBgAco + 5);
+#endif
+    // No second publisher. Take the normal compilation lock for one translation
+    // at a time, yield to all cold requests and stop at any invalidation.
+    const size_t limit = std::min<size_t>(jit_mem_.TotalBytes() / 3u, 256u << 20);
+    const uint64_t begin = platform::NowNs();
+    size_t cursor = 0, built = 0;
+    while (cursor < plan_->Size() && !warm_stop_.load(std::memory_order_acquire) &&
+           plan_epoch_ == JitEpoch() && !reclaim_requested_.load(std::memory_order_acquire)) {
+        if (jit_mem_.UsedBytes() >= limit || !HOT_PARAM(jit_warm_plan)) break;
+        if (!(cursor & 127u)) {
+            uint64_t free = 0;
+            if (platform::GetCachedDmStats(&free) && free < (2048ull << 20)) break;
+            if (platform::NowNs() - begin > 45'000'000'000ull) break;
+        }
+        const uint64_t pc = plan_->Pc(cursor);
+        const size_t idx = (pc - kFlatTableBase) >> 2;
+        if (compile_waiters_.load(std::memory_order_acquire) || pthread_mutex_trylock(&compile_mutex_)) {
+            usleep(100);
+            continue;
+        }
+        if (plan_epoch_ != JitEpoch() || reclaim_requested_.load(std::memory_order_acquire)) {
+            pthread_mutex_unlock(&compile_mutex_);
+            break;
+        }
+        bool ok = true;
+        if (!__atomic_load_n(&flat_table_[idx], __ATOMIC_ACQUIRE)) {
+            ok = CompileAndPublish(pc) != nullptr;
+            if (ok) ++built;
+        }
+        pthread_mutex_unlock(&compile_mutex_);
+        if (!ok) break;
+        if (!(++cursor & 31u)) usleep(80);
+    }
+    platform::Log("a64_jit: warmed %zu translations, visited %zu/%zu sites in %.1f ms",
+                  built, cursor, plan_->Size(), static_cast<double>(platform::NowNs() - begin) / 1e6);
+}
+
 void* A64Jit::GetOrCompile(uint64_t guest_pc) {
     const uintptr_t rx_base = reinterpret_cast<uintptr_t>(jit_mem_.RxBase());
     const bool in_flat = (flat_table_ != nullptr && guest_pc >= kFlatTableBase &&
@@ -3489,7 +3749,16 @@ void* A64Jit::GetOrCompile(uint64_t guest_pc) {
         return existing;
     }
 
+#ifndef MARIACHII_PUBLIC_BUILD
+    const uint64_t queued = platform::NowNs();
+#endif
+    compile_waiters_.fetch_add(1, std::memory_order_release);
     pthread_mutex_lock(&compile_mutex_);
+    compile_waiters_.fetch_sub(1, std::memory_order_release);
+#ifndef MARIACHII_PUBLIC_BUILD
+    const uint64_t acquired = platform::NowNs();
+    queued_ns_.fetch_add(acquired - queued, std::memory_order_relaxed);
+#endif
     if (in_flat) {
         if (const uint32_t off = __atomic_load_n(&flat_table_[flat_idx], __ATOMIC_ACQUIRE); off != 0u) {
             pthread_mutex_unlock(&compile_mutex_);
@@ -3501,6 +3770,20 @@ void* A64Jit::GetOrCompile(uint64_t guest_pc) {
         cache_hits_.fetch_add(1, std::memory_order_relaxed);
         return existing;
     }
+    void* compiled = CompileAndPublish(guest_pc);
+#ifndef MARIACHII_PUBLIC_BUILD
+    cold_ns_.fetch_add(platform::NowNs() - acquired, std::memory_order_relaxed);
+    cold_blocks_.fetch_add(1, std::memory_order_relaxed);
+#endif
+    pthread_mutex_unlock(&compile_mutex_);
+    return compiled;
+}
+
+void* A64Jit::CompileAndPublish(uint64_t guest_pc) {
+    const uintptr_t rx_base = reinterpret_cast<uintptr_t>(jit_mem_.RxBase());
+    const bool in_flat = flat_table_ && guest_pc >= kFlatTableBase &&
+                         ((guest_pc - kFlatTableBase) >> 2) < flat_table_entries_;
+    const uint64_t flat_idx = in_flat ? ((guest_pc - kFlatTableBase) >> 2) : 0;
     void* compiled = CompileRegion(guest_pc);
     if (compiled != nullptr) {
         bool published_flat = false;
@@ -3539,7 +3822,105 @@ void* A64Jit::GetOrCompile(uint64_t guest_pc) {
         if (!published_flat) {
             jit_mem_.Publish(guest_pc, compiled);
         }
+        if (plan_ && plan_epoch_ == JitEpoch()) plan_->Note(guest_pc);
         compiles_.fetch_add(1, std::memory_order_relaxed);
+    }
+    return compiled;
+}
+
+void* A64Jit::MaybePromoteTier2(uint64_t guest_pc, uint32_t core_id) {
+    HotPcEntry& he = hot_pcs_[((guest_pc >> 2) * 2654435761u) & (kHotPcTableSize - 1u)];
+    const uint64_t cur_pc = __atomic_load_n(&he.pc, __ATOMIC_RELAXED);
+    uint32_t hits = 1u;
+    uint8_t promoted = 0u;
+    if (cur_pc != guest_pc) {
+        __atomic_store_n(&he.pc, guest_pc, __ATOMIC_RELAXED);
+        __atomic_store_n(&he.hits, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&he.promoted, 0u, __ATOMIC_RELEASE);
+    } else {
+        hits = __atomic_load_n(&he.hits, __ATOMIC_RELAXED);
+        if (hits < UINT32_MAX) {
+            ++hits;
+            __atomic_store_n(&he.hits, hits, __ATOMIC_RELAXED);
+        }
+        promoted = __atomic_load_n(&he.promoted, __ATOMIC_ACQUIRE);
+    }
+    if (promoted != 0u) {
+        return nullptr;
+    }
+
+    bool promote = (HOT_PARAM(jit_tier2_enable) != 0u) && (hits >= HOT_PARAM(jit_tier2_threshold));
+    if (MARIACHII_HOT_HAS_ACTIVE(hot::HotSlot::JitTier2Emit)) {
+        bool hot_ok = false;
+        bool hot_prom = false;
+        (void)core_id;
+        MARIACHII_HOT_CALL_GUARDED(
+            hot::HotSlot::JitTier2Emit, hot::HotJitOps,
+            static_cast<uint32_t>(hot::HotReaderId::GuestCore0) + (core_id % 6u),
+            should_promote_tier2, hot_ok, hot_prom, guest_pc, hits, 32u);
+        if (hot_ok) {
+            promote = hot_prom;
+        }
+    }
+    if (!promote) {
+        return nullptr;
+    }
+
+    uint8_t expected = 0u;
+    if (!__atomic_compare_exchange_n(&he.promoted, &expected, 1u, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        return nullptr;
+    }
+
+    const uintptr_t rx_base = reinterpret_cast<uintptr_t>(jit_mem_.RxBase());
+    const bool in_flat = (flat_table_ != nullptr && guest_pc >= kFlatTableBase &&
+                          ((guest_pc - kFlatTableBase) >> 2) < flat_table_entries_);
+    const uint64_t flat_idx = in_flat ? ((guest_pc - kFlatTableBase) >> 2) : 0ull;
+
+    pthread_mutex_lock(&compile_mutex_);
+    void* compiled = CompileRegion(guest_pc, /*bytes_per_insn=*/512);
+    if (compiled != nullptr) {
+        bool published_flat = false;
+        if (in_flat) {
+            const uintptr_t comp_addr = reinterpret_cast<uintptr_t>(compiled);
+            const uintptr_t rel_off = (comp_addr > rx_base) ? (comp_addr - rx_base) : 0u;
+            if (rel_off > 0u && rel_off <= UINT32_MAX) {
+                std::atomic_thread_fence(std::memory_order_release);
+                __atomic_store_n(&flat_table_[flat_idx], static_cast<uint32_t>(rel_off), __ATOMIC_RELEASE);
+                if (flat_idx + 1u > flat_table_hi_) flat_table_hi_ = static_cast<size_t>(flat_idx + 1u);
+                const size_t cidx = static_cast<size_t>(flat_idx >> kFlatChunkShift);
+                if (cidx < kFlatChunkCount) flat_table_chunk_dirty_[cidx] = 1u;
+                jit_mem_.NotePublishedBlock();
+                published_flat = true;
+                auto pit = pending_patches_.find(static_cast<uint32_t>(flat_idx));
+                if (pit != pending_patches_.end()) {
+                    auto apply_patch = [&](const PendingBranchPatch& ps) {
+                        const int64_t rel = reinterpret_cast<intptr_t>(compiled) -
+                                            (reinterpret_cast<intptr_t>(ps.rx_jmp) + 5);
+                        if (rel >= INT32_MIN && rel <= INT32_MAX) {
+                            __atomic_store_n(reinterpret_cast<int32_t*>(ps.rw_jmp + 1),
+                                             static_cast<int32_t>(rel), __ATOMIC_RELEASE);
+                            ++patches_applied_;
+                        }
+                    };
+                    for (uint8_t i = 0; i < pit->second.inline_cnt; ++i) {
+                        apply_patch(pit->second.inline_p[i]);
+                    }
+                    if (pit->second.extra) {
+                        for (const auto& ps : *pit->second.extra) apply_patch(ps);
+                    }
+                    pending_patches_.erase(pit);
+                }
+            }
+        }
+        if (!published_flat) {
+            jit_mem_.Publish(guest_pc, compiled);
+        }
+        compiles_.fetch_add(1, std::memory_order_relaxed);
+        tier2_promotions_.fetch_add(1, std::memory_order_relaxed);
+        hot::GlobalHotConfig().RecordJitTier2Promotion();
+    } else {
+        __atomic_store_n(&he.promoted, 0u, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&compile_mutex_);
     return compiled;
@@ -3599,7 +3980,13 @@ HaltReason A64Jit::RunUntilHalt(CpuState& state) {
             state.jit_epoch = cur_epoch;
         }
         prev_pc = state.pc;
-        void* code = GetOrCompile(state.pc);
+        void* code = nullptr;
+        if (HOT_PARAM(jit_tier2_enable) != 0u || MARIACHII_HOT_HAS_ACTIVE(hot::HotSlot::JitTier2Emit)) {
+            code = MaybePromoteTier2(state.pc, state.core_id);
+        }
+        if (code == nullptr) {
+            code = GetOrCompile(state.pc);
+        }
         if (code == nullptr) {
             active_slot.fetch_sub(1u, std::memory_order_acq_rel);
             if (jit_mem_.IsLazyVrange() && reclaim_retry_pc != state.pc) {
@@ -3613,7 +4000,9 @@ HaltReason A64Jit::RunUntilHalt(CpuState& state) {
             return HaltReason::InvalidInsn;
         }
         state.halt_reason = static_cast<uint32_t>(HaltReason::None);
+        state.jit_flags = PackJitFlags(state.nzcv);
         trampoline_(&state, code);
+        state.nzcv = GuestFlags(state.jit_flags);
         active_slot.fetch_sub(1u, std::memory_order_acq_rel);
         const auto reason = static_cast<HaltReason>(state.halt_reason);
         if (reason == HaltReason::SliceDone && reclaim_requested_.load(std::memory_order_acquire)) {
@@ -3630,7 +4019,7 @@ size_t A64Jit::ReclaimColdCacheNow(int restore_prio) {
     pthread_mutex_lock(&reclaim_mtx_);
 #ifndef MARIACHII_HOST_BUILD
     // Temporarily lift caller priority above guest cores (600) while staying below GPU (384)
-    // so PS5 SCHED_FIFO never stalls the ~1.5 ms quiesced clear + decommit.
+    // so runnable guest threads cannot starve the clear and decommit.
     scePthreadSetprio(pthread_self(), 595);
 #else
     (void)restore_prio;
@@ -3673,6 +4062,8 @@ size_t A64Jit::ReclaimColdCacheNow(int restore_prio) {
                 flat_table_hi_ = 0u;
             }
             pending_patches_.clear();
+            if (leaves_) std::memset(leaves_.get(), 0, kLeafCount * sizeof(Leaf));
+            std::memset(hot_pcs_, 0, sizeof(hot_pcs_));
             freed = jit_mem_.ResetAndDecommitAfterFirstChunk(trampoline_end_offset_);
             new_epoch = jit_epoch_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
         }
@@ -3689,14 +4080,28 @@ size_t A64Jit::ReclaimColdCacheNow(int restore_prio) {
     scePthreadSetprio(pthread_self(), restore_prio);
 #endif
     if (freed > 0u) {
-        last_reclaim_ns_ = platform::NowNs();
-        quiet_sample_ns_ = last_reclaim_ns_;
-        quiet_sample_compiles_ = compiles_.load(std::memory_order_relaxed);
+        const uint64_t finished = platform::NowNs();
+        // The monitor owns the quiet-window samples. An allocation failure can
+        // also enter this function on a guest core.
+        last_reclaim_ns_.store(finished, std::memory_order_release);
         platform::Log("a64_jit: reclaimed %.1f MiB cold JIT cache (epoch=%u, quiesce=%.2f ms)",
                       static_cast<double>(freed) / (1024.0 * 1024.0), new_epoch,
-                      static_cast<double>(last_reclaim_ns_ - t0) / 1e6);
+                      static_cast<double>(finished - t0) / 1e6);
     }
     pthread_mutex_unlock(&reclaim_mtx_);
+    return freed;
+}
+
+size_t A64Jit::InvalidateCache(uint32_t scope) {
+    if (!initialized_) return 0u;
+    const char* scope_name = (scope == 1u) ? "tier2" : "all";
+    pthread_mutex_lock(&compile_mutex_);
+    std::memset(hot_pcs_, 0, sizeof(hot_pcs_));
+    pthread_mutex_unlock(&compile_mutex_);
+    const size_t freed = ReclaimColdCacheNow(595);
+    const uint32_t epoch = jit_epoch_.load(std::memory_order_acquire);
+    platform::Log("a64_jit: hot_jit_invalidate scope=%s epoch=%u freed=%.1f MiB",
+                  scope_name, epoch, static_cast<double>(freed) / (1024.0 * 1024.0));
     return freed;
 }
 
@@ -3705,32 +4110,25 @@ size_t A64Jit::MaybeReclaimColdCache(uint64_t dm_free_bytes, bool on_scene_trans
     const uint64_t now_ns = platform::NowNs();
     const uint64_t cur_comp = compiles_.load(std::memory_order_relaxed);
     const size_t committed = jit_mem_.CommittedBytes();
+    const uint64_t last = last_reclaim_ns_.load(std::memory_order_acquire);
+    uint64_t high_mib = HOT_PARAM(jit_reclaim_high_mib);
+    const uint64_t low_mib = HOT_PARAM(jit_reclaim_low_mib);
+    bool hot_ok = false;
+    uint32_t hot_high_mib = 0u;
+    MARIACHII_HOT_CALL_GUARDED(hot::HotSlot::JitTier2Emit, hot::HotJitOps,
+                               hot::HotReaderId::PrefetchThread,
+                               pick_reclaim_threshold_mib, hot_ok, hot_high_mib,
+                               dm_free_bytes, static_cast<uint32_t>(committed >> 20));
+    if (hot_ok && hot_high_mib > 0u) {
+        high_mib = hot_high_mib;
+    }
+    const bool pressure = ShouldReclaimCode(dm_free_bytes, committed, on_scene_transition, high_mib, low_mib);
     if (on_scene_transition) {
-        // Scene transitions hide the quiesce + hot-set recompile invisibly behind the loading screen
-        // while keeping Fat/Slim DM Free high across map changes.
-        if (committed < (160ull * 1024 * 1024) || dm_free_bytes >= (8192ull * 1024 * 1024)) {
-            return 0u;
-        }
-        if (last_reclaim_ns_ != 0u && now_ns < last_reclaim_ns_ + 30'000'000'000ull) {
-            return 0u;
-        }
+        if (!pressure || (last && now_ns < last + 30'000'000'000ull)) return 0u;
         return ReclaimColdCacheNow();
     }
-    if (now_ns < init_ns_ + 45'000'000'000ull) {
-        quiet_sample_ns_ = now_ns;
-        quiet_sample_compiles_ = cur_comp;
-        return 0u;
-    }
-    if (last_reclaim_ns_ != 0u && now_ns < last_reclaim_ns_ + 120'000'000'000ull) {
-        quiet_sample_ns_ = now_ns;
-        quiet_sample_compiles_ = cur_comp;
-        return 0u;
-    }
-    // Mid-gameplay: only reclaim under true Fat/Slim emergency pressure (<1.75 GiB free)
-    // or very large committed JIT caches (>=448 MiB), avoiding 300+ ms recompile storms at 2-5 GiB free.
-    const bool emergency_dm = dm_free_bytes < (1792ull * 1024 * 1024);
-    const bool huge_cache = committed >= (448ull * 1024 * 1024);
-    if (committed < (192ull * 1024 * 1024) || (!emergency_dm && !huge_cache)) {
+    if (!pressure || now_ns < init_ns_ + 45'000'000'000ull ||
+        (last && now_ns < last + 120'000'000'000ull)) {
         quiet_sample_ns_ = now_ns;
         quiet_sample_compiles_ = cur_comp;
         return 0u;
@@ -3788,8 +4186,31 @@ inline void EmitVectorFpMinMax4S(X64Emitter& e, bool is_max, bool is_nm) {
 
 // ----------------------------------------------------------------- A64 Region Compiler
 
+// Only straight-line, position-independent translations ending in RET X30
+// can be spliced into a direct caller. Exclude LR writes, writeback loads,
+// NZCV producers, control transfers, and instructions that can call helpers.
+// ADR(P) is already lowered to the original absolute guest address.
+static bool ReusableLeaf(const uint32_t* words, size_t body) {
+    if (body > 8 || words[body] != 0xd65f03c0u) return false;
+    for (size_t i = 0; i < body; ++i) {
+        const uint32_t w = words[i];
+        if ((w & 31u) == 30u) return false;
+        if (w == 0xd503201fu || (w & ~31u) == 0xd53bd040u || (w & ~31u) == 0xd53bd060u ||
+            (w & 0x1f000000u) == 0x10000000u || // ADR, ADRP
+            (w & 0x3f800000u) == 0x11000000u || // ADD, SUB immediate
+            (w & 0x3f200000u) == 0x0b000000u || // ADD, SUB shifted
+            ((w & 0x1f000000u) == 0x0a000000u && (w & 0x60000000u) != 0x60000000u) ||
+            (w & 0x7f800000u) == 0x52800000u || // MOVZ
+            (w & 0x7f800000u) == 0x72800000u || // MOVK
+            (w & 0x3fc00000u) == 0x39400000u)   // unsigned immediate LDR
+            continue;
+        return false;
+    }
+    return true;
+}
+
 void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
-    constexpr size_t kMaxInsns = 256;
+    constexpr size_t kMaxInsns = TranslationPlan::kDecodeBytes / sizeof(uint32_t);
     const auto* guest_code = reinterpret_cast<const uint32_t*>(fastmem_base_ + entry_pc);
 
     size_t count = 0;
@@ -4066,13 +4487,44 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
     std::vector<ColdStub> cold_stubs;
     cold_stubs.reserve(32);
 
+    const bool compact_marks = HOT_PARAM(jit_compact_marks) != 0u;
+    const bool use_leaves = leaves_ && HOT_PARAM(jit_leaf_inline);
+    auto leaf_index = [](uint64_t pc) { return ((pc >> 2) ^ (pc >> 14)) & (kLeafCount - 1u); };
+    size_t leaf_length = SIZE_MAX;
+    unsigned spliced = 0;
     auto emit_dirty_for_insn = [&](size_t ii, Reg addr_r, int32_t disp, uint32_t span, uint32_t rn_reg) {
         if (track_dirty == 0u || rn_reg == 31u || dirty_skip[ii]) return;
         if (dirty_coal_span[ii] != 0u) {
-            EmitMarkDirtyPage(e, track_dirty, addr_r, dirty_coal_disp[ii], dirty_coal_span[ii], R8, R10, &cold_stubs);
-        } else {
-            EmitMarkDirtyPage(e, track_dirty, addr_r, disp, span, R8, R10, &cold_stubs);
+            disp = dirty_coal_disp[ii];
+            span = dirty_coal_span[ii];
         }
+        if (compact_marks && span <= kDirtyStubLimit) {
+            const auto* target = dirty_stubs_[track_dirty - 1u][span];
+            if (target && slice.rx && slice.capacity < INT32_MAX &&
+                reinterpret_cast<intptr_t>(slice.rx) - reinterpret_cast<intptr_t>(target) <=
+                    INT32_MAX - static_cast<intptr_t>(slice.capacity)) {
+                if (disp) e.Lea(R8, addr_r, disp, true);
+                else e.Mov(R8, addr_r, true);
+                const intptr_t next = reinterpret_cast<intptr_t>(slice.rx) + static_cast<intptr_t>(e.Size()) + 5;
+                e.CallDirtyTracker(static_cast<int32_t>(reinterpret_cast<intptr_t>(target) - next));
+                return;
+            }
+        }
+        EmitMarkDirtyPage(e, track_dirty, addr_r, disp, span, R8, R10, &cold_stubs);
+    };
+    const bool track_read_watch = (read_watch_table_ != nullptr && read_watch_stub_ != nullptr &&
+                                   slice.rx != nullptr && slice.capacity < INT32_MAX);
+    auto emit_read_watch = [&](Reg addr_r, int32_t disp, uint32_t rn_reg) {
+        if (!track_read_watch || rn_reg == 31u) return;
+        if (disp != 0) e.Lea(R8, addr_r, disp, true);
+        else e.Mov(R8, addr_r, true);
+        e.Mov(R10, R8, true);
+        e.ShrImm(R10, kReadWatchShift, true);
+        e.AndImm32(R10, static_cast<uint32_t>(kReadWatchMask), false);
+        e.Load64(RAX, R14, kOffReadWatchTable);
+        e.CmpMem8IndexedImm(RAX, R10, 0, 0);
+        const size_t j_hit = e.JccRel32Placeholder(CC_NE);
+        cold_stubs.push_back({ColdStub::ReadWatch, j_hit, 0, false, e.Size()});
     };
 
     std::vector<size_t> insn_x64_off(count + 1, 0);
@@ -4171,6 +4623,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             break;
         }
         insn_x64_off[idx] = e.Size();
+        if (is_branch_target[idx]) e.ForgetGpr();
         const uint64_t pc = entry_pc + idx * 4;
         if (is_back_target[idx]) {
             // 1-uop RIP-relative loop safepoint (13 B inline; per-core verification + exit live in cold tail).
@@ -4292,7 +4745,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             if (sysreg == 0xDE82u) { e.Load64(RAX, R14, kOffTpidr); StoreGuestReg(e, rt, RAX, true); continue; }
             if (sysreg == 0xDE83u) { e.Load64(RAX, R14, kOffTpidrro); StoreGuestReg(e, rt, RAX, true); continue; }
             if (sysreg == 0xDA10u) { // NZCV (bits [31:28], upper bits zero)
-                e.Load32(RAX, R14, kOffNzcv);
+                ReadNzcv(e);
                 StoreGuestReg(e, rt, RAX, true);
                 continue;
             }
@@ -4326,8 +4779,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             }
             if (sysreg == 0xDA10u) { // MSR NZCV, Xt
                 LoadGuestReg(e, RAX, rt, false);
-                e.AndImm32(RAX, 0xF0000000u, false);
-                e.Store32(R14, kOffNzcv, RAX);
+                WriteNzcv(e);
                 continue;
             }
             if (sysreg == 0xDA20u || sysreg == 0xDA21u || // MSR FPCR / FPSR -> accept
@@ -4365,6 +4817,35 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                 are_flags_dead_at_target(tidx, target_pc);
             Cc xcc{};
             if (A64CondToX64AfterSub(cond, &xcc)) {
+                // Keep a loop counter update and its branch on the same set of
+                // host flags. MOV, LAHF and SETO preserve the branch condition.
+                const bool alu_imm = (insn & 0x3f800000u) == 0x31000000u;
+                const bool alu_reg = (insn & 0x3fe0fc00u) == 0x2b000000u;
+                const uint32_t rd = insn & 31u;
+                if ((alu_imm || alu_reg) && rd != 31u) {
+                    const bool is64 = (insn >> 31) != 0;
+                    const bool sub = (insn & (1u << 30)) != 0;
+                    const uint32_t rn = (insn >> 5) & 31u;
+                    Reg dst = RAX;
+                    if (rn != rd || !GetPinnedReg(rd, false, &dst))
+                        LoadGuestReg(e, dst, rn, is64, alu_imm);
+                    if (alu_imm) {
+                        const int32_t imm = static_cast<int32_t>(((insn >> 10) & 4095u)
+                                                                << ((insn & (1u << 22)) ? 12 : 0));
+                        if (sub) e.SubImm32(dst, imm, is64);
+                        else e.AddImm32(dst, imm, is64);
+                    } else {
+                        const Reg rhs = ReadGuestRegRef(e, (insn >> 16) & 31u, RCX, is64);
+                        if (sub) e.Sub(dst, rhs, is64);
+                        else e.Add(dst, rhs, is64);
+                    }
+                    StoreGuestReg(e, rd, dst, true);
+                    if (!sub) e.Cmc();
+                    if (!flags_dead) SaveCompareFlags(e);
+                    emit_cond_branch(xcc, rel, tidx, target_pc);
+                    insn_x64_off[++idx] = e.Size();
+                    continue;
+                }
                 const bool is_cmp_reg = ((insn & 0x7FE0001Fu) == 0x6B00001Fu); // SUBS XZR, Rn, Rm (shift 0)
                 const bool is_cmp_imm = ((insn & 0x7F00001Fu) == 0x7100001Fu); // SUBS XZR, Rn, #imm
                 if (is_cmp_reg || is_cmp_imm) {
@@ -4388,15 +4869,8 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                         matched = true;
                     }
                     if (matched) {
-                        if (flags_dead) {
-                            emit_cond_branch(xcc, rel, tidx, target_pc);
-                        } else {
-                            e.Setcc(xcc, RAX);
-                            CaptureFlags(e, true);
-                            e.Movzx8To32(RAX, RAX);
-                            e.Test(RAX, RAX, false);
-                            emit_cond_branch(CC_NE, rel, tidx, target_pc);
-                        }
+                        if (!flags_dead) SaveCompareFlags(e);
+                        emit_cond_branch(xcc, rel, tidx, target_pc);
                         insn_x64_off[idx + 1] = e.Size();
                         ++idx; // consumed B.cond!
                         continue;
@@ -4473,10 +4947,9 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             }
         }
 
-        // 4b. Fused CMP (SUBS XZR, Rn, Rm/#imm) + CSEL/CSINC/CSINV/CSNEG when flags are dead
+        // 4b. Fused CMP (SUBS XZR, Rn, Rm/#imm) + CSEL/CSINC/CSINV/CSNEG
         if (idx + 1 < count && !is_branch_target[idx + 1] &&
-            (guest_code[idx + 1] & 0x1FE00800u) == 0x1A800000u &&
-            AreFlagsDeadAt(guest_code, count, idx + 2)) {
+            (guest_code[idx + 1] & 0x1FE00800u) == 0x1A800000u) {
             const uint32_t next_insn = guest_code[idx + 1];
             const uint32_t cond = (next_insn >> 12) & 15u;
             Cc xcc{};
@@ -4505,6 +4978,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                     const Reg lhs = ReadGuestRegRef(e, (insn >> 5) & 31u, RAX, cmp64, true);
                     e.CmpImm32(lhs, imm, cmp64);
                 }
+                if (!AreFlagsDeadAt(guest_code, count, idx + 2)) SaveCompareFlags(e);
                 e.Cmovcc(xcc, R10, R8, sel64);
                 StoreGuestReg(e, sel_rd, R10, sel64);
                 insn_x64_off[idx + 1] = e.Size();
@@ -4522,6 +4996,17 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             if (is_bl) {
                 e.MovImm64(RAX, pc + 4);
                 e.Store64(R14, kOffX(30), RAX);
+                // A cold or evicted callee still takes the regular direct
+                // call. Never probe an unexecuted target's guest mapping.
+                if (use_leaves && spliced < 8u) {
+                    const Leaf& leaf = leaves_[leaf_index(target_pc)];
+                    if (leaf.source && leaf.pc == target_pc) {
+                        e.ForgetGpr();
+                        for (uint32_t n = 0; n < leaf.bytes; ++n) e.Emit8(leaf.source[n]);
+                        ++spliced;
+                        continue;
+                    }
+                }
                 if (idx + 1 == count || guest_code[idx + 1] != 0x00000000u) {
                     // Push expected guest return PC + native CALL (16B aligned, paired with RET 8!)
                     // Falls straight through into idx+1 (or chains to pc+4 at region tail) with 0-cycle HW RAS!
@@ -4559,6 +5044,9 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             const bool is_blr = (insn & 0xFFFFFC1Fu) == 0xD63F0000u ||
                                 (insn & 0xFFFFFB1Fu) == 0xD63F081Fu ||
                                 (insn & 0xFFFFFB00u) == 0xD73F0800u;
+            if (use_leaves && idx + 1 == count && e.Size() <= 80 && cold_stubs.empty() &&
+                fixups.empty() && local_patches.empty() && ReusableLeaf(guest_code, idx))
+                leaf_length = e.Size();
             LoadGuestReg(e, R10, rn, true);
             if (is_blr) {
                 e.MovImm64(RAX, pc + 4);
@@ -4632,8 +5120,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             const int64_t rel = SignExtend((insn >> 5) & 0x7FFFFu, 19);
             const int64_t tidx = static_cast<int64_t>(idx) + rel;
             const uint64_t target_pc = pc + static_cast<uint64_t>(rel * 4);
-            EvalA64Cond(e, cond);
-            emit_cond_branch(CC_NE, rel, tidx, target_pc);
+            emit_cond_branch(EmitCondition(e, cond), rel, tidx, target_pc);
             continue;
         }
 
@@ -4793,8 +5280,9 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                     else if (opc == 1) e.Or(RAX, RCX, is64);
                     else e.Xor(RAX, RCX, is64);
                 }
-                if (opc == 3) CaptureFlags(e, false, true);
-                StoreGuestReg(e, rd, RAX, is64, opc != 3);
+                if (opc == 3) CaptureFlags(e, false);
+                // The native 32-bit logical operation already zeroed the upper half.
+                StoreGuestReg(e, rd, RAX, true, opc != 3);
                 continue;
             }
         }
@@ -4825,17 +5313,20 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                         else if (dst_pin != src || !is64) e.Mov(dst_pin, src, is64);
                     }
                     continue;
-                } else if (rd == rn && is64 && imm != 0 && rd != 31u) {
-                    if (is_sub) e.SubMemImm32(R14, kOffX(rd), imm, true);
-                    else e.AddMemImm32(R14, kOffX(rd), imm, true);
-                    continue;
                 }
+                // Keep the result available to the next address calculation.
+                // Memory RMW followed by a dependent address load serializes both.
+                const Reg src = ReadGuestRegRef(e, rn, RAX, is64, true);
+                if (imm) e.Lea(RAX, src, is_sub ? -imm : imm, is64);
+                else e.Mov(RAX, src, is64);
+                StoreGuestReg(e, rd, RAX, true, true);
+                continue;
             }
             LoadGuestReg(e, RAX, rn, is64, true);
             if (is_sub) e.SubImm32(RAX, imm, is64);
             else e.AddImm32(RAX, imm, is64);
-            if (sets_flags) CaptureFlags(e, is_sub);
-            StoreGuestReg(e, rd, RAX, is64, !sets_flags);
+            CaptureFlags(e, is_sub);
+            StoreGuestReg(e, rd, RAX, true);
             continue;
         }
 
@@ -4851,13 +5342,15 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             const uint32_t rd = insn & 31u;
 
             Reg dst_pin{};
-            if (!sets_flags && GetPinnedReg(rd, false, &dst_pin)) {
-                if (!is_sub && shift_type == 0 && imm6 <= 3u && rn != 31u && rm != 31u) {
-                    const Reg r1 = ReadGuestRegRef(e, rn, RAX, is64);
-                    const Reg r2 = ReadGuestRegRef(e, rm, RCX, is64);
-                    e.LeaIndexedScale(dst_pin, r1, r2, imm6, 0, is64);
-                    continue;
-                }
+            const bool direct = !sets_flags && GetPinnedReg(rd, false, &dst_pin);
+            if (!sets_flags && !is_sub && shift_type == 0 && imm6 <= 3u && rn != 31u && rm != 31u) {
+                const Reg r1 = ReadGuestRegRef(e, rn, RAX, is64);
+                const Reg r2 = ReadGuestRegRef(e, rm, RCX, is64);
+                e.LeaIndexedScale(direct ? dst_pin : RAX, r1, r2, imm6, 0, is64);
+                if (!direct) StoreGuestReg(e, rd, RAX, true);
+                continue;
+            }
+            if (direct) {
                 if (rd == rn && imm6 == 0) {
                     const Reg rhs = ReadGuestRegRef(e, rm, RCX, is64);
                     if (is_sub) e.Sub(dst_pin, rhs, is64);
@@ -4882,7 +5375,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             if (is_sub) e.Sub(RAX, RCX, is64);
             else e.Add(RAX, RCX, is64);
             if (sets_flags) CaptureFlags(e, is_sub);
-            StoreGuestReg(e, rd, RAX, is64);
+            StoreGuestReg(e, rd, RAX, true);
             continue;
         }
 
@@ -4903,7 +5396,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             if (is_sub) e.Sub(RAX, RCX, is64);
             else e.Add(RAX, RCX, is64);
             if (sets_flags) CaptureFlags(e, is_sub);
-            StoreGuestReg(e, rd, RAX, is64, !sets_flags);
+            StoreGuestReg(e, rd, RAX, true, !sets_flags);
             continue;
         }
 
@@ -4945,8 +5438,8 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             if (opc == 0 || opc == 3) e.And(RAX, RCX, is64);
             else if (opc == 1) e.Or(RAX, RCX, is64);
             else e.Xor(RAX, RCX, is64);
-            if (opc == 3) CaptureFlags(e, false, true);
-            StoreGuestReg(e, rd, RAX, is64);
+            if (opc == 3) CaptureFlags(e, false);
+            StoreGuestReg(e, rd, RAX, true);
             continue;
         }
 
@@ -5310,14 +5803,12 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             const uint32_t rn = (insn >> 5) & 31u;
             const uint32_t rd = insn & 31u;
 
-            EvalA64Cond(e, cond);
             LoadGuestReg(e, R8, rn, is64);
             LoadGuestReg(e, R10, rm, is64);
             if (is_inv && is_inc) e.Neg(R10, is64);
             else if (is_inv) e.Not(R10, is64);
             else if (is_inc) e.AddImm32(R10, 1, is64);
-            e.Test(RAX, RAX, false);
-            e.Cmovcc(CC_NE, R10, R8, is64);
+            e.Cmovcc(EmitCondition(e, cond), R10, R8, is64);
             StoreGuestReg(e, rd, R10, is64);
             continue;
         }
@@ -5332,8 +5823,8 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             const uint32_t rn = (insn >> 5) & 31u;
             const uint32_t nzcv_imm = insn & 15u;
 
-            EvalA64Cond(e, cond);
-            const size_t use_imm = e.JccRel32Placeholder(CC_E);
+            const auto cc = EmitCondition(e, cond);
+            const size_t use_imm = e.JccRel32Placeholder(static_cast<Cc>(cc ^ 1u));
             LoadGuestReg(e, RAX, rn, is64);
             if (is_imm) {
                 if (is_sub) e.SubImm32(RAX, static_cast<int32_t>(rm_or_imm5), is64);
@@ -5346,7 +5837,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             CaptureFlags(e, is_sub);
             const size_t done = e.JmpRel32Placeholder();
             e.PatchRel32(use_imm, e.Size());
-            e.StoreImm32(R14, kOffNzcv, nzcv_imm << 28);
+            e.StoreImm32(R14, kOffJitFlags, PackJitFlags(nzcv_imm << 28));
             e.PatchRel32(done, e.Size());
             continue;
         }
@@ -5411,6 +5902,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                 }
                 const int32_t disp0 = no_wb ? off : 0;
                 if (is_load) {
+                    emit_read_watch(base_r, disp0, rn);
                     Reg p0{}, p1{};
                     const bool d0 = (rt != 31u) && GetPinnedReg(rt, false, &p0) && p0 != base_r;
                     const Reg dst0 = d0 ? p0 : RAX;
@@ -5426,8 +5918,8 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                         e.LoadIndexed32(dst0, R15, base_r, disp0);
                         e.LoadIndexed32(dst1, R15, base_r, disp0 + 4);
                     }
-                    if (!d0) StoreGuestReg(e, rt, RAX, is64 || is_sw);
-                    if (!d1) StoreGuestReg(e, rt2, RDX, is64 || is_sw);
+                    if (!d0) StoreGuestReg(e, rt, RAX, true);
+                    if (!d1) StoreGuestReg(e, rt2, RDX, true);
                 } else {
                     const Reg v0 = ReadGuestRegRef(e, rt, RAX, is64);
                     const Reg v1 = ReadGuestRegRef(e, rt2, RDX, is64);
@@ -5461,6 +5953,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                 const int32_t disp0 = (mode == 0 || mode == 2) ? off : 0;
                 if (opc == 2) {
                     if (is_load) {
+                        emit_read_watch(base_r, disp0, rn);
                         EmitFastLoadV128(e, rt, R15, base_r, disp0);
                         EmitFastLoadV128(e, rt2, R15, base_r, disp0 + 16);
                     } else {
@@ -5470,6 +5963,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                     }
                 } else if (opc == 1) { // 64-bit D-reg
                     if (is_load) {
+                        emit_read_watch(base_r, disp0, rn);
                         EmitFastLoadVd(e, rt, R15, base_r, disp0);
                         EmitFastLoadVd(e, rt2, R15, base_r, disp0 + 8);
                     } else {
@@ -5479,6 +5973,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                     }
                 } else { // 32-bit S-reg
                     if (is_load) {
+                        emit_read_watch(base_r, disp0, rn);
                         EmitFastLoadVs(e, rt, R15, base_r, disp0);
                         EmitFastLoadVs(e, rt2, R15, base_r, disp0 + 4);
                     } else {
@@ -5516,6 +6011,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                     emit_dirty_for_insn(idx, base_idx, disp, 1u << size, rn);
                     continue;
                 } else if (opc == 1) { // LDR (unsigned) — load directly into pinned dst when possible
+                    emit_read_watch(base_idx, disp, rn);
                     Reg dst = RAX;
                     Reg pinned{};
                     const bool direct = (rt != 31u) && GetPinnedReg(rt, false, &pinned);
@@ -5524,9 +6020,10 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                     else if (size == 2) e.LoadIndexed32(dst, R15, base_idx, disp);
                     else if (size == 1) e.LoadIndexed16Zx(dst, R15, base_idx, disp);
                     else e.LoadIndexed8Zx(dst, R15, base_idx, disp);
-                    if (!direct) StoreGuestReg(e, rt, RAX, size == 3);
+                    if (!direct) StoreGuestReg(e, rt, RAX, true);
                     continue;
                 } else if (opc == 2 || opc == 3) { // LDRSW / LDRSH / LDRSB
+                    emit_read_watch(base_idx, disp, rn);
                     const bool is64_dst = (opc == 2);
                     Reg dst = RAX;
                     Reg pinned{};
@@ -5540,8 +6037,10 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                 }
             } else if (size == 0 && (opc == 2 || opc == 3)) {
                 const int32_t disp = static_cast<int32_t>(imm12 << 4);
-                if (opc == 3) EmitFastLoadV128(e, rt, R15, base_idx, disp);
-                else {
+                if (opc == 3) {
+                    emit_read_watch(base_idx, disp, rn);
+                    EmitFastLoadV128(e, rt, R15, base_idx, disp);
+                } else {
                     EmitFastStoreV128(e, R15, base_idx, disp, rt, false);
                     emit_dirty_for_insn(idx, base_idx, disp, 16u, rn);
                 }
@@ -5550,6 +6049,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                 // Scalar FP/SIMD LDR/STR B (8-bit) / H (16-bit) / S (32-bit) / D (64-bit)
                 const int32_t disp = static_cast<int32_t>(imm12 << size);
                 if (opc == 1) {
+                    emit_read_watch(base_idx, disp, rn);
                     if (size == 3) { EmitFastLoadVd(e, rt, R15, base_idx, disp); }
                     else if (size == 2) { EmitFastLoadVs(e, rt, R15, base_idx, disp); }
                     else {
@@ -5604,6 +6104,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                     else e.StoreIndexed8(R15, base_r, disp, val);
                     emit_dirty_for_insn(idx, base_r, disp, 1u << size, rn);
                 } else if (opc == 1) {
+                    emit_read_watch(base_r, disp, rn);
                     Reg dst = RAX, pinned{};
                     const bool direct = (rt != 31u) && GetPinnedReg(rt, false, &pinned);
                     if (direct) dst = pinned;
@@ -5611,8 +6112,9 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                     else if (size == 2) e.LoadIndexed32(dst, R15, base_r, disp);
                     else if (size == 1) e.LoadIndexed16Zx(dst, R15, base_r, disp);
                     else e.LoadIndexed8Zx(dst, R15, base_r, disp);
-                    if (!direct) StoreGuestReg(e, rt, RAX, size == 3);
+                    if (!direct) StoreGuestReg(e, rt, RAX, true);
                 } else {
+                    emit_read_watch(base_r, disp, rn);
                     const bool is64_dst = (opc == 2);
                     Reg dst = RAX, pinned{};
                     const bool direct = is64_dst && (rt != 31u) && GetPinnedReg(rt, false, &pinned);
@@ -5639,12 +6141,15 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                     }
                     const int32_t disp = (mode == 0) ? imm9 : 0;
                     if (is_q) {
-                        if (opc == 3) EmitFastLoadV128(e, rt, R15, base_r, disp);
-                        else {
+                        if (opc == 3) {
+                            emit_read_watch(base_r, disp, rn);
+                            EmitFastLoadV128(e, rt, R15, base_r, disp);
+                        } else {
                             EmitFastStoreV128(e, R15, base_r, disp, rt, false);
                             emit_dirty_for_insn(idx, base_r, disp, 16u, rn);
                         }
                     } else if (opc == 1) {
+                        emit_read_watch(base_r, disp, rn);
                         if (size == 3) EmitFastLoadVd(e, rt, R15, base_r, disp);
                         else if (size == 2) EmitFastLoadVs(e, rt, R15, base_r, disp);
                         else {
@@ -5704,6 +6209,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                     else e.StoreIndexed8(R15, RCX, 0, val);
                     if (rn != 31u) EmitMarkDirtyPage(e, track_dirty, RCX, 0, 1u << size);
                 } else if (opc == 1) {
+                    emit_read_watch(RCX, 0, rn);
                     Reg dst = RAX, pinned{};
                     const bool direct = (rt != 31u) && GetPinnedReg(rt, false, &pinned);
                     if (direct) dst = pinned;
@@ -5711,8 +6217,9 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                     else if (size == 2) e.LoadIndexed32(dst, R15, RCX, 0);
                     else if (size == 1) e.LoadIndexed16Zx(dst, R15, RCX, 0);
                     else e.LoadIndexed8Zx(dst, R15, RCX, 0);
-                    if (!direct) StoreGuestReg(e, rt, RAX, size == 3);
+                    if (!direct) StoreGuestReg(e, rt, RAX, true);
                 } else {
+                    emit_read_watch(RCX, 0, rn);
                     const bool is64_dst = (opc == 2);
                     Reg dst = RAX, pinned{};
                     const bool direct = is64_dst && (rt != 31u) && GetPinnedReg(rt, false, &pinned);
@@ -5731,6 +6238,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                 LoadGuestReg(e, RDX, rm, true);
                 ApplyExtend(e, RDX, option, shift_amt, true);
                 e.Add(RCX, RDX, true);
+                if (is_load) emit_read_watch(RCX, 0, rn);
                 if (is_q) {
                     if (is_load) EmitFastLoadV128(e, rt, R15, RCX, 0);
                     else EmitFastStoreV128(e, R15, RCX, 0, rt, (rn != 31u) ? track_dirty : 0u);
@@ -5781,11 +6289,12 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             const uint32_t rn = (insn >> 5) & 31u;
             const uint32_t rt = insn & 31u;
             LoadGuestReg(e, RCX, rn, true, true);
+            emit_read_watch(RCX, 0, rn);
             if (size == 3) e.LoadIndexed64(RAX, R15, RCX, 0);
             else if (size == 2) e.LoadIndexed32(RAX, R15, RCX, 0);
             else if (size == 1) e.LoadIndexed16Zx(RAX, R15, RCX, 0);
             else e.LoadIndexed8Zx(RAX, R15, RCX, 0);
-            StoreGuestReg(e, rt, RAX, size == 3);
+            StoreGuestReg(e, rt, RAX, true);
             continue;
         }
         if ((insn & 0x3FFFFC00u) == 0x089FFC00u) {
@@ -5818,12 +6327,14 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                 if (rn != 31u) EmitMarkDirtyPage(e, track_dirty, RCX, imm9, 1u << size);
                 e.Mfence();
             } else if (opc == 1) {
+                emit_read_watch(RCX, imm9, rn);
                 if (size == 3) e.LoadIndexed64(RAX, R15, RCX, imm9);
                 else if (size == 2) e.LoadIndexed32(RAX, R15, RCX, imm9);
                 else if (size == 1) e.LoadIndexed16Zx(RAX, R15, RCX, imm9);
                 else e.LoadIndexed8Zx(RAX, R15, RCX, imm9);
-                StoreGuestReg(e, rt, RAX, size == 3);
+                StoreGuestReg(e, rt, RAX, true);
             } else {
+                emit_read_watch(RCX, imm9, rn);
                 const bool is64_dst = (opc == 2);
                 if (size == 2) e.LoadIndexed32Sx64(RAX, R15, RCX, imm9);
                 else if (size == 1) e.LoadIndexed16Sx64(RAX, R15, RCX, imm9);
@@ -5840,6 +6351,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             const uint32_t rn = (insn >> 5) & 31u;
             const uint32_t rt = insn & 31u;
             LoadGuestReg(e, RCX, rn, true, true);
+            emit_read_watch(RCX, 0, rn);
             EmitLoadExclusiveNarrow(e, insn >> 30);
             StoreGuestReg(e, rt, RAX, false);
             continue;
@@ -5861,6 +6373,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             const uint32_t rn = (insn >> 5) & 31u;
             const uint32_t rt = insn & 31u;
             LoadGuestReg(e, RCX, rn, true, true);
+            emit_read_watch(RCX, 0, rn);
             if (is64) e.LoadIndexed64(RAX, R15, RCX, 0);
             else e.LoadIndexed32(RAX, R15, RCX, 0);
             e.Store64(R14, kOffExclAddr, RCX);
@@ -6067,7 +6580,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             const uint32_t op = (insn >> 12) & 0xFu;
             if (ftype == 3u && op <= 8u) {
                 e.Push(RDI); e.Push(RSI); e.Push(R11);
-                e.Mov(RDI, R14, true); e.MovImm32(RSI, insn);
+                EmitStateArg(e); e.MovImm32(RSI, insn);
                 e.MovImm64(RAX, reinterpret_cast<uint64_t>(&MariachiiScalarFp16));
                 EmitFlushPinnedV(e);
                 e.CallReg(RAX);
@@ -6143,7 +6656,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
         // 28a2. Scalar FP 3-source: FMADD / FMSUB / FNMADD / FNMSUB (S/D: 0x1F000000..0x1F600000, H: 0x1FC00000)
         if ((insn & 0xFFC00000u) == 0x1FC00000u) {
             e.Push(RDI); e.Push(RSI); e.Push(R11);
-            e.Mov(RDI, R14, true); e.MovImm32(RSI, insn);
+            EmitStateArg(e); e.MovImm32(RSI, insn);
             e.MovImm64(RAX, reinterpret_cast<uint64_t>(&MariachiiScalarFp16));
             EmitFlushPinnedV(e);
             e.CallReg(RAX);
@@ -6227,7 +6740,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                         e.Store64(R14, kOffX(rn), RAX);
                     }
                     e.Push(RDI); e.Push(RSI); e.Push(R11);
-                    e.Mov(RDI, R14, true); e.MovImm32(RSI, insn);
+                    EmitStateArg(e); e.MovImm32(RSI, insn);
                     e.MovImm64(RAX, reinterpret_cast<uint64_t>(&MariachiiScalarFp16));
                     EmitFlushPinnedV(e);
                     e.CallReg(RAX);
@@ -6239,7 +6752,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                     rmode_op == 0x08u || rmode_op == 0x09u || rmode_op == 0x10u || rmode_op == 0x11u ||
                     rmode_op == 0x18u || rmode_op == 0x19u) {
                     e.Push(RDI); e.Push(RSI); e.Push(R11);
-                    e.Mov(RDI, R14, true); e.MovImm32(RSI, insn);
+                    EmitStateArg(e); e.MovImm32(RSI, insn);
                     e.MovImm64(RAX, reinterpret_cast<uint64_t>(&MariachiiScalarFpToInt));
                     EmitFlushPinnedV(e);
                     e.CallReg(RAX);
@@ -6325,7 +6838,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                     }
                     const size_t j_ok = e.JccRel32Placeholder(CC_NE);
                     e.Push(RDI); e.Push(RSI); e.Push(R11);
-                    e.Mov(RDI, R14, true); e.MovImm32(RSI, insn);
+                    EmitStateArg(e); e.MovImm32(RSI, insn);
                     e.MovImm64(RAX, reinterpret_cast<uint64_t>(&MariachiiScalarFpToInt));
                     EmitFlushPinnedV(e);
                     e.CallReg(RAX);
@@ -6342,7 +6855,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                     e.Test(RCX, RCX, true);
                     const size_t j_ok = e.JccRel32Placeholder(CC_E);
                     e.Push(RDI); e.Push(RSI); e.Push(R11);
-                    e.Mov(RDI, R14, true); e.MovImm32(RSI, insn);
+                    EmitStateArg(e); e.MovImm32(RSI, insn);
                     e.MovImm64(RAX, reinterpret_cast<uint64_t>(&MariachiiScalarFpToInt));
                     EmitFlushPinnedV(e);
                     e.CallReg(RAX);
@@ -6359,7 +6872,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                 e.Push(RDI);
                 e.Push(RSI);
                 e.Push(R11);
-                e.Mov(RDI, R14, true);
+                EmitStateArg(e);
                 e.MovImm32(RSI, insn);
                 e.MovImm64(RAX, reinterpret_cast<uint64_t>(&MariachiiScalarFpToInt));
                 EmitFlushPinnedV(e);
@@ -6406,7 +6919,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             const uint32_t ftype = (insn >> 22) & 3u;
             if (ftype == 3u) {
                 e.Push(RDI); e.Push(RSI); e.Push(R11);
-                e.Mov(RDI, R14, true); e.MovImm32(RSI, insn);
+                EmitStateArg(e); e.MovImm32(RSI, insn);
                 e.MovImm64(RAX, reinterpret_cast<uint64_t>(&MariachiiScalarFp16));
                 EmitFlushPinnedV(e);
                 e.CallReg(RAX);
@@ -6433,14 +6946,14 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             //   Less  (CF=1, ZF=0, PF=0): N=1      (0x80000000)
             //   Greater (CF=0, ZF=0):     C=1      (0x20000000)
             //   Unordered (PF=1):         C=1, V=1 (0x30000000)
-            e.MovImm32(RAX, 0x20000000u); // default: Greater (C=1)
-            e.MovImm32(R8, 0x80000000u);  // Less (N=1)
+            e.MovImm32(RAX, PackJitFlags(0x20000000u)); // default: Greater (C=1)
+            e.MovImm32(R8, PackJitFlags(0x80000000u));  // Less (N=1)
             e.Cmovcc(CC_B, RAX, R8, false);
-            e.MovImm32(RCX, 0x60000000u);  // Equal (Z=1, C=1)
+            e.MovImm32(RCX, PackJitFlags(0x60000000u));  // Equal (Z=1, C=1)
             e.Cmovcc(CC_E, RAX, RCX, false);
-            e.MovImm32(R10, 0x30000000u); // Unordered (C=1, V=1)
+            e.MovImm32(R10, PackJitFlags(0x30000000u)); // Unordered (C=1, V=1)
             e.Cmovcc(CC_P, RAX, R10, false);
-            e.Store32(R14, kOffNzcv, RAX);
+            e.Store32(R14, kOffJitFlags, RAX);
             continue;
             }
         }
@@ -6450,7 +6963,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             const uint32_t ftype = (insn >> 22) & 3u;
             if (ftype == 3u) {
                 e.Push(RDI); e.Push(RSI); e.Push(R11);
-                e.Mov(RDI, R14, true); e.MovImm32(RSI, insn);
+                EmitStateArg(e); e.MovImm32(RSI, insn);
                 e.MovImm64(RAX, reinterpret_cast<uint64_t>(&MariachiiScalarFp16));
                 EmitFlushPinnedV(e);
                 e.CallReg(RAX);
@@ -6464,8 +6977,8 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             const uint32_t cond = (insn >> 12) & 15u;
             const uint32_t rn = (insn >> 5) & 31u;
             const uint32_t nzcv_imm = insn & 15u;
-            EvalA64Cond(e, cond);
-            const size_t use_imm = e.JccRel32Placeholder(CC_E);
+            const auto cc = EmitCondition(e, cond);
+            const size_t use_imm = e.JccRel32Placeholder(static_cast<Cc>(cc ^ 1u));
             if (is_d) {
                 EmitLoadVd(e, XMM0, rn);
                 EmitLoadVd(e, XMM1, rm);
@@ -6475,17 +6988,17 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                 EmitLoadVs(e, XMM1, rm);
                 e.Ucomiss(XMM0, XMM1);
             }
-            e.MovImm32(RAX, 0x20000000u);
-            e.MovImm32(R8, 0x80000000u);
+            e.MovImm32(RAX, PackJitFlags(0x20000000u));
+            e.MovImm32(R8, PackJitFlags(0x80000000u));
             e.Cmovcc(CC_B, RAX, R8, false);
-            e.MovImm32(RCX, 0x60000000u);
+            e.MovImm32(RCX, PackJitFlags(0x60000000u));
             e.Cmovcc(CC_E, RAX, RCX, false);
-            e.MovImm32(R10, 0x30000000u);
+            e.MovImm32(R10, PackJitFlags(0x30000000u));
             e.Cmovcc(CC_P, RAX, R10, false);
-            e.Store32(R14, kOffNzcv, RAX);
+            e.Store32(R14, kOffJitFlags, RAX);
             const size_t done = e.JmpRel32Placeholder();
             e.PatchRel32(use_imm, e.Size());
-            e.StoreImm32(R14, kOffNzcv, nzcv_imm << 28);
+            e.StoreImm32(R14, kOffJitFlags, PackJitFlags(nzcv_imm << 28));
             e.PatchRel32(done, e.Size());
             continue;
             }
@@ -6582,7 +7095,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                     const size_t j_done = e.JmpRel32Placeholder();
                     e.PatchRel32(j_slow, e.Size());
                     e.Push(RDI); e.Push(RSI); e.Push(R11);
-                    e.Mov(RDI, R14, true); e.MovImm32(RSI, insn);
+                    EmitStateArg(e); e.MovImm32(RSI, insn);
                     e.MovImm64(RAX, reinterpret_cast<uint64_t>(&MariachiiSimd3SameFp));
                     EmitFlushPinnedV(e);
                     e.CallReg(RAX);
@@ -6647,7 +7160,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                 (ftype == 3u && (opc <= 5u || (opc >= 8u && opc <= 15u)))) {
                 // FCVT H<->S/D and all scalar FP16 1-source ops (FMOV/FABS/FNEG/FSQRT/FRINT*)
                 e.Push(RDI); e.Push(RSI); e.Push(R11);
-                e.Mov(RDI, R14, true); e.MovImm32(RSI, insn);
+                EmitStateArg(e); e.MovImm32(RSI, insn);
                 e.MovImm64(RAX, reinterpret_cast<uint64_t>(&MariachiiScalarFp16));
                 EmitFlushPinnedV(e);
                 e.CallReg(RAX);
@@ -6734,15 +7247,13 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             const uint32_t cond = (insn >> 12) & 15u;
             const uint32_t rn = (insn >> 5) & 31u;
             const uint32_t rd = insn & 31u;
-            EvalA64Cond(e, cond);
             if (is_d) { EmitLoadV64ToGpr(e, R8, rn); EmitLoadV64ToGpr(e, R10, rm); }
             else {
                 EmitLoadV32ToGpr(e, R8, rn);
                 EmitLoadV32ToGpr(e, R10, rm);
                 if (ftype == 3u) { e.Movzx16To32(R8, R8); e.Movzx16To32(R10, R10); }
             }
-            e.Test(RAX, RAX, false);
-            e.Cmovcc(CC_NE, R10, R8, is_d);
+            e.Cmovcc(EmitCondition(e, cond), R10, R8, is_d);
             EmitStoreGprToV64ZeroHi(e, rd, R10);
             continue;
         }
@@ -7297,7 +7808,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                         const size_t j_done = e.JmpRel32Placeholder();
                         e.PatchRel32(j_slow, e.Size());
                         e.Push(RDI); e.Push(RSI); e.Push(R11);
-                        e.Mov(RDI, R14, true); e.MovImm32(RSI, insn);
+                        EmitStateArg(e); e.MovImm32(RSI, insn);
                         e.MovImm64(RAX, reinterpret_cast<uint64_t>(&MariachiiSimd2RegMiscFp));
                         EmitFlushPinnedV(e);
                         e.CallReg(RAX);
@@ -7509,7 +8020,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                 const size_t j_done = e.JmpRel32Placeholder();
                 e.PatchRel32(j_slow, e.Size());
                 e.Push(RDI); e.Push(RSI); e.Push(R11);
-                e.Mov(RDI, R14, true); e.MovImm32(RSI, insn);
+                EmitStateArg(e); e.MovImm32(RSI, insn);
                 e.MovImm64(RAX, reinterpret_cast<uint64_t>(&MariachiiSimd2RegMiscFp));
                 EmitFlushPinnedV(e);
                 e.CallReg(RAX);
@@ -7522,7 +8033,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                 (((opc == 0x12u && u_bit == 1u) || opc == 0x14u) && sz <= 2u)) {
                 // Scalar FCVTXN (Sd, Dn) and scalar saturating narrow (SQXTUN / SQXTN / UQXTN)
                 e.Push(RDI); e.Push(RSI); e.Push(R11);
-                e.Mov(RDI, R14, true); e.MovImm32(RSI, insn);
+                EmitStateArg(e); e.MovImm32(RSI, insn);
                 e.MovImm64(RAX, reinterpret_cast<uint64_t>(&MariachiiSimdNarrowWiden));
                 EmitFlushPinnedV(e);
                 e.CallReg(RAX);
@@ -7543,7 +8054,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                 e.Push(RDI);
                 e.Push(RSI);
                 e.Push(R11);
-                e.Mov(RDI, R14, true);
+                EmitStateArg(e);
                 e.MovImm32(RSI, insn);
                 e.MovImm64(RAX, reinterpret_cast<uint64_t>(&MariachiiSimd2RegMiscFp));
                 EmitFlushPinnedV(e);
@@ -7600,7 +8111,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                 e.Push(RDI);
                 e.Push(RSI);
                 e.Push(R11);
-                e.Mov(RDI, R14, true);
+                EmitStateArg(e);
                 e.MovImm32(RSI, insn);
                 e.MovImm64(RAX, reinterpret_cast<uint64_t>(&MariachiiSimdScalarPairwise));
                 EmitFlushPinnedV(e);
@@ -7706,7 +8217,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             e.Push(RDI);
             e.Push(RSI);
             e.Push(R11);
-            e.Mov(RDI, R14, true);
+            EmitStateArg(e);
             e.MovImm32(RSI, insn);
             e.MovImm64(RAX, fn);
             EmitFlushPinnedV(e);
@@ -7774,7 +8285,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                         }
                         const size_t j_ok = e.JccRel32Placeholder(CC_NE);
                         e.Push(RDI); e.Push(RSI); e.Push(R11);
-                        e.Mov(RDI, R14, true); e.MovImm32(RSI, insn);
+                        EmitStateArg(e); e.MovImm32(RSI, insn);
                         e.MovImm64(RAX, reinterpret_cast<uint64_t>(&MariachiiFpFixedToInt));
                         EmitFlushPinnedV(e);
                         e.CallReg(RAX);
@@ -7789,7 +8300,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                         e.Test(RCX, RCX, true);
                         const size_t j_ok = e.JccRel32Placeholder(CC_E);
                         e.Push(RDI); e.Push(RSI); e.Push(R11);
-                        e.Mov(RDI, R14, true); e.MovImm32(RSI, insn);
+                        EmitStateArg(e); e.MovImm32(RSI, insn);
                         e.MovImm64(RAX, reinterpret_cast<uint64_t>(&MariachiiFpFixedToInt));
                         EmitFlushPinnedV(e);
                         e.CallReg(RAX);
@@ -7808,7 +8319,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                 e.Push(RDI);
                 e.Push(RSI);
                 e.Push(R11);
-                e.Mov(RDI, R14, true);
+                EmitStateArg(e);
                 e.MovImm32(RSI, insn);
                 e.MovImm64(RAX, reinterpret_cast<uint64_t>(&MariachiiFpFixedCvt));
                 EmitFlushPinnedV(e);
@@ -7899,7 +8410,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             e.Push(RDI);
             e.Push(RSI);
             e.Push(R11);
-            e.Mov(RDI, R14, true);
+            EmitStateArg(e);
             e.MovImm32(RSI, insn);
             e.MovImm64(RAX, reinterpret_cast<uint64_t>(&MariachiiSimdShll));
             EmitFlushPinnedV(e);
@@ -7923,6 +8434,12 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             const uint32_t rn = (insn >> 5) & 31u;
             const uint32_t rd = insn & 31u;
             const uint32_t immhb = (immh << 3) | immb;
+            if (!is_scalar && !is_u && immh < 8u && (opc == 0x10u || opc == 0x11u) &&
+                HOT_PARAM(jit_vector_fast)) {
+                const unsigned sz = immh >= 4 ? 2 : immh >= 2 ? 1 : 0;
+                EmitNarrow(e, rd, rn, sz, is_q, (16u << sz) - immhb, opc == 0x11u);
+                continue;
+            }
             // Native SSE2 fast-path for SHL (!is_u, opc=0x0A), USHR (is_u, opc=0x00), SSHR (!is_u, opc=0x00) on H/S/D
             int esize = 0;
             if (immh & 8u) esize = 8;
@@ -7952,7 +8469,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             e.Push(RDI);
             e.Push(RSI);
             e.Push(R11);
-            e.Mov(RDI, R14, true);
+            EmitStateArg(e);
             e.MovImm32(RSI, insn);
             e.MovImm64(RAX, reinterpret_cast<uint64_t>(&MariachiiSimdShiftImm));
             EmitFlushPinnedV(e);
@@ -7972,22 +8489,14 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             const bool is_tbx = ((insn >> 12) & 1u) != 0;
             const uint32_t rn = (insn >> 5) & 31u;
             const uint32_t rd = insn & 31u;
-            if (len == 1u && !is_tbx) {
-                EmitLoadV128(e, XMM0, rn);
-                EmitLoadV128(e, XMM1, rm);
-                e.MovImm32(RAX, 0x70707070u);
-                e.MovGprToXmm(XMM2, RAX, false);
-                e.Shufps(XMM2, XMM2, 0x00);
-                e.Paddusb(XMM1, XMM2); // 0..15 -> 0x70..0x7F (valid), 16..255 -> 0x80..0xFF (zeroed by PSHUFB)
-                e.Pshufb(XMM0, XMM1);
-                EmitStoreV128(e, rd, XMM0);
-                if (!is_q) { EmitZeroVHi64(e, rd); }
+            if ((len == 1u && !is_tbx) || HOT_PARAM(jit_vector_fast)) {
+                EmitTableLookup(e, rd, rn, rm, len, is_tbx, is_q);
                 continue;
             }
             e.Push(RDI);
             e.Push(RSI);
             e.Push(R11);
-            e.Mov(RDI, R14, true);
+            EmitStateArg(e);
             e.MovImm32(RSI, insn);
             e.MovImm64(RAX, reinterpret_cast<uint64_t>(&MariachiiSimdTbl));
             EmitFlushPinnedV(e);
@@ -8009,34 +8518,13 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                 const uint32_t rn = (insn >> 5) & 31u;
                 const uint32_t rd = insn & 31u;
                 if (opc == 0x12u && !is_u && size <= 2u) { // XTN / XTN2
-                    uint8_t m[16];
-                    std::memset(m, 0x80, 16);
-                    const int dst_bytes = 1 << size;
-                    const int src_bytes = dst_bytes * 2;
-                    const int lanes = 8 / dst_bytes;
-                    for (int i = 0; i < lanes; ++i) {
-                        for (int b = 0; b < dst_bytes; ++b) {
-                            m[i * dst_bytes + b] = static_cast<uint8_t>(i * src_bytes + b);
-                        }
-                    }
-                    uint64_t mlo = 0, mhi = 0;
-                    std::memcpy(&mlo, m, 8); std::memcpy(&mhi, m + 8, 8);
-                    EmitLoadV128(e, XMM0, rn);
-                    EmitLoadConst128(e, XMM2, XMM3, mlo, mhi);
-                    e.Pshufb(XMM0, XMM2);
-                    if (is_q) {
-                        EmitLoadV128(e, XMM1, rd);
-                        e.Punpcklqdq(XMM1, XMM0);
-                        EmitStoreV128(e, rd, XMM1);
-                    } else {
-                        EmitStoreV128(e, rd, XMM0);
-                    }
+                    EmitNarrow(e, rd, rn, size, is_q);
                     continue;
                 }
                 e.Push(RDI);
                 e.Push(RSI);
                 e.Push(R11);
-                e.Mov(RDI, R14, true);
+                EmitStateArg(e);
                 e.MovImm32(RSI, insn);
                 e.MovImm64(RAX, reinterpret_cast<uint64_t>(&MariachiiSimdNarrowWiden));
                 EmitFlushPinnedV(e);
@@ -8115,7 +8603,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             e.Push(RDI);
             e.Push(RSI);
             e.Push(R11);
-            e.Mov(RDI, R14, true);
+            EmitStateArg(e);
             e.MovImm32(RSI, insn);
             e.MovImm64(RAX, reinterpret_cast<uint64_t>(&MariachiiSimd3Diff));
             EmitFlushPinnedV(e);
@@ -8162,7 +8650,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             e.Push(RDI);
             e.Push(RSI);
             e.Push(R11);
-            e.Mov(RDI, R14, true);
+            EmitStateArg(e);
             e.MovImm32(RSI, insn);
             e.MovImm64(RAX, reinterpret_cast<uint64_t>(&MariachiiSimdScalarDup));
             EmitFlushPinnedV(e);
@@ -8300,7 +8788,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                 e.Push(RDI);
                 e.Push(RSI);
                 e.Push(R11);
-                e.Mov(RDI, R14, true);
+                EmitStateArg(e);
                 e.MovImm32(RSI, insn);
                 e.MovImm64(RAX, reinterpret_cast<uint64_t>(&MariachiiSimdByElem));
                 EmitFlushPinnedV(e);
@@ -8401,7 +8889,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                 e.Push(RDI);
                 e.Push(RSI);
                 e.Push(R11);
-                e.Mov(RDI, R14, true);
+                EmitStateArg(e);
                 e.MovImm32(RSI, insn);
                 e.MovImm64(RAX, reinterpret_cast<uint64_t>(&MariachiiSimd2RegMiscFp));
                 EmitFlushPinnedV(e);
@@ -8419,6 +8907,10 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                 const uint32_t sz = (insn >> 22) & 3u;
                 const uint32_t rn = (insn >> 5) & 31u;
                 const uint32_t rd = insn & 31u;
+                if (sz <= 2u && (opc == 0x02u || opc == 0x06u) && HOT_PARAM(jit_vector_fast)) {
+                    EmitPairwiseLong(e, rd, rn, sz, is_u, opc == 0x06u, is_q);
+                    continue;
+                }
                 if (sz <= 2u && (opc == 0x08u || opc == 0x09u || (opc == 0x0Au && !is_u) || opc == 0x0Bu)) {
                     EmitLoadV128(e, XMM0, rn);
                     if (opc == 0x0Bu && !is_u) { // ABS
@@ -8473,7 +8965,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                 e.Push(RDI);
                 e.Push(RSI);
                 e.Push(R11);
-                e.Mov(RDI, R14, true);
+                EmitStateArg(e);
                 e.MovImm32(RSI, insn);
                 e.MovImm64(RAX, reinterpret_cast<uint64_t>(&MariachiiSimd2RegMiscInt));
                 EmitFlushPinnedV(e);
@@ -8586,7 +9078,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                         const size_t j_done = e.JmpRel32Placeholder();
                         e.PatchRel32(j_slow, e.Size());
                         e.Push(RDI); e.Push(RSI); e.Push(R11);
-                        e.Mov(RDI, R14, true); e.MovImm32(RSI, insn);
+                        EmitStateArg(e); e.MovImm32(RSI, insn);
                         e.MovImm64(RAX, reinterpret_cast<uint64_t>(&MariachiiSimd3SameFp));
                         EmitFlushPinnedV(e);
                         e.CallReg(RAX);
@@ -8610,7 +9102,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                 e.Push(RDI);
                 e.Push(RSI);
                 e.Push(R11);
-                e.Mov(RDI, R14, true);
+                EmitStateArg(e);
                 e.MovImm32(RSI, insn);
                 e.MovImm64(RAX, reinterpret_cast<uint64_t>(&MariachiiSimd3SameFp));
                 EmitFlushPinnedV(e);
@@ -8766,7 +9258,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                 e.Push(RDI);
                 e.Push(RSI);
                 e.Push(R11);
-                e.Mov(RDI, R14, true);
+                EmitStateArg(e);
                 e.MovImm32(RSI, insn);
                 e.MovImm64(RAX, reinterpret_cast<uint64_t>(&MariachiiSimd3SameInt));
                 EmitFlushPinnedV(e);
@@ -8784,7 +9276,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             e.Push(RDI);
             e.Push(RSI);
             e.Push(R11);
-            e.Mov(RDI, R14, true);
+            EmitStateArg(e);
             e.MovImm32(RSI, insn);
             e.MovImm64(RAX, reinterpret_cast<uint64_t>(&MariachiiSimdDotProd));
             EmitFlushPinnedV(e);
@@ -8940,7 +9432,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
                 e.Push(RDI);
                 e.Push(RSI);
                 e.Push(R11);
-                e.Mov(RDI, R14, true);
+                EmitStateArg(e);
                 e.MovImm32(RSI, insn);
                 e.MovImm64(RAX, reinterpret_cast<uint64_t>(&MariachiiSimdLdStMulti));
                 EmitFlushPinnedV(e);
@@ -8964,7 +9456,7 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             e.Push(RDI);
             e.Push(RSI);
             e.Push(R11);
-            e.Mov(RDI, R14, true);
+            EmitStateArg(e);
             e.MovImm32(RSI, insn);
             e.MovImm64(RAX, reinterpret_cast<uint64_t>(&MariachiiSimdCrypto));
             EmitFlushPinnedV(e);
@@ -8981,21 +9473,17 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             const uint32_t rm = (insn >> 16) & 31u;
             const uint32_t rn = (insn >> 5) & 31u;
             const uint32_t rd = insn & 31u;
-            if (rn != 31u) { LoadGuestReg(e, RAX, rn, true); e.Store64(R14, kOffX(rn), RAX); }
-            if (rm != 31u) { LoadGuestReg(e, RAX, rm, true); e.Store64(R14, kOffX(rm), RAX); }
-            e.Push(RDI);
-            e.Push(RSI);
-            e.Push(R11);
-            e.Mov(RDI, R14, true);
-            e.MovImm32(RSI, insn);
-            e.MovImm64(RAX, reinterpret_cast<uint64_t>(&MariachiiAdcSbc));
-            EmitFlushPinnedV(e);
-            e.CallReg(RAX);
-            EmitReloadPinnedV(e);
-            e.Pop(R11);
-            e.Pop(RSI);
-            e.Pop(RDI);
-            if (rd != 31u) { e.Load64(RAX, R14, kOffX(rd)); StoreGuestReg(e, rd, RAX, (insn >> 31) != 0); }
+            const bool is64 = (insn >> 31) != 0;
+            const bool sub = (insn & (1u << 30)) != 0;
+            LoadGuestReg(e, RAX, rn, is64);
+            const Reg rhs = ReadGuestRegRef(e, rm, RCX, is64);
+            // CF holds the borrow bit, so only ADC needs it inverted.
+            e.Load32(RDX, R14, kOffJitFlags);
+            e.ShrImm(RDX, 9, false);
+            if (sub) e.Sbb(RAX, rhs, is64);
+            else { e.Cmc(); e.Adc(RAX, rhs, is64); }
+            if (insn & (1u << 29)) CaptureFlags(e, sub);
+            StoreGuestReg(e, rd, RAX, is64);
             continue;
         }
 
@@ -9122,6 +9610,12 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
             e.StoreImm8Indexed(R10, R8, 0, 1);
             e.JmpRel32To(cs.resume_off);
             break;
+        case ColdStub::ReadWatch: {
+            const intptr_t next = reinterpret_cast<intptr_t>(slice.rx) + static_cast<intptr_t>(e.Size()) + 5;
+            e.CallRel32Imm(static_cast<int32_t>(reinterpret_cast<intptr_t>(read_watch_stub_) - next));
+            e.JmpRel32To(cs.resume_off);
+            break;
+        }
         case ColdStub::RetMismatch: {
             // Check 1 skipped frame (e.g., helper returned via BR or 1-level unwind), else unwind cleanly.
             e.AddImm32(RSP, 16, true);
@@ -9181,6 +9675,9 @@ void* A64Jit::CompileRegion(uint64_t entry_pc, size_t bytes_per_insn) {
     }
 
     jit_mem_.Commit(slice, e.Size());
+    if (leaf_length != SIZE_MAX)
+        leaves_[leaf_index(entry_pc)] = {entry_pc, slice.rw, static_cast<uint32_t>(leaf_length)};
+    if (spliced) inlined_calls_.fetch_add(spliced, std::memory_order_relaxed);
     if (pending_patches_.size() >= kMaxPendingPatchTargets) {
         // Bound cold-target metadata (~1.8 MiB max); unpatched branches still dispatch via
         // ColdStub::FlatLookupOnly at full speed and new hot areas get fresh patch slots.

@@ -46,6 +46,7 @@ set(MARIACHII_FMT_LIB "${MARIACHII_LICHII_BUILD}/_deps/fmt-build/libfmt.a")
 add_executable(mariachii-ps5
     platform/ps5/log.cpp
     platform/memory_account.cpp
+    platform/hot_loader.cpp
     platform/ps5/clock.cpp
     platform/ps5/fast_mem.cpp
     platform/ps5/heap_fallback.cpp
@@ -227,6 +228,7 @@ endif()
 set_property(TARGET mariachii-ps5 APPEND PROPERTY LINK_DEPENDS "${CMAKE_SOURCE_DIR}/tools/link-title.sh")
 set_target_properties(mariachii-ps5 PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+    LINK_DEPENDS "${MARIACHII_RADV_ARCHIVE}"
     RULE_LAUNCH_LINK
         "${CMAKE_SOURCE_DIR}/tools/link-title.sh \"${PS5_VULKAN_DIR}\" \"${PS5_PAYLOAD_SDK}\" \"${MARIACHII_RADV_ARCHIVE}\"${runtime_args} --"
 )

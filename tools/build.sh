@@ -13,7 +13,7 @@ fi
 export PS5_PAYLOAD_SDK="${PS5_PAYLOAD_SDK:-$libs/PS5_Lichii/.deps/native/ps5-payload-sdk}"
 RADV_DIR="${MARIACHII_RADV_DIR:-$libs/PS5_Lichii/.deps/radv-release}"
 PGO_RT_DIR="$libs/PS5_Lichii/.deps/ps5-profile-rt"
-PGO_PROFILE="$root/.deps/ps5-pgo/mariachii.profdata"
+PGO_PROFILE="${MARIACHII_PGO_PROFILE:-$root/.deps/ps5-pgo/mariachii.profdata}"
 
 if [[ ! -x "$PS5_PAYLOAD_SDK/bin/prospero-clang++" ]]; then
     echo "build.sh: PS5_PAYLOAD_SDK not found at $PS5_PAYLOAD_SDK" >&2
@@ -45,11 +45,17 @@ elif [[ "${PS5_PGO:-}" == "gen" ]]; then
         echo "build.sh: missing profile runtime $PS5_PGO_RUNTIME" >&2
         exit 2
     fi
-    PGO_CMAKE_ARGS=(-DMARIACHII_PGO_MODE=gen -DMARIACHII_RADV_ARCHIVE="$RADV_DIR/lib/libvulkan_radeon.ps5.a")
+    if [[ -f "$root/.deps/radv-pgo-use/lib/libvulkan_radeon.ps5.a" ]]; then
+        PGO_CMAKE_ARGS=(-DMARIACHII_PGO_MODE=gen -DMARIACHII_RADV_ARCHIVE="$root/.deps/radv-pgo-use/lib/libvulkan_radeon.ps5.a")
+    else
+        PGO_CMAKE_ARGS=(-DMARIACHII_PGO_MODE=gen -DMARIACHII_RADV_ARCHIVE="$RADV_DIR/lib/libvulkan_radeon.ps5.a")
+    fi
 elif [[ -f "$PGO_PROFILE" && "${PS5_PGO:-}" != "off" ]]; then
     BUILD_DIR="$root/build/ps5-pgo-use"
     PGO_CMAKE_ARGS=(-DMARIACHII_PGO_MODE=use -DMARIACHII_PGO_PROFILE="$PGO_PROFILE")
-    if [[ -f "$libs/PS5_Lichii/.deps/radv-pgo-use/lib/libvulkan_radeon.ps5.a" ]]; then
+    if [[ -f "$root/.deps/radv-pgo-use/lib/libvulkan_radeon.ps5.a" ]]; then
+        PGO_CMAKE_ARGS+=(-DMARIACHII_RADV_ARCHIVE="$root/.deps/radv-pgo-use/lib/libvulkan_radeon.ps5.a")
+    elif [[ -f "$libs/PS5_Lichii/.deps/radv-pgo-use/lib/libvulkan_radeon.ps5.a" ]]; then
         PGO_CMAKE_ARGS+=(-DMARIACHII_RADV_ARCHIVE="$libs/PS5_Lichii/.deps/radv-pgo-use/lib/libvulkan_radeon.ps5.a")
     else
         PGO_CMAKE_ARGS+=(-DMARIACHII_RADV_ARCHIVE="$RADV_DIR/lib/libvulkan_radeon.ps5.a")
@@ -58,6 +64,18 @@ elif [[ -f "$PGO_PROFILE" && "${PS5_PGO:-}" != "off" ]]; then
         echo "build.sh: profile updated — rebuilding $BUILD_DIR with fresh PGO data"
         ninja -C "$BUILD_DIR" -t clean >/dev/null 2>&1 || true
     fi
+fi
+
+if [[ -n "${MARIACHII_RADV_ARCHIVE:-}" ]]; then
+    if [[ "$public_build" == 1 ]]; then
+        echo "build.sh: public builds must use the RADV archive built with the corresponding source." >&2
+        exit 2
+    fi
+    if [[ ! -f "$MARIACHII_RADV_ARCHIVE" ]]; then
+        echo "build.sh: RADV archive not found at $MARIACHII_RADV_ARCHIVE" >&2
+        exit 2
+    fi
+    PGO_CMAKE_ARGS+=("-DMARIACHII_RADV_ARCHIVE=$MARIACHII_RADV_ARCHIVE")
 fi
 
 ports="$libs/PS5_Lichii/.deps/pacbrew/opt/ps5-payload-sdk/target/user/homebrew"

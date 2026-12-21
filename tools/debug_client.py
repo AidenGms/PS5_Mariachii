@@ -39,11 +39,30 @@ def recv_line(sock: socket.socket) -> str:
 
 
 def send_cmd(host: str, port: int, cmd: str, timeout: float = 20.0):
-    if cmd.partition(" ")[0] in ("capture_mframe", "timeline"):
+    if cmd.partition(" ")[0] in ("capture_mframe", "timeline", "cpu_trace", "guest_trace", "sync_trace"):
         raise ValueError("use download() with a private output path")
     with socket.create_connection((host, port), timeout=timeout) as sock:
         sock.settimeout(timeout)
         sock.sendall((cmd.strip() + "\n").encode("utf-8"))
+        hdr = recv_line(sock)
+        if hdr.startswith("OK "):
+            n = int(hdr[3:].strip())
+            return ("text", recv_exact(sock, n).decode("utf-8", errors="replace"))
+        if hdr.startswith("BIN "):
+            n = int(hdr[4:].strip())
+            return ("bin", recv_exact(sock, n))
+        if hdr.startswith("ERR "):
+            raise RuntimeError(hdr[4:].strip())
+        raise RuntimeError(f"unexpected header: {hdr!r}")
+
+
+def send_upload(host: str, port: int, header_cmd: str, payload: bytes, timeout: float = 30.0):
+    """Send a command header line followed immediately by exact binary payload bytes on one TCP stream."""
+    with socket.create_connection((host, port), timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        sock.sendall((header_cmd.strip() + "\n").encode("utf-8"))
+        if payload:
+            sock.sendall(payload)
         hdr = recv_line(sock)
         if hdr.startswith("OK "):
             n = int(hdr[3:].strip())
@@ -89,6 +108,16 @@ def receive_file(sock, out, command):
             total += len(block)
         if not stream:
             return total
+
+
+def fetch_binary(host: str, port: int, command: str, timeout: float = 20.0) -> bytes:
+    """Download a BIN or STREAM payload directly into memory (e.g. timeline, sync_trace)."""
+    buf = io.BytesIO()
+    with socket.create_connection((host, port), timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        sock.sendall((command.strip() + "\n").encode("ascii"))
+        receive_file(sock, buf, command.partition(" ")[0])
+    return buf.getvalue()
 
 
 def download(host, port, command, destination, timeout):
@@ -247,8 +276,36 @@ def main():
                        help="wait up to 8 seconds for a draw to this target size (zero matches any axis)")
     timeline = sub.add_parser("timeline", help="export recent per-present measurements after a clean interval")
     timeline.add_argument("--out", help="binary input to tools/frame_metrics.py")
+    trace = sub.add_parser("cpu_trace", help="short CPU scheduling profile on a development build")
+    trace.add_argument("--ms", type=int, default=500)
+    trace.add_argument("--out", required=True)
+    guest = sub.add_parser("guest_trace", help="sample guest JIT resume PCs at existing safepoints")
+    guest.add_argument("--ms", type=int, default=500)
+    guest.add_argument("--out", required=True)
+    strace = sub.add_parser("sync_trace", help="short GPU sync & SSBO audit trace on a development build")
+    strace.add_argument("ms", nargs="?", type=int, default=400)
+    strace.add_argument("--out", required=True)
+
+    sub.add_parser("hot_status", help="dump live HotConfig parameters and loaded hot modules JSON")
+    sp_hset = sub.add_parser("hot_set", help="transactionally stage & commit one or more HotConfig k=v pairs")
+    sp_hset.add_argument("pairs", nargs="+", metavar="KEY=VAL")
+    sub.add_parser("hot_reset", help="reset HotConfig to defaults at next frame boundary")
+    sp_hrb = sub.add_parser("hot_rollback", help="roll back HotConfig and/or a hot module slot")
+    sp_hrb.add_argument("target", nargs="?", default="config")
+    sp_hunl = sub.add_parser("hot_unload", help="unload a hot module slot back to built-in default")
+    sp_hunl.add_argument("slot")
+    sub.add_parser("hot_restore_baseline", help="atomically restore HotConfig defaults and unload all hot modules")
+    sub.add_parser("hot_soft_restart", help="request a live soft restart of the active session")
+    sp_hjit = sub.add_parser("hot_jit_invalidate", help="invalidate live JIT code cache (tier2 or all)")
+    sp_hjit.add_argument("scope", nargs="?", default="all", choices=["tier2", "all"])
+    sp_hsh = sub.add_parser("hot_shader_invalidate", help="invalidate a compiled shader by guest GPU VA (hex)")
+    sp_hsh.add_argument("va")
+    sp_hload = sub.add_parser("hot_load", help="upload and atomically swap a relocatable hot module ELF (.o)")
+    sp_hload.add_argument("slot")
+    sp_hload.add_argument("file")
     sp_burst = sub.add_parser("burst", help="capture consecutive numbered frames over TCP")
     sp_burst.add_argument("count", nargs="?", type=int, choices=range(1, 17), default=16)
+    sp_burst.add_argument("--native", action="store_true", help="full-resolution WSI images before diagnostic overlays, without per-frame waits")
     sp_burst.add_argument("--out", help="new host directory")
 
     sub.add_parser("quit", help="end the title now so tools/run.sh returns without waiting for its timeout")
@@ -282,6 +339,8 @@ def main():
     sp_pi = sub.add_parser("pass_image", help="full render target of a pass, as float .npy + preview .png")
     sp_pi.add_argument("va", help="render target GPU address (hex)")
     sp_pi.add_argument("--nth", type=int, default=-1, help="nth pass this frame on that address (-1 = last)")
+    sp_pi.add_argument("--center", action="store_true", help="read only the central 1024x512 color region")
+    sp_pi.add_argument("--compute", action="store_true", help="read storage image after compute instead of raster")
     sp_pi.add_argument("--out", required=True, help="output base path (writes <out>.npy and <out>.png)")
 
     args = p.parse_args()
@@ -317,7 +376,8 @@ def main():
         return
 
     if args.cmd == "pass_image":
-        kind, data = send_cmd(args.host, args.port, f"pass_image {args.va} {args.nth}", max(args.timeout, 30.0))
+        flags = int(args.center) | (int(args.compute) << 1)
+        kind, data = send_cmd(args.host, args.port, f"pass_image {args.va} {args.nth} {flags}", max(args.timeout, 30.0))
         assert kind == "bin"
         arr = decode_pass_image(data)
         import numpy as np
@@ -339,23 +399,55 @@ def main():
 
     if args.cmd == "burst":
         from PIL import Image
-        kind, data = send_cmd(args.host, args.port, f"burst {args.count}", max(args.timeout, 30.0))
-        stride, rem = divmod(len(data), args.count)
-        if kind != "bin" or rem or stride <= 8:
-            raise RuntimeError("incomplete burst")
-        ids = [struct.unpack_from("<Q", data, i * stride)[0] for i in range(args.count)]
+        command = "native_burst" if args.native else "burst"
+        kind, data = send_cmd(args.host, args.port, f"{command} {args.count}", max(args.timeout, 30.0))
+        if kind != "bin":
+            raise RuntimeError("expected a binary burst")
+        if args.native:
+            header = struct.Struct("<20Q")
+            if len(data) < header.size:
+                raise RuntimeError("truncated native burst")
+            width, height, bgra, count, *ids = header.unpack_from(data)
+            stride = width * height * 4
+            if ((width, height) != (1920, 1080) or bgra > 1 or count != args.count or
+                    len(data) != header.size + count * stride):
+                raise RuntimeError("invalid native burst dimensions or payload length")
+            ids = ids[:count]
+        else:
+            stride, rem = divmod(len(data), args.count)
+            if rem or stride <= 8:
+                raise RuntimeError("incomplete burst")
+            ids = [struct.unpack_from("<Q", data, i * stride)[0] for i in range(args.count)]
         if ids != list(range(ids[0], ids[0] + args.count)):
             raise RuntimeError(f"nonconsecutive burst: {ids}")
         dest = Path(args.out)
         dest.mkdir(mode=0o700, parents=True)
         for i, frame in enumerate(ids):
-            with Image.open(io.BytesIO(data[i * stride + 8:(i + 1) * stride])) as im:
-                im.save(dest / f"frame_{frame:08}.png")
+            path = dest / f"frame_{frame:08}.png"
+            if args.native:
+                start = header.size + i * stride
+                image = Image.frombytes("RGB", (width, height), data[start:start + stride],
+                                        "raw", "BGRX" if bgra else "RGBX")
+                image.save(path, compress_level=1)
+            else:
+                with Image.open(io.BytesIO(data[i * stride + 8:(i + 1) * stride])) as im:
+                    im.save(path)
         print(f"Saved frames {ids[0]}..{ids[-1]} in {dest}")
         return
 
-    if args.cmd in ("capture_mframe", "timeline"):
+    if args.cmd == "hot_load":
+        data = Path(args.file).read_bytes()
+        if not data or len(data) > (4 << 20):
+            raise RuntimeError(f"hot_load expects 1..{4 << 20} bytes, got {len(data)}")
+        kind, text = send_upload(args.host, args.port, f"hot_load {args.slot} {len(data)}", data, max(args.timeout, 30.0))
+        assert kind == "text"
+        sys.stdout.write(text)
+        return
+
+    if args.cmd in ("capture_mframe", "timeline", "cpu_trace", "guest_trace", "sync_trace"):
         command = args.cmd
+        if command in ("cpu_trace", "guest_trace", "sync_trace"):
+            command += f" {args.ms}"
         if command == "capture_mframe" and args.target:
             command += f" {args.target[0]} {args.target[1]}"
         total = download(args.host, args.port, command, args.out, args.timeout)
@@ -385,6 +477,15 @@ def main():
         "unreject": lambda: f"unreject_shader {args.va}",
         "flag": lambda: f"set_flag {args.name} {args.value}",
         "log": lambda: f"log_tail {args.lines}" + (f" {args.filter}" if args.filter else ""),
+        "hot_status": "hot_status",
+        "hot_set": lambda: "hot_set " + " ".join(args.pairs),
+        "hot_reset": "hot_reset",
+        "hot_rollback": lambda: f"hot_rollback {args.target}",
+        "hot_unload": lambda: f"hot_unload {args.slot}",
+        "hot_restore_baseline": "hot_restore_baseline",
+        "hot_soft_restart": "hot_soft_restart",
+        "hot_jit_invalidate": lambda: f"hot_jit_invalidate {args.scope}",
+        "hot_shader_invalidate": lambda: f"hot_shader_invalidate {args.va}",
     }
     wire = cmd_map[args.cmd]() if callable(cmd_map[args.cmd]) else cmd_map[args.cmd]
     try:

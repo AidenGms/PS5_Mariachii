@@ -84,6 +84,7 @@ add_library(mariachii_host_core STATIC
     "${MARIACHII_ROOT}/shader/nx2_sass_compiler.cpp"
     "${MARIACHII_ROOT}/shader/lichii_sass_bridge.cpp"
     "${MARIACHII_ROOT}/ui/config.cpp"
+    "${MARIACHII_ROOT}/platform/hot_loader.cpp"
 )
 target_include_directories(mariachii_host_core PUBLIC
     "${MARIACHII_ROOT}"
@@ -112,6 +113,15 @@ target_link_libraries(mariachii-guest-residency PRIVATE mariachii_host_core)
 target_compile_options(mariachii-guest-residency PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
 add_test(NAME mariachii_guest_residency COMMAND mariachii-guest-residency)
 set_tests_properties(mariachii_guest_residency PROPERTIES TIMEOUT 30)
+add_executable(mariachii-residency-tests residency_tests.cpp "${MARIACHII_ROOT}/memory/guest_memory.cpp")
+target_link_libraries(mariachii-residency-tests PRIVATE mariachii_host_core)
+target_compile_options(mariachii-residency-tests PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+add_test(NAME mariachii_prefetch_residency COMMAND mariachii-residency-tests prefetch)
+set_tests_properties(mariachii_prefetch_residency PROPERTIES TIMEOUT 30)
+add_test(NAME mariachii_residency_hysteresis COMMAND mariachii-residency-tests hysteresis)
+set_tests_properties(mariachii_residency_hysteresis PROPERTIES TIMEOUT 15)
+add_test(NAME mariachii_fat_slim_simulator COMMAND mariachii-residency-tests fatslim)
+set_tests_properties(mariachii_fat_slim_simulator PROPERTIES TIMEOUT 15)
 add_executable(mariachii-dm-fragmentation dm_fragmentation_test.cpp)
 target_link_libraries(mariachii-dm-fragmentation PRIVATE mariachii_host_core)
 add_test(NAME mariachii_dm_fragmentation COMMAND mariachii-dm-fragmentation)
@@ -122,6 +132,37 @@ set_tests_properties(mariachii_transition_pressure PROPERTIES TIMEOUT 15)
 add_executable(mariachii-dm-account dm_account_test.cpp)
 target_link_libraries(mariachii-dm-account PRIVATE mariachii_host_core)
 add_test(NAME mariachii_dm_account COMMAND mariachii-dm-account)
+
+set(HOT_SAMPLE_SYNC_OBJ "${CMAKE_CURRENT_BINARY_DIR}/sample_sync_policy.o")
+add_custom_command(
+    OUTPUT "${HOT_SAMPLE_SYNC_OBJ}"
+    COMMAND "${CMAKE_CXX_COMPILER}" -std=c++20 -O3 -fPIC
+            -fno-exceptions -fno-rtti -fno-stack-protector
+            -Wall -Wextra -Wno-unused-parameter
+            "-I${MARIACHII_ROOT}"
+            -c "${MARIACHII_ROOT}/hot_modules/sample_sync_policy.cpp"
+            -o "${HOT_SAMPLE_SYNC_OBJ}"
+    DEPENDS "${MARIACHII_ROOT}/hot_modules/sample_sync_policy.cpp"
+            "${MARIACHII_ROOT}/platform/hot_abi.h"
+    COMMENT "Building sample_sync_policy.o hot module"
+    VERBATIM
+)
+add_custom_target(mariachii_sample_hot_module ALL DEPENDS "${HOT_SAMPLE_SYNC_OBJ}")
+
+add_executable(mariachii-hot-loader-test "${CMAKE_CURRENT_SOURCE_DIR}/hot_loader_test.cpp")
+add_dependencies(mariachii-hot-loader-test mariachii_sample_hot_module)
+target_compile_definitions(mariachii-hot-loader-test PRIVATE MARIACHII_HOST_BUILD=1)
+target_compile_options(mariachii-hot-loader-test PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter -fno-exceptions -fno-rtti)
+target_link_libraries(mariachii-hot-loader-test PRIVATE mariachii_host_core)
+add_test(NAME mariachii_hot_loader COMMAND mariachii-hot-loader-test "${HOT_SAMPLE_SYNC_OBJ}")
+set_tests_properties(mariachii_hot_loader PROPERTIES TIMEOUT 30)
+add_executable(mariachii-scheduler-tests "${CMAKE_CURRENT_SOURCE_DIR}/scheduler_tests.cpp")
+target_include_directories(mariachii-scheduler-tests PRIVATE "${MARIACHII_ROOT}")
+target_compile_definitions(mariachii-scheduler-tests PRIVATE MARIACHII_HOST_BUILD=1)
+target_compile_options(mariachii-scheduler-tests PRIVATE -O2 -Wall -Wextra -Werror -Wno-unused-parameter -fno-exceptions -fno-rtti)
+target_link_libraries(mariachii-scheduler-tests PRIVATE Threads::Threads)
+add_test(NAME mariachii_scheduler_tests COMMAND mariachii-scheduler-tests)
+set_tests_properties(mariachii_scheduler_tests PROPERTIES TIMEOUT 15)
 
 # 4. Target (B): Native Linux Single-Frame Vulkan Replay Tool (RTX 3070 / llvmpipe / RenderDoc!)
 add_executable(mariachii-replay
@@ -152,6 +193,12 @@ target_link_libraries(mariachii-replay PRIVATE mariachii_host_core vulkan ${LIBP
 add_test(NAME mariachii_stage1_channel_ordering COMMAND mariachii-replay --self-test)
 
 # 3-frame headless Vulkan multi-frame visual, partial-scissor, and occlusion query regression suite
+add_executable(mariachii-mesh-distribution mesh_distribution_test.cpp)
+target_include_directories(mariachii-mesh-distribution PRIVATE "${MARIACHII_ROOT}")
+target_link_libraries(mariachii-mesh-distribution PRIVATE vulkan)
+add_test(NAME mariachii_vk_mesh_distribution COMMAND mariachii-mesh-distribution)
+set_tests_properties(mariachii_vk_mesh_distribution PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+
 add_test(NAME mariachii_vk_multiframe_regression COMMAND mariachii-replay --vk-self-test)
 foreach(phase begin end)
     add_test(NAME mariachii_secondary_${phase}_oom COMMAND mariachii-replay --vk-self-test)
@@ -294,6 +341,14 @@ target_link_libraries(mariachii-mme64-differential PRIVATE mariachii_host_core)
 target_compile_options(mariachii-mme64-differential PRIVATE -O2 -Wall -Wextra)
 add_test(NAME mariachii_mme64_differential COMMAND mariachii-mme64-differential)
 set_tests_properties(mariachii_mme64_differential PROPERTIES TIMEOUT 30)
+
+add_executable(mariachii-memory-ownership-test memory_ownership_test.cpp)
+target_include_directories(mariachii-memory-ownership-test PRIVATE "${MARIACHII_ROOT}")
+target_link_libraries(mariachii-memory-ownership-test PRIVATE mariachii_host_core Threads::Threads)
+target_compile_definitions(mariachii-memory-ownership-test PRIVATE MARIACHII_HOST_BUILD=1)
+target_compile_options(mariachii-memory-ownership-test PRIVATE -O2 -Wall -Wextra)
+add_test(NAME mariachii_memory_ownership COMMAND mariachii-memory-ownership-test)
+set_tests_properties(mariachii_memory_ownership PROPERTIES TIMEOUT 30)
 
 function(add_texture_case name)
     add_test(NAME mariachii_texture_${name}

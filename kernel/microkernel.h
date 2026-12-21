@@ -2,6 +2,9 @@
 
 #include "cpu/a64_jit.h"
 #include "cpu/cpu_state.h"
+#include "kernel/cpu_trace.h"
+#include "kernel/deadline_sched.h"
+#include "gpu/ssbo_read_watch.h"
 #include "kernel/ipc_hle.h"
 #include "memory/guest_memory.h"
 
@@ -94,7 +97,7 @@ class Microkernel {
 public:
     static constexpr size_t kArbBuckets = 4096; // power of 2
 
-    Microkernel() = default;
+    Microkernel();
     ~Microkernel();
 
     struct GuestMemoryRegion {
@@ -151,30 +154,50 @@ public:
                       int32_t* out_prio = nullptr);
     void SyncActivePriority(uint32_t core_id, int32_t& prio, const cpu::CpuState& state);
     void PulseTimeSliceQuantum();
+    void WaitUntilSchedulerTick(uint64_t tick_ns);
     void YieldPreempted(uint32_t core_id, int32_t& prio, cpu::CpuState& state);
     bool YieldSlice(uint32_t core_id, int32_t& prio, cpu::CpuState& state, bool force_starve);
     void UnlockCore(uint32_t core_id, int32_t prio = 44);
     bool TryHandleYieldSvc(cpu::CpuState& state, uint32_t& cur_core, int32_t& cur_prio,
                            bool force_starve = false, bool* out_yielded = nullptr);
     bool CorePreemptRequested(uint32_t core_id) const {
-        return core_sched_[core_id & 7u].preempt_req.load(std::memory_order_acquire) != 0u;
+        return (core_sched_[core_id & 7u].preempt_req.load(std::memory_order_acquire) & ~kHostWake) != 0u;
     }
     bool HasCoreWaiters(uint32_t core_id) const {
         return core_sched_[core_id & 7u].has_waiters.load(std::memory_order_acquire) != 0u;
     }
-    // True only when no other guest thread is running on or queued for `core_id`.
-    // Prevents timed-wait spin-finishes from starving sibling threads sharing the same
-    // PS5 SCHED_FIFO host CPU core while preserving sub-microsecond 60 FPS pacing when idle.
+    bool HasRunnableWaiters(uint32_t core_id) const {
+        const uint32_t c = core_id % 6u;
+        uint64_t masks[6]{};
+        for (uint32_t i = 0u; i < 6u; ++i) {
+            masks[i] = core_sched_[i].multi_wait_mask.load(std::memory_order_acquire);
+        }
+        return sched::HasRunnableWaitersForCore(
+            c, core_sched_[c].has_waiters.load(std::memory_order_acquire) != 0u, masks);
+    }
+    // True only when no other guest thread is running on or queued for `core_id` (direct or
+    // multi-core waiter whose core_mask includes `core_id`). Prevents timed-wait spin-finishes
+    // from starving runnable peer threads while preserving sub-microsecond 60 FPS pacing when idle.
     bool CanSpinOnCore(uint32_t core_id) const {
-        const CoreSched& cs = core_sched_[core_id & 7u];
-        return cs.is_idle.load(std::memory_order_acquire) != 0u &&
-               cs.has_waiters.load(std::memory_order_acquire) == 0u &&
-               cs.preempt_req.load(std::memory_order_acquire) == 0u;
+        if (core_id >= 6u) return false;
+        sched::CoreSpinSnapshot snap{};
+        const CoreSched& cs = core_sched_[core_id];
+        snap.is_idle = cs.is_idle.load(std::memory_order_acquire) != 0u;
+        snap.has_direct_waiters = cs.has_waiters.load(std::memory_order_acquire) != 0u;
+        snap.preempt_requested = cs.preempt_req.load(std::memory_order_acquire) != 0u;
+        for (uint32_t i = 0u; i < 6u; ++i) {
+            snap.multi_wait_masks[i] = core_sched_[i].multi_wait_mask.load(std::memory_order_acquire);
+        }
+        return sched::CanSpinOnCoreState(static_cast<int>(core_id), snap);
+    }
+    bool CanSpinOnCore(int core_id) const {
+        return core_id >= 0 && CanSpinOnCore(static_cast<uint32_t>(core_id));
     }
     uint16_t ReadTlsDisableCount(const cpu::CpuState& state) const;
     void WriteTlsInterruptFlag(const cpu::CpuState& state, uint16_t val);
     int32_t CurrentThreadPriority(const cpu::CpuState& state) const;
     void CurrentThreadIdealAndMask(const cpu::CpuState& state, uint32_t* out_ideal, uint64_t* out_mask) const;
+    uint32_t ReapplyLiveGuestAffinities();
 
     KernelStats GetStats() const;
     void ResetStats();
@@ -198,9 +221,13 @@ private:
         struct Waiter {
             uint64_t addr = 0;
             int32_t priority = 44;
-            bool woken = false;
+            std::atomic<bool> woken{false};
             Waiter* prev = nullptr;
             Waiter* next = nullptr;
+            pthread_cond_t* wake_cv = nullptr;
+            bool polling = false;
+            uint8_t core = 0;
+            [[no_unique_address]] cpu_trace::WakeStamp stamp{};
         };
         Waiter* head = nullptr;
         Waiter* tail = nullptr;
@@ -217,7 +244,7 @@ private:
     static bool FastSvcCallback(cpu::CpuState* state, uint32_t svc_num, void* user);
     static void* GuestThreadEntry(void* arg);
     uint64_t SvcWaitForAddress(uint64_t addr, uint32_t arb_type, int64_t value, int64_t timeout_ns,
-                               int32_t priority, uint32_t core_id = 0);
+                               int32_t priority, const cpu::CpuState& state);
     uint64_t SvcSignalToAddress(uint64_t addr, uint32_t sig_type, int32_t value, int32_t count,
                                 uint32_t core_id = 0);
 
@@ -280,6 +307,8 @@ private:
     uint64_t system_resource_size_ = 0x8000000ull;
     int32_t main_thread_ideal_core_ = 0;
     uint64_t main_thread_core_mask_ = 0x1u;
+    pthread_t main_host_thread_{};
+    bool main_host_thread_valid_ = false;
 
     struct CvWaiter {
         uint64_t cv_addr = 0;
@@ -292,6 +321,13 @@ private:
         uint64_t addr = 0;
         MtxWaiter* prev = nullptr;
         MtxWaiter* next = nullptr;
+        const cpu::CpuState* state = nullptr;
+        pthread_cond_t* wake_cv = nullptr;
+        uint32_t* waiting_owner = nullptr;
+        uint32_t tag = 0;
+        std::atomic<bool> granted{false};
+        bool polling = false;
+        [[no_unique_address]] cpu_trace::WakeStamp stamp{};
     };
     static constexpr size_t kSyncBuckets = 1024;
     struct alignas(64) MtxBucket {
@@ -323,7 +359,11 @@ private:
     void WakeCoresInMask(uint64_t core_mask);
     bool AnyCoreIdleInMask(uint64_t mask) const;
     bool ShouldPreemptCoreLocked(uint32_t c) const;
-    void AcquireGuestMutex(uint64_t addr, uint32_t tag, int32_t caller_prio);
+    pthread_cond_t* PrivateWaitCv(const cpu::CpuState& state);
+    bool PollQueuedGrant(pthread_mutex_t& lock, uint32_t core, bool& polling,
+                         const std::atomic<bool>& granted);
+    void AcquireGuestMutex(uint64_t addr, uint32_t tag, const cpu::CpuState& state,
+                           uint32_t expected_owner = UINT32_MAX);
     void ReleaseGuestMutex(uint64_t addr, const cpu::CpuState* caller_state = nullptr);
     void SignalProcessWideKeyImpl(uint64_t cv_addr, int32_t count);
     struct alignas(64) CoreSched {
@@ -363,12 +403,36 @@ private:
         uint32_t starve_rescue_budget = 0;
         int32_t starve_rescue_min_prio = 64;
         uint32_t multi_wait_cnt[6]{};
+        // Stack-owned hints, linked and consumed only under mtx. They never
+        // confer guest eligibility or move a thread between run queues.
+        struct SleepHint {
+            uint64_t due_ns;
+            int32_t priority;
+            SleepHint* next;
+        };
+        SleepHint* sleepers = nullptr;
+        uint64_t armed_sleep_ns = 0;
         alignas(64) std::atomic<uint32_t> preempt_req{0};
         std::atomic<uint32_t> has_waiters{0};
         std::atomic<uint32_t> is_idle{1};
+        std::atomic<int32_t> running_priority{-1};
         std::atomic<uint64_t> multi_wait_mask{0};
+        std::atomic<uint64_t> batch_started_ns{0};
+        std::atomic<uint64_t> ready_priorities{0};
     };
     CoreSched core_sched_[8]{};
+    // The existing display ticker services short priority-rescue deadlines between ticks.
+    pthread_mutex_t rescue_mtx_{};
+    pthread_cond_t rescue_cv_{};
+    uint64_t rescue_due_[6]{};
+    uint64_t ticker_sleep_until_ = 0;
+    void RequestRescueCheck(uint32_t c, uint64_t when);
+    void StartRescueLocked(uint32_t c, uint64_t fallback_ns);
+    static constexpr uint32_t kHostWake = 1u << 29;
+    uint32_t WakeTarget(uint32_t core, int32_t priority);
+    void ArmSleepHintLocked(uint32_t c);
+    void NotifyReadyHosts(uint32_t mask);
+    sched::SleepSpinBudget sleep_spin_[6]{};
     int32_t BestRunnablePrioLocked(const CoreSched& cs) const;
     int32_t FindLowestStarvedPrioLocked(const CoreSched& cs, int32_t min_strict_below) const;
     void SanitizeStarveRescueLocked(CoreSched& cs) const;
@@ -482,7 +546,10 @@ private:
     std::vector<GuestMemoryRegion> mem_regions_;
     std::vector<GuestMemoryAttrSpan> mem_attr_spans_;
     std::vector<GuestMemoryAttrSpan> mem_perm_spans_; // permission + 1, zero means default
+    std::vector<GuestMemoryAttrSpan> mem_svc80_spans_; // Switch 2 SVC 0x80 attributes
+    std::atomic<uint32_t> has_mem_meta_spans_{0u};
     bool mem_regions_disjoint_ = true;
+    void QueryCpuMemoryMeta(uint64_t cpu_va, uint8_t* out_perm, uint32_t* out_attr, uint32_t* out_svc80) const;
 
     struct alignas(64) PerCoreStats {
         std::atomic<uint64_t> svc_total{0};
@@ -506,6 +573,8 @@ private:
     std::atomic<uint64_t> main_lock_ns_{0};
     std::atomic<uint64_t> svc_prof_cnt_[128]{};
     std::atomic<uint64_t> svc_prof_ns_[128]{};
+    std::unique_ptr<gpu::SsboReadWatcher> ssbo_read_watcher_;
+    gpu::ParallelRecorder* bound_recorder_ = nullptr;
     bool initialized_ = false;
 };
 

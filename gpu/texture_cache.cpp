@@ -1,10 +1,13 @@
 #include "gpu/texture_cache.h"
+#include "memory/scene_residency.h"
 #include "gpu/astc_gpu_shaders.h"
 #include "gpu/astc_tiles.h"
 #include "gpu/mframe.h"
 #include "gpu/parallel_recorder.h"
 #include "gpu/tegra_regs.h"
 #include "gpu/tegra_swizzle.h"
+#include "platform/hot_config.h"
+#include "platform/hot_loader.h"
 #include "platform/ps5/log.h"
 #ifndef MARIACHII_HOST_BUILD
 #include <ps5platform/memory.h>
@@ -622,6 +625,27 @@ bool ParallelRecorder::RestoreTextures(const MframeData& frame) {
     return true;
 }
 
+void TextureCache::SourceHints::Add(uint64_t cpu, uint64_t contig, uint32_t width, uint32_t height,
+                                    uint32_t format, uint32_t component, bool srgb) {
+    constexpr uint64_t kLimit = 1ull << 38;
+    constexpr uint32_t kMinHint = 128u << 10;
+    if (remaining < kMinHint || count == 8u || cpu < 0x100000ull || cpu >= kLimit ||
+        contig < kMinHint || width > 65536u || height > 65536u) return;
+    for (uint32_t i = 0; i < count; ++i)
+        if (spans[i].cpu == cpu) return;
+    const auto info = MapTicFormat(format, component, srgb);
+    if (info.vk_fmt == VK_FORMAT_UNDEFINED) return;
+    // Request only the first layer's dense footprint, excluding mip chains,
+    // block-linear padding and all bytes beyond the contiguous mapping.
+    const uint64_t cols = (width + info.block_w - 1u) / info.block_w;
+    const uint64_t rows = (height + info.block_h - 1u) / info.block_h;
+    const uint64_t bytes = std::min<uint64_t>({cols * rows * info.bpb, contig, kLimit - cpu,
+                                               remaining, 1u << 20});
+    if (bytes < kMinHint) return;
+    spans[count++] = {cpu, static_cast<uint32_t>(bytes)};
+    remaining -= static_cast<uint32_t>(bytes);
+}
+
 const CachedTexture* TextureCache::Find(uint64_t gpu_va, uint32_t width, uint32_t height, uint64_t view_key) const {
     if (hash_slots_.empty()) return nullptr;
     size_t slot = HashKey(gpu_va, width, height, view_key);
@@ -682,6 +706,7 @@ const CachedTexture* TextureCache::InsertEntry(const CachedTexture& tex, const V
     if (tex.image && tex.gpu_va && prior.va == tex.gpu_va && prior.key == tex.view_key &&
         prior.width == tex.width && prior.height == tex.height) {
         ++frame_reuploads_;
+        entries_[static_cast<size_t>(idx)].reuse_age = ReuseAge(cur_frame_, prior.last_use);
         prior = {};
     }
     while (hash_slots_[slot] >= 0) {
@@ -1371,8 +1396,17 @@ void TextureCache::ReapRetired() {
 #ifndef MARIACHII_HOST_BUILD
     uint64_t dm_free = 0, dm_largest = 0;
     if (platform::GetCachedDmStats(&dm_free, &dm_largest)) {
+        const uint64_t now_ns = platform::NowNs();
+        const uint64_t elapsed_sec =
+            (init_ns_ != 0ull && now_ns > init_ns_) ? ((now_ns - init_ns_) / 1'000'000'000ull) : 0ull;
+        const auto policy = HOT_PARAM(scene_residency);
+        const bool gameplay_active = (cur_frame_ > adaptive_grace_until_frame_) &&
+            (elapsed_sec >= 85ull || memory::SceneResidency::Early(steady_rendering_, dm_free, dm_largest, policy));
+        const uint64_t dm_low_bytes = memory::SceneResidency::TextureLimits(
+            steady_rendering_, gameplay_active, dm_largest, vram_bytes_, soft_vram_budget_bytes_,
+            HOT_PARAM(dm_pressure_low_mib), HOT_PARAM(dm_pressure_high_mib), policy).low;
         dm_tight = (dm_free < 512ull * 1024 * 1024 || dm_largest < 32ull * 1024 * 1024);
-        dm_want_headroom = (dm_free < 5632ull * 1024 * 1024);
+        dm_want_headroom = gameplay_active ? (dm_free < dm_low_bytes) : (dm_free < 5632ull * 1024 * 1024);
     }
 #endif
     if (!retired_staging_.empty()) {
@@ -1390,7 +1424,8 @@ void TextureCache::ReapRetired() {
     if (!retired_.empty()) {
         // Returning slab-backed blocks flips 1 bit (zero syscalls), so drain them immediately
         // once GPU-quiescent so area transitions never stall with hundreds of MiB pinned in retired_.
-        const uint32_t kMaxDirectReaps = (dm_tight || retired_.size() > 64u) ? 32u : 8u;
+        const uint32_t reap_pace = HOT_PARAM(tex_reap_pace);
+        const uint32_t kMaxDirectReaps = (dm_tight || retired_.size() > 64u) ? reap_pace : std::min<uint32_t>(8u, reap_pace);
         const uint32_t kMaxSlabReaps = 2048u;
         const uint32_t safe_delay = dm_tight ? 3u : 4u;
         uint32_t direct_reaped = 0;
@@ -1537,6 +1572,15 @@ void TextureCache::NotifySparseRangesMapped(const std::pair<uint64_t, uint64_t>*
 }
 
 void TextureCache::EvictIfNeeded() {
+    const uint32_t hot_soft_mib = HOT_PARAM(tex_vram_soft_mib);
+    const uint64_t eff_soft_budget =
+        (hot_soft_mib != hot::kDefaultHotConfig.tex_vram_soft_mib)
+            ? (static_cast<uint64_t>(hot_soft_mib) << 20)
+            : soft_vram_budget_bytes_;
+    const uint64_t eff_hard_budget = std::max<uint64_t>(
+        eff_soft_budget, static_cast<uint64_t>(HOT_PARAM(tex_vram_hard_mib)) << 20);
+    const uint64_t eff_cap_budget = std::max<uint64_t>(
+        eff_hard_budget, static_cast<uint64_t>(HOT_PARAM(tex_vram_cap_mib)) << 20);
 #ifndef MARIACHII_HOST_BUILD
     uint64_t retired_bytes = 0;
     for (const auto& r : retired_) retired_bytes += r.alloc_bytes;
@@ -1574,158 +1618,185 @@ void TextureCache::EvictIfNeeded() {
                     ReleaseEmptySlabs(false, 16u);
                 }
                 return;
-            } else if ((cur_frame_ & 31u) == 0u && dm_free < 6144ull * 1024 * 1024) {
-                ReapRetired();
-                if (SlabFreeBytes() > 16ull * 1024 * 1024) {
-                    ReleaseEmptySlabs(/*keep_one_per_class=*/false, /*max_free=*/48u);
-                }
-                // Adaptive off-camera texture working-set LRU when DM Free < 6.0 GiB:
-                // Keep >= 600 frames when DM Free >= 5.25 GiB (or VRAM < 1.25 GiB); below 5.25 GiB
-                // use adaptive_stale_.stale_age (300f floor = 5s, automatic reupload backoff to 600-720f)
-                // so HCT VRAM settles cleanly to ~1.4-1.6 GiB while keeping Fat/Slim DM Free >= 5.0 GiB.
-                const uint64_t trim_vram_floor =
-                    (dm_free < 5632ull * 1024 * 1024) ? (768ull * 1024 * 1024) : (1024ull * 1024 * 1024);
-                const uint32_t trim_cd = (vram_bytes_ > 1536ull * 1024 * 1024) ? 30u : 60u;
-                const bool relaxed_working_set =
-                    (dm_free >= 4096ull * 1024 * 1024) ||
-                    (vram_bytes_ < 1280ull * 1024 * 1024 && dm_free >= 3584ull * 1024 * 1024);
-                const uint32_t relaxed_floor = (dm_free >= 5632ull * 1024 * 1024) ? 900u : 600u;
-                const uint32_t eff_stale_age =
-                    (relaxed_working_set && adaptive_stale_.stale_age < relaxed_floor)
-                        ? relaxed_floor
-                        : adaptive_stale_.stale_age;
-                if (vram_bytes_ > trim_vram_floor && cur_frame_ >= adaptive_stale_.backoff_until &&
-                    (last_evict_frame_ == UINT32_MAX || cur_frame_ >= last_evict_frame_ + trim_cd)) {
-                    EvictStale(eff_stale_age, /*emergency_lru=*/false);
+            } else if ((cur_frame_ & 31u) == 0u) {
+                const uint64_t now_ns = platform::NowNs();
+                const uint64_t elapsed_sec =
+                    (init_ns_ != 0ull && now_ns > init_ns_) ? ((now_ns - init_ns_) / 1'000'000'000ull) : 0ull;
+                const auto policy = HOT_PARAM(scene_residency);
+                const bool gameplay_active = (cur_frame_ > adaptive_grace_until_frame_) &&
+                    (elapsed_sec >= 85ull || memory::SceneResidency::Early(steady_rendering_, dm_free, dm_largest, policy));
+                const auto [dm_low_bytes, dm_high_bytes] = memory::SceneResidency::TextureLimits(
+                    steady_rendering_, gameplay_active, dm_largest, total_vram, eff_soft_budget,
+                    HOT_PARAM(dm_pressure_low_mib), HOT_PARAM(dm_pressure_high_mib), policy);
+                const bool soft_pressure = gameplay_wm_.Update(dm_free, gameplay_active, dm_low_bytes, dm_high_bytes);
+                const uint64_t slab_free_bytes = SlabFreeBytes();
+                if (soft_pressure) {
                     ReapRetired();
-                    ReleaseEmptySlabs(false, 48u);
-                }
-                // Gentle slab-targeted cold & fragmented-slab drain: when DM Free < 6.0 GiB and
-                // VRAM > trim_vram_floor (or fragmented slab holes > 160 MiB), drain up to 4 whole >=4 MiB
-                // slabs whose *youngest* live texture has been unused for >= min_age.
-                const bool slab_fragmented = (SlabFreeBytes() > 160ull * 1024 * 1024);
-                const uint32_t eff_drain_age = relaxed_working_set
-                                                   ? std::max<uint32_t>(cold_slab_drain_age_, 600u)
-                                                   : std::min<uint32_t>(cold_slab_drain_age_, eff_stale_age);
-                if ((vram_bytes_ > trim_vram_floor || slab_fragmented) && !slabs_.empty() &&
-                    cur_frame_ >= adaptive_stale_.backoff_until &&
-                    cur_frame_ >= last_cold_slab_drain_frame_ + 60u &&
-                    cur_frame_ > 240u) {
-                    struct ColdSlabInfo {
-                        uint32_t max_frame = 0;
-                        uint32_t live_cnt = 0;
-                        uint32_t min_age = 300u;
-                        bool sparse = false;
-                        bool blocked = false;
-                    };
-                    std::vector<ColdSlabInfo> sinfo(slabs_.size());
-                    for (size_t si = 0; si < slabs_.size(); ++si) {
-                        const auto& sl = slabs_[si];
-                        if (sl.memory == VK_NULL_HANDLE || sl.slab_bytes < 4ull * 1024 * 1024) {
-                            sinfo[si].blocked = true;
-                        } else {
-                            const bool is_sparse = slab_fragmented && sl.total_blocks > 0u &&
-                                                   sl.used_blocks * 2u <= sl.total_blocks;
-                            sinfo[si].sparse = is_sparse;
-                            sinfo[si].min_age = is_sparse ? std::min<uint32_t>(eff_drain_age, 360u)
-                                                          : eff_drain_age;
-                            if (cur_frame_ <= sinfo[si].min_age) sinfo[si].blocked = true;
-                        }
+                    if (slab_free_bytes > 16ull * 1024 * 1024) {
+                        ReleaseEmptySlabs(/*keep_one_per_class=*/false, /*max_free=*/48u);
                     }
-                    for (const auto& r : retired_) {
-                        if (r.slab_id >= 0 && static_cast<size_t>(r.slab_id) < sinfo.size() &&
-                            r.retire_frame + 4u > cur_frame_) {
-                            sinfo[static_cast<size_t>(r.slab_id)].blocked = true;
-                        }
+                    const uint64_t trim_vram_floor =
+                        (dm_free < 5632ull * 1024 * 1024) ? (768ull * 1024 * 1024) : (1024ull * 1024 * 1024);
+                    const uint32_t trim_cd = (vram_bytes_ > 1536ull * 1024 * 1024) ? 30u : 60u;
+                    const bool relaxed_working_set =
+                        (dm_free >= 4096ull * 1024 * 1024) ||
+                        (vram_bytes_ < 1280ull * 1024 * 1024 && dm_free >= 3584ull * 1024 * 1024);
+                    const uint32_t base_age = gameplay_wm_.EffectiveStaleAge(
+                        dm_free, vram_bytes_, eff_soft_budget, adaptive_stale_.stale_age, gameplay_active, dm_low_bytes);
+                    const bool steady = steady_rendering_ && (policy & 4u);
+                    const bool allow_reuse = AllowReuse(gameplay_active, dm_free, dm_largest,
+                                                        SlabFreeBytes(), total_vram, eff_soft_budget,
+                                                        active_count_, steady);
+                    const uint32_t eff_stale_age = CameraReturnAge(base_age, allow_reuse, steady, dm_free,
+                                                                   dm_largest, total_vram, eff_soft_budget);
+                    if (vram_bytes_ > trim_vram_floor && cur_frame_ >= adaptive_stale_.backoff_until &&
+                        (last_evict_frame_ == UINT32_MAX || cur_frame_ >= last_evict_frame_ + trim_cd)) {
+                        EvictStale(eff_stale_age, /*emergency_lru=*/false, allow_reuse);
+                        ReapRetired();
+                        ReleaseEmptySlabs(false, 48u);
                     }
-                    for (size_t i = kReservedTextures; i < entries_.size(); ++i) {
-                        const auto& e = entries_[i];
-                        if (e.gpu_va == 0 || e.slab_id < 0 || static_cast<size_t>(e.slab_id) >= sinfo.size()) continue;
-                        auto& inf = sinfo[static_cast<size_t>(e.slab_id)];
-                        if (inf.blocked) continue;
-                        if (e.last_frame + inf.min_age >= cur_frame_) {
-                            inf.blocked = true;
-                        } else {
-                            ++inf.live_cnt;
-                            if (e.last_frame > inf.max_frame) inf.max_frame = e.last_frame;
-                        }
-                    }
-                    struct DrainCand {
-                        uint32_t occ_permille;
-                        uint32_t max_frame;
-                        size_t slab_id;
-                    };
-                    std::vector<DrainCand> cold_slabs;
-                    for (size_t si = 0; si < sinfo.size(); ++si) {
-                        if (!sinfo[si].blocked && sinfo[si].live_cnt > 0u) {
+                    const bool slab_fragmented = (SlabFreeBytes() > 160ull * 1024 * 1024);
+                    const uint32_t eff_drain_age = relaxed_working_set
+                                                       ? std::max<uint32_t>(cold_slab_drain_age_, 600u)
+                                                       : std::min<uint32_t>(cold_slab_drain_age_, eff_stale_age);
+                    if (gameplay_wm_.AllowColdSlabDrain(dm_free, vram_bytes_, eff_soft_budget,
+                                                        SlabFreeBytes(), gameplay_active, dm_low_bytes) &&
+                        !slabs_.empty() &&
+                        cur_frame_ >= adaptive_stale_.backoff_until &&
+                        cur_frame_ >= last_cold_slab_drain_frame_ + 60u &&
+                        cur_frame_ > 240u) {
+                        struct ColdSlabInfo {
+                            uint32_t max_frame = 0;
+                            uint32_t live_cnt = 0;
+                            uint32_t min_age = 300u;
+                            bool sparse = false;
+                            bool blocked = false;
+                        };
+                        std::vector<ColdSlabInfo> sinfo(slabs_.size());
+                        for (size_t si = 0; si < slabs_.size(); ++si) {
                             const auto& sl = slabs_[si];
-                            const uint32_t occ = (sl.total_blocks > 0u)
-                                                     ? static_cast<uint32_t>((sl.used_blocks * 1000ull) / sl.total_blocks)
-                                                     : 1000u;
-                            cold_slabs.push_back({occ, sinfo[si].max_frame, si});
+                            if (sl.memory == VK_NULL_HANDLE || sl.slab_bytes < 4ull * 1024 * 1024) {
+                                sinfo[si].blocked = true;
+                            } else {
+                                const bool is_sparse = slab_fragmented && sl.total_blocks > 0u &&
+                                                       sl.used_blocks * 2u <= sl.total_blocks;
+                                sinfo[si].sparse = is_sparse;
+                                sinfo[si].min_age = is_sparse ? std::min<uint32_t>(eff_drain_age, 360u)
+                                                              : eff_drain_age;
+                                if (cur_frame_ <= sinfo[si].min_age) sinfo[si].blocked = true;
+                            }
+                        }
+                        for (const auto& r : retired_) {
+                            if (r.slab_id >= 0 && static_cast<size_t>(r.slab_id) < sinfo.size() &&
+                                r.retire_frame + 4u > cur_frame_) {
+                                sinfo[static_cast<size_t>(r.slab_id)].blocked = true;
+                            }
+                        }
+                        for (size_t i = kReservedTextures; i < entries_.size(); ++i) {
+                            const auto& e = entries_[i];
+                            if (e.gpu_va == 0 || e.slab_id < 0 || static_cast<size_t>(e.slab_id) >= sinfo.size()) continue;
+                            auto& inf = sinfo[static_cast<size_t>(e.slab_id)];
+                            if (inf.blocked) continue;
+                            if (e.last_frame + inf.min_age >= cur_frame_ ||
+                                (allow_reuse && KeepReused(e, cur_frame_))) {
+                                inf.blocked = true;
+                            } else {
+                                ++inf.live_cnt;
+                                if (e.last_frame > inf.max_frame) inf.max_frame = e.last_frame;
+                            }
+                        }
+                        struct DrainCand {
+                            uint32_t occ_permille;
+                            uint32_t max_frame;
+                            size_t slab_id;
+                        };
+                        std::vector<DrainCand> cold_slabs;
+                        for (size_t si = 0; si < sinfo.size(); ++si) {
+                            if (!sinfo[si].blocked && sinfo[si].live_cnt > 0u) {
+                                const auto& sl = slabs_[si];
+                                const uint32_t occ = (sl.total_blocks > 0u)
+                                                         ? static_cast<uint32_t>((sl.used_blocks * 1000ull) / sl.total_blocks)
+                                                         : 1000u;
+                                cold_slabs.push_back({occ, sinfo[si].max_frame, si});
+                            }
+                        }
+                        if (!cold_slabs.empty()) {
+                            std::sort(cold_slabs.begin(), cold_slabs.end(),
+                                      [](const DrainCand& a, const DrainCand& b) {
+                                          if (a.occ_permille != b.occ_permille) return a.occ_permille < b.occ_permille;
+                                          return a.max_frame < b.max_frame;
+                                      });
+                            const size_t max_drain = (dm_free < 3072ull * 1024 * 1024 || slab_fragmented) ? 12u : 4u;
+                            const size_t drain_n = std::min<size_t>(cold_slabs.size(), max_drain);
+                            std::vector<uint8_t> target_slab(slabs_.size(), 0u);
+                            for (size_t k = 0; k < drain_n; ++k) target_slab[cold_slabs[k].slab_id] = 1u;
+                            uint32_t drained = 0;
+                            for (size_t i = kReservedTextures; i < entries_.size(); ++i) {
+                                auto& e = entries_[i];
+                                if (e.gpu_va != 0 && e.slab_id >= 0 &&
+                                    static_cast<size_t>(e.slab_id) < target_slab.size() &&
+                                    target_slab[static_cast<size_t>(e.slab_id)] != 0u) {
+                                    if (e.image) {
+                                        ++frame_evictions_;
+                                        evicted_views_[HashKey(e.gpu_va, e.width, e.height, e.view_key)] =
+                                            {e.gpu_va, e.view_key, e.width, e.height, e.last_frame};
+                                    }
+                                    if (e.memory != VK_NULL_HANDLE || e.image != VK_NULL_HANDLE || e.view != VK_NULL_HANDLE) {
+                                        const uint32_t ret_f = (e.last_frame <= cur_frame_) ? e.last_frame : cur_frame_;
+                                        retired_.push_back({e.view, e.image, e.memory, e.mem_offset, e.slab_id,
+                                                            e.alloc_bytes, e.mem_type, ret_f, e.view_2d_array});
+                                        if (vram_bytes_ >= e.alloc_bytes) vram_bytes_ -= e.alloc_bytes;
+                                        else vram_bytes_ = 0;
+                                    }
+                                    FreeCpuShadow(e);
+                                    e = {};
+                                    pending_free_slots_.push_back(static_cast<uint32_t>(i));
+                                    if (active_count_ > 0) --active_count_;
+                                    ++drained;
+                                }
+                            }
+                            if (drained > 0u) {
+                                last_cold_slab_drain_frame_ = cur_frame_;
+                                ++generation_;
+                                hash_slots_.assign(kHashBuckets, -1);
+                                for (size_t i = 0; i < entries_.size(); ++i) {
+                                    const auto& e = entries_[i];
+                                    if (e.gpu_va == 0) continue;
+                                    uint32_t h = HashKey(e.gpu_va, e.width, e.height, e.view_key) & (kHashBuckets - 1);
+                                    for (uint32_t p = 0; p < kHashBuckets; ++p) {
+                                        if (hash_slots_[h] < 0) {
+                                            hash_slots_[h] = static_cast<int32_t>(i);
+                                            break;
+                                        }
+                                        h = (h + 1) & (kHashBuckets - 1);
+                                    }
+                                }
+                                ReapRetired();
+                                ReleaseEmptySlabs(false, 16u);
+                            }
                         }
                     }
-                    if (!cold_slabs.empty()) {
-                        std::sort(cold_slabs.begin(), cold_slabs.end(),
-                                  [](const DrainCand& a, const DrainCand& b) {
-                                      if (a.occ_permille != b.occ_permille) return a.occ_permille < b.occ_permille;
-                                      return a.max_frame < b.max_frame;
-                                  });
-                        const size_t max_drain = (dm_free < 3072ull * 1024 * 1024 || slab_fragmented) ? 12u : 4u;
-                        const size_t drain_n = std::min<size_t>(cold_slabs.size(), max_drain);
-                        std::vector<uint8_t> target_slab(slabs_.size(), 0u);
-                        for (size_t k = 0; k < drain_n; ++k) target_slab[cold_slabs[k].slab_id] = 1u;
-                        uint32_t drained = 0;
-                        for (size_t i = kReservedTextures; i < entries_.size(); ++i) {
-                            auto& e = entries_[i];
-                            if (e.gpu_va != 0 && e.slab_id >= 0 &&
-                                static_cast<size_t>(e.slab_id) < target_slab.size() &&
-                                target_slab[static_cast<size_t>(e.slab_id)] != 0u) {
-                                if (e.image) {
-                                    ++frame_evictions_;
-                                    evicted_views_[HashKey(e.gpu_va, e.width, e.height, e.view_key)] =
-                                        {e.gpu_va, e.view_key, e.width, e.height};
-                                }
-                                if (e.memory != VK_NULL_HANDLE || e.image != VK_NULL_HANDLE || e.view != VK_NULL_HANDLE) {
-                                    const uint32_t ret_f = (e.last_frame <= cur_frame_) ? e.last_frame : cur_frame_;
-                                    retired_.push_back({e.view, e.image, e.memory, e.mem_offset, e.slab_id,
-                                                        e.alloc_bytes, e.mem_type, ret_f, e.view_2d_array});
-                                    if (vram_bytes_ >= e.alloc_bytes) vram_bytes_ -= e.alloc_bytes;
-                                    else vram_bytes_ = 0;
-                                }
-                                FreeCpuShadow(e);
-                                e = {};
-                                pending_free_slots_.push_back(static_cast<uint32_t>(i));
-                                if (active_count_ > 0) --active_count_;
-                                ++drained;
-                            }
-                        }
-                        if (drained > 0u) {
-                            last_cold_slab_drain_frame_ = cur_frame_;
-                            ++generation_;
-                            hash_slots_.assign(kHashBuckets, -1);
-                            for (size_t i = 0; i < entries_.size(); ++i) {
-                                const auto& e = entries_[i];
-                                if (e.gpu_va == 0) continue;
-                                uint32_t h = HashKey(e.gpu_va, e.width, e.height, e.view_key) & (kHashBuckets - 1);
-                                for (uint32_t p = 0; p < kHashBuckets; ++p) {
-                                    if (hash_slots_[h] < 0) {
-                                        hash_slots_[h] = static_cast<int32_t>(i);
-                                        break;
-                                    }
-                                    h = (h + 1) & (kHashBuckets - 1);
-                                }
-                            }
-                            ReapRetired();
-                            ReleaseEmptySlabs(false, 16u);
-                        }
+                } else {
+                    // Steady gameplay with >= 1536 MiB DM free and VRAM within budget: avoid
+                    // 300-frame eviction churn; only release empty slabs or gently prune >30s idle
+                    // entries when slab slack > 192 MiB or VRAM exceeds soft budget.
+                    if ((dm_largest < 32ull * 1024 * 1024 && slab_free_bytes > 64ull * 1024 * 1024) ||
+                        slab_free_bytes > 192ull * 1024 * 1024) {
+                        ReapRetired();
+                        ReleaseEmptySlabs(/*keep_one_per_class=*/(vram_bytes_ >= 256ull * 1024 * 1024),
+                                          /*max_free=*/16u);
+                    }
+                    if (gameplay_wm_.AllowColdSlabDrain(dm_free, vram_bytes_, eff_soft_budget,
+                                                        SlabFreeBytes(), gameplay_active, dm_low_bytes) &&
+                        cur_frame_ >= adaptive_stale_.backoff_until &&
+                        (last_evict_frame_ == UINT32_MAX || cur_frame_ >= last_evict_frame_ + 120u)) {
+                        const uint32_t eff_stale_age = gameplay_wm_.EffectiveStaleAge(
+                            dm_free, vram_bytes_, eff_soft_budget, adaptive_stale_.stale_age, gameplay_active, dm_low_bytes);
+                        EvictStale(eff_stale_age, /*emergency_lru=*/false);
+                        ReapRetired();
+                        ReleaseEmptySlabs(true, 16u);
                     }
                 }
-            } else if ((cur_frame_ & 31u) == 0u &&
-                       ((dm_largest < 32ull * 1024 * 1024 && SlabFreeBytes() > 64ull * 1024 * 1024) ||
-                        SlabFreeBytes() > 192ull * 1024 * 1024)) {
-                ReleaseEmptySlabs(/*keep_one_per_class=*/(vram_bytes_ >= 256ull * 1024 * 1024),
-                                  /*max_free=*/16u);
             }
         }
     }
@@ -1742,7 +1813,7 @@ void TextureCache::EvictIfNeeded() {
         const uint64_t need_stale = dm_tight
             ? std::max<uint64_t>(384ull * 1024 * 1024, vram_bytes_ / 2ull)
             : std::max<uint64_t>(512ull * 1024 * 1024, (vram_bytes_ * 3ull) / 4ull);
-        if (dm_tight || vram_bytes_ > (soft_vram_budget_bytes_ * 3ull) / 4ull) {
+        if (dm_tight || vram_bytes_ > (eff_soft_budget * 3ull) / 4ull) {
             uint64_t stale_bytes = 0;
             for (size_t i = kReservedTextures; i < entries_.size(); ++i) {
                 const auto& e = entries_[i];
@@ -1764,31 +1835,76 @@ void TextureCache::EvictIfNeeded() {
         }
     }
 #endif
-    const uint64_t hard_cap = soft_vram_budget_bytes_ + 192ull * 1024 * 1024;
-    if (vram_bytes_ > hard_cap && cur_frame_ >= last_evict_frame_ + 15u) {
+#ifndef MARIACHII_PUBLIC_BUILD
+    if (MARIACHII_HOT_HAS_ACTIVE(hot::HotSlot::ResidencyPolicy)) {
+        uint64_t pol_dm_free = UINT64_MAX;
+        (void)platform::GetCachedDmStats(&pol_dm_free);
+        bool hot_ok = false;
+        uint32_t evict_mib = 0u;
+        MARIACHII_HOT_CALL_GUARDED(hot::HotSlot::ResidencyPolicy, hot::HotResidencyOps,
+                                   hot::HotReaderId::RenderThread, score_evict_budget,
+                                   hot_ok, evict_mib, pol_dm_free,
+                                   static_cast<uint32_t>(vram_bytes_ >> 20));
+        if (hot_ok && evict_mib > 0u &&
+            (last_evict_frame_ == UINT32_MAX || cur_frame_ >= last_evict_frame_ + 30u)) {
+            EvictStale(300u, /*emergency_lru=*/(pol_dm_free < 512ull * 1024 * 1024));
+            ReapRetired();
+            ReleaseEmptySlabs(false, 16u);
+            return;
+        }
+    }
+#endif
+    if (vram_bytes_ > eff_cap_budget &&
+        (last_evict_frame_ == UINT32_MAX || cur_frame_ >= last_evict_frame_ + 15u)) {
+        EvictStale(60u, /*emergency_lru=*/true);
+    } else if (vram_bytes_ > eff_hard_budget &&
+               (last_evict_frame_ == UINT32_MAX || cur_frame_ >= last_evict_frame_ + 15u)) {
         EvictStale(180u);
-    } else if (vram_bytes_ > soft_vram_budget_bytes_ || active_count_ >= kMaxTextures - 256u) {
+    } else if (vram_bytes_ > eff_soft_budget || active_count_ >= kMaxTextures - 256u) {
         EvictStale();
     }
 }
 
-void TextureCache::EvictStale(uint32_t override_max_age, bool emergency_lru) {
+void TextureCache::EvictStale(uint32_t override_max_age, bool emergency_lru, bool allow_reuse) {
     if (!ctx_ || !ctx_->device || entries_.size() <= kReservedTextures) return;
     const bool near_slot_cap = (active_count_ >= kMaxTextures - 256u);
-    const uint64_t mid_budget = soft_vram_budget_bytes_ + 96ull * 1024 * 1024;
-    const uint64_t hi_budget = soft_vram_budget_bytes_ + 192ull * 1024 * 1024;
+    const uint32_t hot_soft_mib = HOT_PARAM(tex_vram_soft_mib);
+    const uint64_t eff_soft_budget =
+        (hot_soft_mib != hot::kDefaultHotConfig.tex_vram_soft_mib)
+            ? (static_cast<uint64_t>(hot_soft_mib) << 20)
+            : soft_vram_budget_bytes_;
+    const uint64_t eff_hard_budget = std::max<uint64_t>(
+        eff_soft_budget, static_cast<uint64_t>(HOT_PARAM(tex_vram_hard_mib)) << 20);
+    const uint64_t mid_budget = eff_soft_budget +
+        ((eff_hard_budget > eff_soft_budget) ? ((eff_hard_budget - eff_soft_budget) / 2ull) : (96ull * 1024 * 1024));
+    const uint64_t hi_budget = eff_hard_budget;
     const uint32_t evict_cooldown = (vram_bytes_ > mid_budget) ? 30u : 60u;
     if (override_max_age == UINT32_MAX && last_evict_frame_ != 0u &&
         cur_frame_ < last_evict_frame_ + evict_cooldown && !near_slot_cap) return;
     last_evict_frame_ = cur_frame_;
-    const uint32_t max_age = (override_max_age != UINT32_MAX)
-                                 ? override_max_age
-                                 : ((vram_bytes_ > hi_budget)
-                                        ? 120u
-                                        : ((vram_bytes_ > mid_budget)
-                                               ? 240u
-                                               : ((near_slot_cap || vram_bytes_ > soft_vram_budget_bytes_) ? 360u : 900u)));
-    if (override_max_age != UINT32_MAX || vram_bytes_ > soft_vram_budget_bytes_) {
+    uint32_t max_age = (override_max_age != UINT32_MAX)
+                           ? override_max_age
+                           : ((vram_bytes_ > hi_budget)
+                                  ? 120u
+                                  : ((vram_bytes_ > mid_budget)
+                                         ? 240u
+                                         : ((near_slot_cap || vram_bytes_ > eff_soft_budget) ? 360u : 900u)));
+#ifndef MARIACHII_PUBLIC_BUILD
+    if (MARIACHII_HOT_HAS_ACTIVE(hot::HotSlot::ResidencyPolicy)) {
+        uint64_t pol_dm_free = UINT64_MAX;
+        (void)platform::GetCachedDmStats(&pol_dm_free);
+        bool hot_ok = false;
+        uint32_t ov_age = 0u;
+        MARIACHII_HOT_CALL_GUARDED(hot::HotSlot::ResidencyPolicy, hot::HotResidencyOps,
+                                   hot::HotReaderId::RenderThread, pick_stale_age,
+                                   hot_ok, ov_age, pol_dm_free,
+                                   static_cast<uint32_t>(vram_bytes_ >> 20), max_age);
+        if (hot_ok && ov_age > 0u) {
+            max_age = std::clamp(ov_age, 15u, 3600u);
+        }
+    }
+#endif
+    if (override_max_age != UINT32_MAX || vram_bytes_ > eff_soft_budget) {
         ReleaseEmptySlabs(/*keep_one_per_class=*/(override_max_age == UINT32_MAX), /*max_free=*/2u);
     }
     const uint64_t target_free = emergency_lru
@@ -1803,7 +1919,7 @@ void TextureCache::EvictStale(uint32_t override_max_age, bool emergency_lru) {
     uint64_t retired_in_flight = 0;
     for (const auto& r : retired_) retired_in_flight += r.alloc_bytes;
     uint64_t ev_dm_free = UINT64_MAX;
-    const bool dm_under_1g = platform::GetCachedDmStats(&ev_dm_free) && ev_dm_free < (6144ull << 20);
+    const bool dm_under_1g = platform::GetCachedDmStats(&ev_dm_free) && ev_dm_free < kTexCreditFreeFloorBytes;
     const uint64_t slab_free_now = SlabFreeBytes();
     const uint64_t slab_credit = (!near_slot_cap && !dm_under_1g && slab_free_now > 64ull * 1024 * 1024)
                                      ? (slab_free_now - 64ull * 1024 * 1024)
@@ -1821,7 +1937,7 @@ void TextureCache::EvictStale(uint32_t override_max_age, bool emergency_lru) {
         if (e.image && e.gpu_va) {
             ++frame_evictions_;
             evicted_views_[HashKey(e.gpu_va, e.width, e.height, e.view_key)] =
-                {e.gpu_va, e.view_key, e.width, e.height};
+                {e.gpu_va, e.view_key, e.width, e.height, e.last_frame};
         }
         if (e.sparse_idx >= 0 && static_cast<size_t>(e.sparse_idx) < sparse_arrays_.size()) {
             auto& sa = sparse_arrays_[static_cast<size_t>(e.sparse_idx)];
@@ -1898,6 +2014,7 @@ void TextureCache::EvictStale(uint32_t override_max_age, bool emergency_lru) {
     stale_cands.reserve(256u);
     for (size_t i = kReservedTextures; i < entries_.size(); ++i) {
         const auto& e = entries_[i];
+        if (allow_reuse && !emergency_lru && !near_slot_cap && KeepReused(e, cur_frame_)) continue;
         if (e.gpu_va != 0 &&
             ((e.sparse_idx < 0 && e.last_frame + max_age < cur_frame_) ||
              can_evict_sparse_array(e, sparse_max_age))) {
@@ -1929,7 +2046,7 @@ void TextureCache::EvictStale(uint32_t override_max_age, bool emergency_lru) {
             : ((vram_bytes_ > 192ull * 1024 * 1024)
                    ? std::max<uint64_t>(896ull * 1024 * 1024, vram_bytes_ - 192ull * 1024 * 1024)
                    : (896ull * 1024 * 1024));
-    const uint64_t floor_budget = dm_emergency ? emerg_step_floor : soft_vram_budget_bytes_;
+    const uint64_t floor_budget = dm_emergency ? emerg_step_floor : eff_soft_budget;
     const uint64_t soft_target = floor_budget + 64ull * 1024 * 1024;
     const uint32_t lru_min_age =
         (override_max_age <= 16u) ? 8u : ((override_max_age <= 45u) ? 24u : (dm_emergency ? 120u : 180u));
@@ -2153,6 +2270,9 @@ bool TextureCache::Init(VkContext* ctx, size_t staging_bytes) {
     pending_free_slots_.clear();
     active_count_ = 0;
     cur_frame_ = 0;
+    init_ns_ = platform::NowNs();
+    gameplay_wm_ = {};
+    steady_rendering_ = false;
     oom_wait_idle_frame_ = UINT32_MAX;
     dm_reserve_hit_frame_ = UINT32_MAX;
     last_slab_reap_frame_ = UINT32_MAX;
@@ -3490,6 +3610,9 @@ const CachedTexture* TextureCache::UploadFromTic(VkCommandBuffer cb, uint64_t gp
             return cache_fallback("src_32m");
         }
         if (total_src_bytes > 0u) {
+            if (total_src_bytes >= 128ull * 1024u && src != nullptr) {
+                platform::PrefetchGuestRange(src, total_src_bytes, /*priority=*/0u);
+            }
             if (src_contig_bytes > 0u && src_contig_bytes < total_src_bytes &&
                 mapping.translate != nullptr && mapping.fastmem != nullptr) {
                 size_t done = 0u;
@@ -3528,6 +3651,9 @@ const CachedTexture* TextureCache::UploadFromTic(VkCommandBuffer cb, uint64_t gp
         } else {
             src_layer_stride = size_t(bh) * std::max(pitch_bytes, bw * fi.bpb);
             uploaded_guest_src_bytes = eff_layers * src_layer_stride;
+        }
+        if (uploaded_guest_src_bytes >= 128ull * 1024u && orig_guest_src != nullptr) {
+            platform::PrefetchGuestRange(orig_guest_src, uploaded_guest_src_bytes, /*priority=*/0u);
         }
     } else if (is_3d) {
         if (block_linear) {

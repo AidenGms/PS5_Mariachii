@@ -76,6 +76,29 @@ class Downloads(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), b"MRFRAME1")
         self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
 
+    def test_native_burst(self):
+        from PIL import Image
+        for bgra in (0, 1):
+            dest = self.path.parent / f"frames-{bgra}"
+            header = client.struct.pack("<20Q", 1920, 1080, bgra, 2, 350, 351, *([0] * 14))
+            pixels = bytes([2, 4, 8, 255]) * (1920 * 1080)
+            argv = ["client", "burst", "2", "--native", "--out", str(dest)]
+            with patch.object(client, "send_cmd", return_value=("bin", header + pixels * 2)) as send, \
+                    patch.object(client.sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()):
+                client.main()
+                self.assertEqual(send.call_args.args[2], "native_burst 2")
+            for i in (350, 351):
+                with Image.open(dest / f"frame_{i:08}.png") as frame:
+                    self.assertEqual(frame.size, (1920, 1080))
+                    self.assertEqual(frame.getpixel((1919, 1079)), (8, 4, 2) if bgra else (2, 4, 8))
+        dest = self.path.parent / "invalid"
+        argv = ["client", "burst", "2", "--native", "--out", str(dest)]
+        for data in (header[:50], header + pixels, header[:40] + bytes(8) + header[48:] + pixels * 2):
+            with patch.object(client, "send_cmd", return_value=("bin", data)), \
+                    patch.object(client.sys, "argv", argv), self.assertRaises(RuntimeError):
+                client.main()
+            self.assertFalse(dest.exists())
+
     def test_targeted_capture(self):
         reply = Reply(b"STREAM\nBIN 5\nframeEND\n")
         argv = ["client", "capture_mframe", "--target", "0", "41", "--out", str(self.path)]

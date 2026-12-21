@@ -36,6 +36,7 @@ void gpu::ParallelRecorder::ResetReplayState(const uint8_t* fastmem, uint64_t (*
     CompleteSlotFence(0);
     CompleteSlotFence(1);
     for (uint32_t s = 1; s + 2 < kMaxRtSlots; ++s) if (rt_pool_[s].image) RetireRtSlot(s, 0);
+    for (uint32_t s = kMaxRtSlots; s < kAllocatedRtSlots; ++s) if (rt_pool_[s].image) RetireRtSlot(s, 0);
     for (uint32_t s = 0; s < kMaxDepthSlots; ++s) if (depth_pool_[s].image) DestroyDepthSlot(s);
     for (uint32_t s = 0; s < kMaxVolSlots; ++s) if (vol_pool_[s].image) DestroyVolSlot(s);
     PurgeForSceneTransition(fastmem, translate, user);
@@ -108,7 +109,35 @@ bool WritePng(const char* path, const uint32_t* px, uint32_t w, uint32_t h, VkFo
     return true;
 }
 
+static bool TestSourceHints() {
+    constexpr uint64_t m = 1ull << 20;
+    gpu::TextureCache::SourceHints hints;
+    std::vector<std::pair<uint64_t, uint32_t>> seen;
+    auto collect = [&](uint64_t cpu, uint32_t bytes) { seen.emplace_back(cpu, bytes); };
+    hints.Add(1, m, 512, 512, 0x40, 2, false);
+    hints.Add((1ull << 38) - 64, m, 512, 512, 0x40, 2, false);
+    hints.Add(m, 64, 512, 512, 0x40, 2, false);
+    hints.Add(m, m, 512, 512, 0xff, 2, false);
+    hints.Publish(collect);
+    if (!seen.empty()) return false;
+    hints.Add(m, m, 512, 512, 0x40, 2, false);
+    hints.Add(m, m, 512, 512, 0x40, 2, true);
+    hints.Publish(collect);
+    // Duplicates across batches, clipped mappings and a bounded per-lane budget.
+    hints.Add(m, m, 512, 512, 0x40, 2, false);
+    hints.Add(2*m, m/4, 2048, 2048, 0x01, 2, false);
+    hints.Add(3*m, 3*m, 2048, 2048, 0x01, 2, false);
+    hints.Add(4*m, m, 2048, 2048, 0x01, 2, false);
+    hints.Add(5*m, m, 2048, 2048, 0x01, 2, false);
+    hints.Publish(collect);
+    return seen == decltype(seen){{m, m/4}, {2*m, m/4}, {3*m, m}, {4*m, m/2}};
+}
+
 int RunStage1SelfTest() {
+    if (!TestSourceHints()) {
+        std::fprintf(stderr, "self-test: texture source hints failed\n");
+        return 1;
+    }
     auto header = [](uint32_t method, uint32_t count, uint32_t subch = 0u) -> uint32_t {
         return (1u << 29) | ((count & 0x1FFFu) << 16) | ((subch & 7u) << 13) | (method & 0x1FFFu);
     };
@@ -258,6 +287,53 @@ int RunStage1SelfTest() {
         }
     }
 
+    // Repeated probes may cache a miss in the report table, but the CPU
+    // mapping and mirrored region classification can change independently.
+    {
+        struct Memory {
+            uint32_t words[2][4]{};
+            unsigned bank = 0;
+            bool mirror = false;
+        } mem;
+        auto parser = std::make_unique<gpu::Stage1FrontEnd>();
+        parser->Init(nullptr, 256);
+        parser->SetGpuVaMapper([](uint64_t addr, void* p) -> uint8_t* {
+            auto& m = *static_cast<Memory*>(p);
+            if (addr < 0x400000u || addr >= 0x400010u) return nullptr;
+            return reinterpret_cast<uint8_t*>(m.words[m.bank]) + (addr - 0x400000u);
+        }, &mem);
+        parser->SetSemFirstPageCallback([](uint64_t addr, void* p) {
+            return addr == 0x400008u && static_cast<Memory*>(p)->mirror;
+        }, &mem);
+        parser->BeginFrame(1);
+        for (uint32_t ch = 0; ch < 3; ++ch) {
+            parser->SelectChannel(1 + ch);
+            const uint32_t wait[] = {header(4u, 4u), 0u, 0x400000u + 4 * ch, 7u, 0x1001u,
+                                     header(4u, 4u), 0u, 0x420000u + 4 * ch, 13u, 2u};
+            parser->ProcessPushbuffer(wait, std::size(wait), 0x800000u);
+        }
+        auto check = [&](unsigned pending) {
+            for (int i = 0; i < 256; ++i) parser->ResumeParkedChannels();
+            for (unsigned i = 0; i < 3; ++i) {
+                parser->SelectChannel(1 + i);
+                if (parser->CurrentChannelParked() != ((pending & (1u << i)) != 0u)) return false;
+            }
+            return parser->HasParkedChannels() == (pending != 0u);
+        };
+        if (!check(7u)) return 1;
+        mem.words[0][1] = 7;
+        if (!check(5u)) return 1;
+        mem.words[1][0] = 7;
+        mem.bank = 1;
+        if (!check(4u)) return 1;
+        parser->SelectChannel(4);
+        const uint32_t report[] = {header(4u, 4u), 0u, 0x401008u, 7u, 2u};
+        parser->ProcessPushbuffer(report, std::size(report), 0x800040u);
+        if (!check(4u)) return 1;
+        mem.mirror = true;
+        if (!check(0u)) return 1;
+        parser->EndFrame();
+    }
     // 3. Cross-channel ACQUIRE_EQUAL must park even when the semaphore has never been GPU-released yet
     //    (guest RAM != want) AND must survive 1500+ unique query releases without sem_table_ eviction.
     {
@@ -674,6 +750,49 @@ int RunStage1SelfTest() {
 
     std::printf("self-test PASS: Stage1 semaphore parking, shadow RAM 0x049, DMA-FIFO 0x158, occ spans, partial clears & GPU DMA OK\n");
     return 0;
+}
+
+static bool TestEarlyPipelineBuilds(gpu::ParallelRecorder& rec) {
+    auto& cache = rec.TestPipelineCache();
+    rec.SetBgAsyncAcoEnabled(true);
+    // Drive both a single worker and a batch larger than the early queue.
+    for (uint32_t n : {1u, 14u}) {
+        std::vector<uint32_t> ids;
+        for (uint32_t i = 0; i < n; ++i) {
+            shader::Switch2GraphicsSpirvPair pair{};
+            pair.ok = true;
+            pair.frag_color_mask = 0xFu;
+            pair.vs_spirv.assign(std::begin(gpu::kTestVertSpv), std::end(gpu::kTestVertSpv));
+            pair.fs_spirv.assign(std::begin(gpu::kTestFragSpv), std::end(gpu::kTestFragSpv));
+            for (auto& w : pair.vs_spirv) {
+                if (w == 0xbf000000u) { w += n * 32u + i; break; }
+            }
+            shader::DescriptorBindingSpec ubo{};
+            ubo.count = 1u;
+            ubo.stage_mask = 1u;
+            pair.bindings.push_back(ubo);
+            shader::PipelineCache::PendingAcoJob job{};
+            shader::CompiledPipeline meta{};
+            const VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM;
+            const uint64_t vs = 0x30000ull + n * 0x1000u + i * 0x100u;
+            if (!cache.ReflectSwitch2Pipeline(vs, 0x20000ull, std::move(pair), nullptr, nullptr,
+                    4u, 0u, fmt, 1u, 0u, 0xffffffffu, &fmt, nullptr, 0u, VK_FORMAT_UNDEFINED,
+                    0u, true, &meta, &job)) return false;
+            bool fresh = false;
+            auto* cp = cache.PublishCompiledPipeline(std::move(meta), vs, 0u, 0x20000ull, true, &fresh);
+            if (!cp || !fresh) return false;
+            job.pipeline_id = cp->pipeline_id;
+            ids.push_back(job.pipeline_id);
+            cache.EnqueuePendingAco(std::move(job));
+        }
+        rec.BeginPendingPipelineBuilds();
+        if (rec.BgAcoPendingCount() != std::min(n, 8u)) return false;
+        for (uint32_t id : ids) if (rec.FindPipelineById(id)->pipeline) return false;
+        rec.FinalizePendingPipelines();
+        if (rec.BgAcoPendingCount() || cache.HasPendingAco()) return false;
+        for (uint32_t id : ids) if (!rec.FindPipelineById(id)->pipeline) return false;
+    }
+    return true;
 }
 
 int RunVkMultiFrameSelfTest(bool force_sw) {
@@ -1382,6 +1501,45 @@ int RunVkMultiFrameSelfTest(bool force_sw) {
                     } else {
                         std::printf("vk-self-test: >512 KiB GW SSBO sparse mixed-page CPU/GPU sync+readback PASS\n");
                     }
+                }
+            }
+
+            // An isolated append crosses a bloom page, then relocates up to a neighbour
+            // and finally absorbs it. Both old bytes and newly visible bytes must survive.
+            {
+                constexpr uint64_t base = 0x3710000ull - 32;
+                constexpr uint32_t magic = 0x81c32041u;
+                std::memset(fastmem + base, 0, 576);
+                for (uint32_t off : {0u, 32u, 508u, 512u})
+                    std::memcpy(fastmem + base + off, &magic, 4u);
+                auto grow = [&](uint32_t size) {
+                    return rec.TestEnsureGwSsbo(fastmem, base, size, translate_va, nullptr, translate_span, true);
+                };
+                auto alias = [&](uint32_t off) {
+                    return rec.TestEnsureRoSsbo(fastmem, base + off, 4, translate_va, nullptr, translate_span, true);
+                };
+                const uint64_t first = grow(32);
+                const uint64_t initial_alias = alias(4);
+                const auto before = rec.LastStorageTiming();
+                const uint64_t extended = grow(96);
+                const uint64_t tail = alias(32);
+                const uint64_t neighbour = rec.TestEnsureGwSsbo(
+                    fastmem, base + 512, 64, translate_va, nullptr, translate_span, true);
+                const uint64_t moved = grow(512);
+                const uint64_t last = alias(508);
+                const uint64_t beside = alias(516);
+                const auto after = rec.LastStorageTiming();
+                const uint64_t joined = grow(516);
+                if (!first || initial_alias != first + 4 || extended != first || tail != extended + 32 ||
+                    !neighbour || !moved || moved == extended || last != moved + 508 || beside != neighbour + 4 ||
+                    after.rebuilds != before.rebuilds || !joined || alias(572) != joined + 572 ||
+                    rec.TestCountGwSsbosCovering(base + 512) != 1 ||
+                    rec.TestReadSsboPoolU32(joined) != magic || rec.TestReadSsboPoolU32(joined + 32) != magic ||
+                    rec.TestReadSsboPoolU32(joined + 508) != magic || rec.TestReadSsboPoolU32(joined + 512) != magic) {
+                    std::fprintf(stderr, "vk-self-test FAIL: incremental GW growth and aliasing\n");
+                    ++errs;
+                } else {
+                    std::printf("vk-self-test: incremental GW growth and aliasing PASS\n");
                 }
             }
 
@@ -2341,6 +2499,12 @@ int RunVkMultiFrameSelfTest(bool force_sw) {
         }
     }
 
+    if (!TestEarlyPipelineBuilds(rec)) {
+        std::fprintf(stderr, "vk-self-test FAIL: early pipeline publication or join\n");
+        ++errs;
+    } else {
+        std::printf("vk-self-test: required background pipelines + foreground join PASS\n");
+    }
     rec.Shutdown();
     vk.Shutdown();
     munmap(raw_mem, kGuestSize);
@@ -2361,6 +2525,7 @@ int main(int argc, char** argv) {
     const char* out_png = "/tmp/mariachii_replay.png";
     bool pass_dump = false;
     bool sw_llvmpipe = false;
+    bool subgroup_hmma = false;
 
     bool expect_nonblack = false;
     bool expect_stable = false;
@@ -2413,6 +2578,8 @@ int main(int argc, char** argv) {
             reject_vas.push_back(std::strtoull(argv[++i], nullptr, 16));
         } else if (std::strcmp(argv[i], "--profile") == 0) {
             profile = true;
+        } else if (std::strcmp(argv[i], "--subgroup-hmma") == 0) {
+            subgroup_hmma = true;
         } else if (std::strcmp(argv[i], "--sw") == 0) {
             sw_llvmpipe = true;
         } else if (std::strcmp(argv[i], "--expect-nonblack") == 0) {
@@ -2423,7 +2590,9 @@ int main(int argc, char** argv) {
             compare_targets = expect_stable = true;
         } else if (std::strcmp(argv[i], "--mesh-reserve") == 0) {
             mesh_reserve = compare_targets = expect_stable = true;
-        } else if (std::strcmp(argv[i], "--depth-window") == 0) {
+        } else if (std::strcmp(argv[i], "--depth-window") == 0 || std::strcmp(argv[i], "--color-window") == 0) {
+            if (depth_window.count) return 1;
+            depth_window.color = std::strcmp(argv[i], "--color-window") == 0;
             for (auto* field : {&depth_window.pass, &depth_window.first, &depth_window.step, &depth_window.count}) {
                 if (++i >= argc) return 1;
                 const char* end = argv[i] + std::strlen(argv[i]);
@@ -2471,7 +2640,7 @@ int main(int argc, char** argv) {
     restored |= expect_stable || expect_reference;
     if (!mframe_path || (expect_stable && repeat < 2) ||
         (coverage && (expect_stable || expect_reference || expect_nonblack || compare_passes || diff_out))) {
-        std::fprintf(stderr, "Usage: %s <capture.mframe> [--out out.png] [--repeat N] [--expect-stable] [--compare-targets] [--depth-window pass first step count] [--mesh-reserve] [--expect-complete] [--expect-nonblack] [--coverage] [--manifest file] [--restored] [--expect-reference] [--reference-out file] [--diff-out file] [--pass-compare] [--pass-dump] [--sw] | --self-test | --vk-self-test [--sw]\n", argv[0]);
+        std::fprintf(stderr, "Usage: %s <capture.mframe> [--out out.png] [--repeat N] [--expect-stable] [--compare-targets] [--depth-window pass first step count] [--mesh-reserve] [--expect-complete] [--expect-nonblack] [--coverage] [--manifest file] [--restored] [--expect-reference] [--reference-out file] [--diff-out file] [--pass-compare] [--pass-dump] [--profile] [--subgroup-hmma] [--sw] | --self-test | --vk-self-test [--sw]\n", argv[0]);
         return 2;
     }
     if (sw_llvmpipe) {
@@ -2502,7 +2671,7 @@ int main(int argc, char** argv) {
     if (depth_window.count && (depth_window.pass >= mf.passes.size() ||
         depth_window.first + uint64_t(depth_window.step) * (depth_window.count - 1) >=
             mf.passes[depth_window.pass].draw_count)) {
-        std::fprintf(stderr, "replay: depth checkpoints must fall inside a single pass\n");
+        std::fprintf(stderr, "replay: draw checkpoints must fall inside a single pass\n");
         return 1;
     }
     const uint64_t loaded_ns = platform::NowNs();
@@ -3312,6 +3481,12 @@ int main(int argc, char** argv) {
     }
     const bool is_radv = (std::strstr(vk.props.deviceName, "AMD") != nullptr ||
                           std::strstr(vk.props.deviceName, "Radeon") != nullptr);
+    // Exercise the console's subgroup lowering on hosts with matrix hardware.
+    if (subgroup_hmma) {
+        vk.has_cooperative_hmma_16x8x16 = false;
+        vk.has_cooperative_hmma_16x16x16 = false;
+        std::puts("replay: using subgroup HMMA");
+    }
     const uint32_t sg = is_radv ? 64u : (std::strstr(vk.props.deviceName, "llvmpipe") ? 8u : 32u);
     shader::SetHostShaderProfile(sg, is_radv);
     std::printf("replay: Vulkan device = %s (subgroup=%u radv=%d)\n", vk.props.deviceName, sg, is_radv ? 1 : 0);
@@ -4139,24 +4314,37 @@ int main(int argc, char** argv) {
                 if (e.width == 0 || e.height == 0) continue;
                 const bool is_depth = (e.aspect == VK_IMAGE_ASPECT_DEPTH_BIT);
                 if (!is_depth && e.aspect != VK_IMAGE_ASPECT_COLOR_BIT) continue;
+                const bool is_d16 = is_depth && e.format == VK_FORMAT_D16_UNORM;
+                const bool is_r8 = e.format == VK_FORMAT_R8_UNORM;
+                const bool is_rg8 = e.format == VK_FORMAT_R8G8_UNORM;
                 const bool is_f16x4 = (e.format == VK_FORMAT_R16G16B16A16_SFLOAT);
                 const bool is_u16x4 = (e.format == VK_FORMAT_R16G16B16A16_UNORM);
                 const bool is_f16x2 = (e.format == VK_FORMAT_R16G16_SFLOAT);
                 const bool is_f16x1 = (e.format == VK_FORMAT_R16_SFLOAT);
-                if (!is_depth && !is_f16x4 && !is_u16x4 && !is_f16x2 && !is_f16x1 &&
+                if (!is_depth && !is_r8 && !is_rg8 && !is_f16x4 && !is_u16x4 && !is_f16x2 && !is_f16x1 &&
                     e.format != VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
                     e.format != VK_FORMAT_R8G8B8A8_UNORM && e.format != VK_FORMAT_R8G8B8A8_SRGB &&
                     e.format != VK_FORMAT_B8G8R8A8_UNORM && e.format != VK_FORMAT_B8G8R8A8_SRGB) continue;
                 const size_t n = static_cast<size_t>(e.width) * e.height;
-                const size_t bpp = (is_f16x4 || is_u16x4) ? 8u : (is_f16x1 ? 2u : 4u);
+                const size_t bpp = (is_f16x4 || is_u16x4) ? 8u : (is_f16x1 || is_d16 || is_rg8) ? 2u :
+                                   is_r8 ? 1u : 4u;
                 if (e.bytes < n * bpp) continue;
                 std::vector<uint32_t> rgba(n);
                 if (is_depth) {
                     const auto* srcf = reinterpret_cast<const float*>(rb + e.offset);
+                    const auto* src16 = reinterpret_cast<const uint16_t*>(rb + e.offset);
                     for (size_t k = 0; k < n; ++k) {
-                        float d = std::pow(std::clamp(srcf[k], 0.0f, 1.0f), 0.25f);
+                        const float z = is_d16 ? float(src16[k]) / 65535.0f : srcf[k];
+                        float d = std::pow(std::clamp(z, 0.0f, 1.0f), 0.25f);
                         uint8_t v = clamp8(d);
                         rgba[k] = uint32_t(v) | (uint32_t(v) << 8) | (uint32_t(v) << 16) | 0xFF000000u;
+                    }
+                } else if (is_r8 || is_rg8) {
+                    const uint8_t* src = rb + e.offset;
+                    for (size_t k = 0; k < n; ++k) {
+                        const uint32_t r = src[k * bpp];
+                        const uint32_t g = is_rg8 ? src[k * bpp + 1] : r;
+                        rgba[k] = r | (g << 8) | ((is_rg8 ? 0u : r) << 16) | 0xFF000000u;
                     }
                 } else if (is_f16x4) {
                     const auto* src16 = reinterpret_cast<const uint16_t*>(rb + e.offset);
@@ -4227,9 +4415,12 @@ int main(int argc, char** argv) {
                     }
                 }
                 char pbuf[512];
-                std::snprintf(pbuf, sizeof(pbuf), "%s/%s_%03u_%s%u_%llx.png", dump_pass_dir,
-                              e.compute ? "cs" : "p", e.pass, is_depth ? "z" : "rt", e.rt, (unsigned long long)e.va);
-                const VkFormat wf = (is_depth || is_f16x4 || is_u16x4 || is_f16x2 || is_f16x1 ||
+                char checkpoint[32]{};
+                if (e.after_draws) std::snprintf(checkpoint, sizeof(checkpoint), "_after%05u", e.after_draws);
+                std::snprintf(pbuf, sizeof(pbuf), "%s/%s_%03u_%s%u_%llx%s.png", dump_pass_dir,
+                              e.compute ? "cs" : "p", e.pass, is_depth ? "z" : "rt", e.rt,
+                              (unsigned long long)e.va, checkpoint);
+                const VkFormat wf = (is_depth || is_r8 || is_rg8 || is_f16x4 || is_u16x4 || is_f16x2 || is_f16x1 ||
                                      e.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32)
                                         ? VK_FORMAT_R8G8B8A8_UNORM : e.format;
                 WritePng(pbuf, rgba.data(), e.width, e.height, wf);
@@ -4237,11 +4428,13 @@ int main(int argc, char** argv) {
         }
         if (depth_window.count) {
             uint32_t seen = 0;
+            const auto plane = depth_window.color ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
             for (const auto& e : rec.AllPassImages())
-                if (e.after_draws && e.aspect == VK_IMAGE_ASPECT_DEPTH_BIT &&
+                if (e.pass == depth_window.pass && e.after_draws && e.aspect == plane &&
                     e.after_draws == depth_window.first + seen * depth_window.step) ++seen;
             if (seen != depth_window.count) {
-                std::fprintf(stderr, "replay: incomplete depth checkpoints %u/%u\n", seen, depth_window.count);
+                std::fprintf(stderr, "replay: incomplete %s checkpoints %u/%u\n",
+                             depth_window.color ? "color" : "depth", seen, depth_window.count);
                 return 1;
             }
         }

@@ -5,6 +5,7 @@
 #include <zstd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -24,6 +25,93 @@ struct GuestResidencyTest {
     static constexpr uint64_t kBase = 0x100000000ull;
     static constexpr size_t kFirst = 64;
     static constexpr uint64_t Address(size_t page) { return kBase + page * kUnitSize; }
+
+    static bool StockQueue(GuestMemory& mem) {
+        // Simulate offset publication across ring wrap with scalar and range consumers.
+        constexpr size_t cap = GuestMemory::kStockCapacity;
+        constexpr size_t total = 8 * cap;
+        constexpr uint64_t start = cap - 3;
+        mem.stock_head_.store(start);
+        for (size_t i = 0; i < cap; ++i) mem.stock_ring_[(start + i) % cap].seq.store(start + i);
+        auto publish = [&](size_t i) {
+            auto& slot = mem.stock_ring_[(start + i) % cap];
+            while (slot.seq.load(std::memory_order_acquire) != start + i) std::this_thread::yield();
+            slot.phys.store(static_cast<int64_t>((i ^ 8u) * kUnitSize), std::memory_order_relaxed);
+            slot.seq.store(start + i + 1, std::memory_order_release);
+        };
+        for (size_t i = 0; i < 16; ++i) publish(i);
+        int64_t first = -1;
+        CHECK(mem.PopStockRun(16, first) == 8 && first == 8 * kUnitSize);
+        CHECK(mem.PopStockRun(16, first) == 8 && first == 0);
+        std::vector<std::atomic<unsigned>> seen(total);
+        for (auto& n : seen) n.store(0);
+        std::vector<std::thread> readers;
+        for (unsigned lane = 0; lane < 4; ++lane) {
+            readers.emplace_back([&, lane] {
+                while (mem.stock_head_.load() < start + total) {
+                    int64_t phys = -1;
+                    size_t n = lane ? mem.PopStockRun(16, phys) : 0;
+                    if (!n && mem.PopStockUnit(&phys)) n = 1;
+                    if (!n) { std::this_thread::yield(); continue; }
+                    const size_t off = static_cast<size_t>(phys) / kUnitSize;
+                    if (off >= total || off + n > total) { seen[0].fetch_add(1); continue; }
+                    for (size_t j = 0; j < n; ++j) seen[off + j].fetch_add(1);
+                }
+            });
+        }
+        for (size_t i = 16; i < total; ++i) publish(i);
+        for (auto& t : readers) t.join();
+        for (size_t i = 0; i < total; ++i) CHECK(seen[i].load() == (i >= 16 ? 1u : 0u));
+        return true;
+    }
+
+    static bool StockMappings(GuestMemory& mem) {
+        CHECK(mem.Init());
+        for (int i = 0; i < 1000 && mem.StockCount() < 64; ++i) usleep(1000);
+        CHECK(mem.StockCount() >= 64);
+        mem.SetLazyFastmemRange(kBase, 32 * kUnitSize, kFirst);
+        auto word = [&](size_t p) { return mem.unit_table_[kFirst + p].load(); };
+        auto* backing = mem.BackingBase() + kFirst * kUnitSize;
+        auto* fast = mem.FastmemBase() + kBase;
+        uint64_t empty = 0;
+        CHECK(mem.TryLockUnit(kFirst + 4, empty) && !empty);
+        CHECK(mem.TryWarmStockRun(kFirst, kBase, 8, nullptr));
+        CHECK(word(4) == GuestMemory::kBusyBit && !word(5));
+        mem.UnlockUnit(kFirst + 4, 0);
+        for (size_t i = 0; i < 4; ++i) {
+            CHECK((word(i) & GuestMemory::kStateMask) == static_cast<uint64_t>(UnitState::Warm));
+            CHECK(mem.dm_owner_unit_[word(i) >> GuestMemory::kPhysShift].load() == kFirst + i);
+            CHECK(fast[i * kUnitSize] == 0);
+            fast[i * kUnitSize] = static_cast<uint8_t>(42 + i);
+        }
+        mariachii_host_fail_next_map_at(backing + 4 * kUnitSize);
+        CHECK(!mem.TryWarmStockRun(kFirst + 4, Address(4), 4, nullptr));
+        for (size_t i = 4; i < 8; ++i) CHECK(!word(i));
+        mariachii_host_fail_next_map_at(fast + 4 * kUnitSize);
+        CHECK(!mem.TryWarmStockRun(kFirst + 4, Address(4), 4, nullptr));
+        for (size_t i = 4; i < 8; ++i) {
+            CHECK(word(i) & GuestMemory::kMissingFastmemBit);
+            backing[i * kUnitSize] = static_cast<uint8_t>(42 + i);
+        }
+        GuestMemory::HostIoPin pin{};
+        CHECK(mem.BeginHostIoRange(kBase + 21, 16 * kUnitSize - 22, &pin));
+        CHECK(pin.count == 16 && !word(16));
+        for (size_t i = 0; i < 16; ++i) {
+            CHECK(!(word(i) & (GuestMemory::kBusyBit | GuestMemory::kMissingFastmemBit)));
+            CHECK(mem.pin_count_[kFirst + i].load() == 1);
+            CHECK(fast[i * kUnitSize] == (i < 8 ? 42u + i : 0u));
+            CHECK(backing[i * kUnitSize] == fast[i * kUnitSize]);
+        }
+        mem.EndHostIoRange(pin);
+        for (size_t i = 0; i < 16; ++i) CHECK(!mem.pin_count_[kFirst + i].load());
+        CHECK(mem.EnsureFastmemRangeResident(Address(16), 12 * kUnitSize));
+        CHECK(!word(28));
+        for (size_t i = 16; i < 28; ++i) {
+            fast[i * kUnitSize + 33] = static_cast<uint8_t>(i);
+            CHECK(backing[i * kUnitSize + 33] == i);
+        }
+        return true;
+    }
 
     static bool Boundaries(GuestMemory& mem) {
         constexpr size_t view = GuestMemory::kDmViewBytes;
@@ -225,6 +313,10 @@ struct GuestResidencyTest {
 
         // A staged short read must preserve both boundary fragments. Only the
         // middle, entirely replaced page may bypass restoration.
+        // Pause background predictive unit prefetch so parallel CTest scheduling
+        // cannot speculatively warm pages 2..3 between unit 1 and unit 3.
+        mem.SetPrefetchEnabled(false);
+        mem.CancelPendingPrefetch();
         std::fill(data.begin(), data.end(), 0x8f);
         GuestMemory::WarmTimings t{};
         CHECK(!mem.HasPackedOverwrite(Address(1) + 3, kUnitSize));
@@ -236,6 +328,7 @@ struct GuestResidencyTest {
         CHECK(ram[kUnitSize + 2] == 2 && ram[kUnitSize + 3] == 0x8f);
         CHECK(ram[3 * kUnitSize + 2] == 0x8f && ram[3 * kUnitSize + 3] == 4);
         CHECK(!mem.IsUnitPinned(kFirst + 1) && !mem.IsUnitPinned(kFirst + 3));
+        mem.SetPrefetchEnabled(true);
 
         // Alias views must share the original physical page for subsequent writes.
         constexpr auto alias = Address(80);
@@ -872,6 +965,10 @@ struct GuestResidencyTest {
 int main() {
     mariachii_host_set_dm_pool_bytes(256ull << 20);
     auto memory = std::make_unique<mariachii::memory::GuestMemory>();
+    if (!mariachii::memory::GuestResidencyTest::StockQueue(*memory)) return 4;
+    memory = std::make_unique<mariachii::memory::GuestMemory>();
+    if (!mariachii::memory::GuestResidencyTest::StockMappings(*memory)) return 5;
+    memory = std::make_unique<mariachii::memory::GuestMemory>();
     if (!mariachii::memory::GuestResidencyTest::Run(*memory)) return 1;
     memory.reset();
     memory = std::make_unique<mariachii::memory::GuestMemory>();

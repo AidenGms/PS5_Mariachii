@@ -2,6 +2,7 @@
 
 #include "loader/nup_archive.h"
 #include "memory/guest_memory.h"
+#include "platform/hot_config.h"
 #include "platform/ps5/clock.h"
 #include "platform/ps5/log.h"
 
@@ -164,10 +165,27 @@ void ScanRecursive(const std::string& host_dir, uint32_t dir_idx,
     }
 }
 
+void InitPiMutex(pthread_mutex_t* mtx) {
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT);
+    if (pthread_mutex_init(mtx, &attr) != 0) {
+        pthread_mutex_init(mtx, nullptr);
+    }
+    pthread_mutexattr_destroy(&attr);
+}
+
 } // namespace
+
+VirtualRomFs::VirtualRomFs() {
+    InitPiMutex(&fd_mtx_);
+    InitPiMutex(&ra_mtx_);
+}
 
 VirtualRomFs::~VirtualRomFs() {
     Unmount();
+    pthread_mutex_destroy(&ra_mtx_);
+    pthread_mutex_destroy(&fd_mtx_);
 }
 
 void VirtualRomFs::Unmount() {
@@ -180,6 +198,12 @@ void VirtualRomFs::Unmount() {
         }
     }
     pthread_mutex_unlock(&fd_mtx_);
+    pthread_mutex_lock(&ra_mtx_);
+    std::vector<uint8_t>().swap(ra_buf_);
+    ra_file_idx_ = UINT64_MAX;
+    ra_file_off_ = 0;
+    ra_len_ = 0;
+    pthread_mutex_unlock(&ra_mtx_);
     metadata_.clear();
     spans_.clear();
     host_paths_.clear();
@@ -814,6 +838,57 @@ size_t VirtualRomFs::Read(uint64_t offset, uint8_t* dst, size_t size) const {
         }
         const uint64_t file_off = rel - it->romfs_offset;
         const size_t take = static_cast<size_t>(std::min<uint64_t>(rem, span_end - rel));
+        const size_t ra_bytes = static_cast<size_t>(HOT_PARAM(hle_fs_readahead_kb)) * 1024u;
+        if (ra_bytes > 0u && take < ra_bytes) {
+            const uint64_t span_idx = static_cast<uint64_t>(it - spans_.begin());
+            pthread_mutex_lock(&ra_mtx_);
+            if (ra_file_idx_ == span_idx &&
+                file_off >= ra_file_off_ &&
+                file_off + take <= ra_file_off_ + ra_len_) {
+                std::memcpy(dst + done, ra_buf_.data() + static_cast<size_t>(file_off - ra_file_off_), take);
+                pthread_mutex_unlock(&ra_mtx_);
+                hot::GlobalHotConfig().RecordFsReadahead(true);
+                done += take;
+                continue;
+            }
+            const size_t fetch = static_cast<size_t>(std::min<uint64_t>(ra_bytes, span_end - rel));
+            if (ra_buf_.size() < fetch) {
+                ra_buf_.resize(fetch);
+            }
+            size_t got_ra = 0;
+            if (nup_ != nullptr && it->nup_file_idx != UINT32_MAX) {
+                got_ra = nup_->ReadFileRange(it->nup_file_idx, file_off, ra_buf_.data(), fetch);
+            } else {
+                size_t lease;
+                const int fd = AcquireFd(static_cast<size_t>(span_idx), &lease);
+                if (fd >= 0) {
+                    while (got_ra < fetch) {
+                        const ssize_t r = pread(fd, ra_buf_.data() + got_ra, fetch - got_ra,
+                                                static_cast<off_t>(file_off + got_ra));
+                        if (r > 0) {
+                            got_ra += static_cast<size_t>(r);
+                        } else if (r < 0 && errno == EINTR) {
+                            continue;
+                        } else {
+                            break;
+                        }
+                    }
+                    ReleaseFd(fd, lease);
+                }
+            }
+            ra_file_idx_ = span_idx;
+            ra_file_off_ = file_off;
+            ra_len_ = got_ra;
+            const size_t copy_n = std::min(take, got_ra);
+            if (copy_n > 0u) {
+                std::memcpy(dst + done, ra_buf_.data(), copy_n);
+            }
+            pthread_mutex_unlock(&ra_mtx_);
+            hot::GlobalHotConfig().RecordFsReadahead(false);
+            if (copy_n != take) return done + copy_n;
+            done += take;
+            continue;
+        }
         if (nup_ != nullptr && it->nup_file_idx != UINT32_MAX) {
             const size_t got = nup_->ReadFileRange(it->nup_file_idx, file_off, dst + done, take);
             if (got != take) return done + got;

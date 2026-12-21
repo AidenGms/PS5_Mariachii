@@ -2,7 +2,7 @@
 
 #version 450
 
-layout(local_size_x = 1) in;
+layout(local_size_x = 128) in;
 layout(set = 0, binding = 0, std430) readonly buffer PayloadBuf { uint payload[]; };
 layout(set = 0, binding = 1, std430) writeonly buffer OffsetsBuf { uint offsets[]; };
 layout(set = 0, binding = 2, std430) writeonly buffer ArgsBuf { uint args[]; };
@@ -16,12 +16,43 @@ layout(push_constant) uniform PC {
     uint max_groups;
 } pc;
 
+// Scan a full tile in one workgroup. Keep offsets in task order even when
+// several consecutive tasks emit zero groups. No subgroup width assumptions.
+shared uint sums[256];
+
+uint groupsAt(uint task) {
+    return task < pc.tasks ? payload[task * pc.payload_words + 1u] : 0u;
+}
+
 void main() {
+    uint lane = gl_LocalInvocationIndex;
     uint total = 0u;
-    for (uint task = 0u; task < pc.tasks; ++task) {
-        offsets[task] = total;
-        total += payload[task * pc.payload_words + 1u];
+    for (uint tile = 0u; tile < pc.tasks; tile += 512u) {
+        uint task = tile + 4u * lane;
+        uint a = groupsAt(task);
+        uint b = groupsAt(task + 1u);
+        uint c = groupsAt(task + 2u);
+        uint d = groupsAt(task + 3u);
+        uint block = a + b + c + d;
+        sums[lane] = block;
+        barrier();
+
+        // Ping-pong so no lane overwrites a value another wave is reading.
+        uint src = 0u;
+        for (uint step = 1u; step < 128u; step *= 2u) {
+            if (lane >= step) block += sums[src + lane - step];
+            src ^= 128u;
+            sums[src + lane] = block;
+            barrier();
+        }
+        uint prefix = total + block - (a + b + c + d);
+        if (task < pc.tasks) offsets[task] = prefix;
+        if (task + 1u < pc.tasks) offsets[task + 1u] = prefix + a;
+        if (task + 2u < pc.tasks) offsets[task + 2u] = prefix + a + b;
+        if (task + 3u < pc.tasks) offsets[task + 3u] = prefix + a + b + c;
+        total += sums[src + 127u];
     }
+    if (lane != 0u) return;
 
     // Reserve space once for this draw. Clamp the dispatch to the available output.
     uint base = atomicAdd(counter[0], total * pc.block_words);

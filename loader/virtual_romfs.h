@@ -16,7 +16,7 @@ class NupArchive;
 // file payload reads on demand via pread() (or NupArchive::ReadFileRange) with zero full-ROM copy.
 class VirtualRomFs {
 public:
-    VirtualRomFs() = default;
+    VirtualRomFs();
     ~VirtualRomFs();
 
     // Scans `romfs_dir` recursively and constructs the RomFS metadata tables.
@@ -71,6 +71,12 @@ private:
     mutable pthread_mutex_t fd_mtx_ = PTHREAD_MUTEX_INITIALIZER;
     mutable FdCacheSlot fd_cache_[kFdCacheSize]{};
     mutable uint64_t fd_use_clock_ = 0;
+
+    mutable pthread_mutex_t ra_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    mutable std::vector<uint8_t> ra_buf_;
+    mutable uint64_t ra_file_idx_ = UINT64_MAX;
+    mutable uint64_t ra_file_off_ = 0;
+    mutable size_t ra_len_ = 0;
 };
 
 } // namespace mariachii::loader

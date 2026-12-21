@@ -41,6 +41,30 @@ public:
     uint8_t* Cursor() const { return cur_; }
     bool Overflowed() const { return overflow_; }
 
+    // Write through the state file, but retain available copies within a
+    // straight-line block. Only explicitly modelled instructions advance
+    // copy_end_. Raw bytes, helper calls and control transfers kill all copies.
+    void RememberGpr(uint32_t slot, Reg src) {
+        if (copy_end_ != cur_) std::memset(copy_tags_, 0, sizeof(copy_tags_));
+        copy_end_ = cur_;
+        copy_regs_[slot] = src;
+        copy_tags_[src] = static_cast<uint8_t>(slot + 1u);
+    }
+    void StoreGpr(uint32_t slot, Reg src, int32_t displacement) {
+        const bool live = copy_end_ == cur_;
+        Store64(R14, displacement, src);
+        if (live) copy_end_ = cur_;
+        RememberGpr(slot, src);
+    }
+    bool ForwardGpr(uint32_t slot, Reg dst, bool is64) {
+        if (copy_end_ != cur_) return false;
+        const Reg src = copy_regs_[slot];
+        if (copy_tags_[src] != slot + 1u) return false;
+        Mov(dst, src, is64);
+        return true;
+    }
+    void ForgetGpr() { copy_end_ = nullptr; }
+
     void Emit8(uint8_t v) {
         if (cur_ < end_) {
             *cur_++ = v;
@@ -58,6 +82,8 @@ public:
     void Mov(Reg dst, Reg src, bool is64 = true);
 
     void Add(Reg dst, Reg src, bool is64 = true);
+    void Adc(Reg dst, Reg src, bool is64 = true);
+    void Sbb(Reg dst, Reg src, bool is64 = true);
     void Sub(Reg dst, Reg src, bool is64 = true);
     void And(Reg dst, Reg src, bool is64 = true);
     void Or(Reg dst, Reg src, bool is64 = true);
@@ -72,10 +98,17 @@ public:
     void XorImm32(Reg dst, int32_t imm, bool is64 = true);
     void CmpImm32(Reg dst, int32_t imm, bool is64 = true);
     void TestImm32(Reg dst, int32_t imm, bool is64 = true);
+    void TestMem8Imm(Reg base, int32_t disp, uint8_t mask);
+    void BitTest32(Reg bits, Reg index);
+    void Lahf() { Emit8(0x9F); }
+    void Sahf() { Emit8(0x9E); }
+    void Cmc() { Emit8(0xF5); }
+    void AddAlImm8(uint8_t x) { Emit8(0x04); Emit8(x); }
 
     void Neg(Reg dst, bool is64 = true);
     void Not(Reg dst, bool is64 = true);
     void Imul(Reg dst, Reg src, bool is64 = true);
+    void ImulImm32(Reg dst, Reg src, uint32_t imm);
     void MulRax(Reg src, bool is64 = true);  // RDX:RAX = RAX * src (unsigned)
     void ImulRax(Reg src, bool is64 = true); // RDX:RAX = RAX * src (signed)
     void DivRax(Reg src, bool is64 = true);  // RAX = RDX:RAX / src (unsigned)
@@ -101,7 +134,7 @@ public:
     void Setcc(Cc cc, Reg dst_low8);
     void Cmovcc(Cc cc, Reg dst, Reg src, bool is64 = true);
 
-    // --- Memory: [base + disp32] (for CpuState* in R14) ---
+    // --- Memory: [base + disp32] (R14 uses biased CpuState offsets) ---
     void Load64(Reg dst, Reg base, int32_t disp);
     void CmpMem64(Reg lhs, Reg base, int32_t disp);
     void Load32(Reg dst, Reg base, int32_t disp);
@@ -152,6 +185,16 @@ public:
     void CallReg(Reg r);
     size_t CallRel32Placeholder();
     void CallRel32Imm(int32_t rel);
+    // The paired dirty tracker is a private leaf with a fixed ABI. A
+    // general call (including a C helper) still ends all forwarding.
+    void CallDirtyTracker(int32_t rel) {
+        const bool live = copy_end_ == cur_;
+        CallRel32Imm(rel);
+        if (live) {
+            copy_tags_[R8] = copy_tags_[R10] = 0;
+            copy_end_ = cur_;
+        }
+    }
 
     // Returns offset of the 4-byte rel32 patch site
     size_t JmpRel32Placeholder();
@@ -366,6 +409,32 @@ private:
     uint8_t* start_;
     uint8_t* cur_;
     uint8_t* end_;
+    const uint8_t* copy_end_ = nullptr;
+    Reg copy_regs_[32]{};
+    uint8_t copy_tags_[16]{};
+
+    // Only for a single instruction with a known destination and no
+    // control flow, implicit clobbers or writes to the guest register file.
+    struct GprWrite {
+        X64Emitter& e;
+        Reg reg;
+        bool live = e.copy_end_ == e.cur_;
+        ~GprWrite() {
+            if (live) {
+                e.copy_tags_[reg] = 0;
+                e.copy_end_ = e.cur_;
+            }
+        }
+    };
+    // Only guest fastmem stores are disjoint from the CPU state file.
+    struct GuestStore {
+        X64Emitter& e;
+        Reg base;
+        bool live = e.copy_end_ == e.cur_;
+        ~GuestStore() {
+            if (live && base == R15) e.copy_end_ = e.cur_;
+        }
+    };
     bool overflow_ = false;
 };
 

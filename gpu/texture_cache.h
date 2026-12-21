@@ -45,6 +45,7 @@ struct CachedTexture {
     uint8_t* cpu_shadow_ptr = nullptr;
     size_t cpu_shadow_bytes = 0;
     int32_t sparse_idx = -1;
+    uint32_t reuse_age = 0;
 };
 
 // PS5 RADV GPU Texture Cache:
@@ -52,6 +53,22 @@ struct CachedTexture {
 // - Uploads to DEVICE_LOCAL VkImage and writes VK_EXT_descriptor_buffer combined-image-sampler entries
 class TextureCache {
 public:
+    // One set per resolver lane. Hints are translation-bounded and never
+    // substitute for reading or validating the image during upload.
+    struct SourceHints {
+        void Add(uint64_t cpu, uint64_t contig, uint32_t width, uint32_t height,
+                 uint32_t format, uint32_t component, bool srgb);
+        template<class Warm>
+        void Publish(Warm warm) {
+            for (; published < count; ++published)
+                warm(spans[published].cpu, spans[published].size);
+        }
+    private:
+        struct Span { uint64_t cpu; uint32_t size; };
+        Span spans[8];
+        uint32_t count = 0, published = 0, remaining = 2u << 20;
+    };
+
     bool Init(VkContext* ctx, size_t staging_bytes = 4 * 1024 * 1024);
     void Shutdown();
 
@@ -191,8 +208,93 @@ public:
         }
     };
 
+    static constexpr uint64_t kTexBootTargetFreeBytes = 6144ull * 1024 * 1024;
+    static constexpr uint64_t kTexGameplaySoftEnterBytes = 1536ull * 1024 * 1024;
+    static constexpr uint64_t kTexGameplaySoftExitBytes = 1792ull * 1024 * 1024;
+    static constexpr uint64_t kTexCreditFreeFloorBytes = 1024ull * 1024 * 1024;
+    static constexpr uint32_t kTexGameplayRelaxedStaleAge = 1800u;
+
+    // Learn the interval between uses of an evicted view. A texture that was
+    // merely streamed once does not earn the longer retention window.
+    static constexpr uint32_t ReuseAge(uint32_t frame, uint32_t last_use) {
+        const uint32_t distance = frame - last_use;
+        if (!distance || distance > kTexGameplayRelaxedStaleAge) return 0u;
+        return distance <= 450u ? 900u :
+               distance >= 900u ? kTexGameplayRelaxedStaleAge : 2u * distance;
+    }
+    static constexpr bool AllowReuse(bool playing, uint64_t free_bytes, uint64_t largest,
+                                     uint64_t slack, uint64_t vram, uint64_t soft, size_t slots,
+                                     bool steady = false) {
+        const bool room = steady && largest >= (192ull << 20) &&
+                          vram < soft && soft - vram >= (256ull << 20);
+        return playing && free_bytes != UINT64_MAX &&
+               free_bytes >= (room ? (640ull << 20) : (896ull << 20)) &&
+               largest != UINT64_MAX && largest >= (128ull << 20) && slack <= (160ull << 20) &&
+               vram < soft && slots < kMaxTextures - 256u;
+    }
+    static constexpr uint32_t CameraReturnAge(uint32_t age, bool reuse, bool steady,
+                                               uint64_t free_bytes, uint64_t largest,
+                                               uint64_t vram, uint64_t soft) {
+        // The soft-pressure band still has room for a camera turn. Avoid a whole
+        // group of cold decompressions on the first return, before learning reuse.
+        if (reuse && steady && free_bytes >= (704ull << 20) && largest >= (192ull << 20) &&
+            vram < soft && soft - vram >= (256ull << 20) && age < 900u) return 900u;
+        return age;
+    }
+    static constexpr bool KeepReused(const CachedTexture& e, uint32_t frame) {
+        return e.sparse_idx < 0 && e.reuse_age && frame - e.last_frame <= e.reuse_age;
+    }
+
+    // Hysteresis controller decoupling active gameplay (enter < 1536 MiB, exit > 1792 MiB)
+    // from boot/transition reclaim (6144 MiB), eliminating steady-state texture reupload churn.
+    struct GameplayWatermarkState {
+        bool soft_pressure = false;
+        bool Update(uint64_t dm_free_bytes, bool gameplay_active,
+                    uint64_t enter_bytes = kTexGameplaySoftEnterBytes,
+                    uint64_t exit_bytes = kTexGameplaySoftExitBytes) {
+            if (!gameplay_active) {
+                soft_pressure = (dm_free_bytes < kTexBootTargetFreeBytes);
+                return soft_pressure;
+            }
+            if (exit_bytes < enter_bytes) exit_bytes = enter_bytes;
+            if (soft_pressure) {
+                if (dm_free_bytes > exit_bytes) soft_pressure = false;
+            } else {
+                if (dm_free_bytes < enter_bytes) soft_pressure = true;
+            }
+            return soft_pressure;
+        }
+        uint32_t EffectiveStaleAge(uint64_t dm_free_bytes, uint64_t vram_bytes,
+                                   uint64_t soft_vram_budget_bytes, uint32_t adaptive_age,
+                                   bool gameplay_active,
+                                   uint64_t enter_bytes = kTexGameplaySoftEnterBytes) const {
+            if (gameplay_active && !soft_pressure && dm_free_bytes >= enter_bytes &&
+                vram_bytes <= soft_vram_budget_bytes) {
+                return (adaptive_age > kTexGameplayRelaxedStaleAge) ? adaptive_age : kTexGameplayRelaxedStaleAge;
+            }
+            const bool relaxed_working_set =
+                (dm_free_bytes >= 2560ull * 1024 * 1024) ||
+                (vram_bytes < 1280ull * 1024 * 1024 && dm_free_bytes >= 2048ull * 1024 * 1024);
+            const uint32_t relaxed_floor = (dm_free_bytes >= 2560ull * 1024 * 1024) ? 900u : 600u;
+            return (relaxed_working_set && adaptive_age < relaxed_floor) ? relaxed_floor : adaptive_age;
+        }
+        bool AllowColdSlabDrain(uint64_t dm_free_bytes, uint64_t vram_bytes,
+                                uint64_t soft_vram_budget_bytes, uint64_t slab_free_bytes,
+                                bool gameplay_active,
+                                uint64_t enter_bytes = kTexGameplaySoftEnterBytes) const {
+            if (gameplay_active && !soft_pressure && dm_free_bytes >= enter_bytes &&
+                vram_bytes <= soft_vram_budget_bytes) {
+                return slab_free_bytes > (192ull * 1024 * 1024);
+            }
+            const uint64_t trim_vram_floor =
+                (dm_free_bytes < 5632ull * 1024 * 1024) ? (768ull * 1024 * 1024) : (1024ull * 1024 * 1024);
+            return vram_bytes > trim_vram_floor || slab_free_bytes > (160ull * 1024 * 1024);
+        }
+    };
+
     void EvictIfNeeded();
-    void EvictStale(uint32_t override_max_age = UINT32_MAX, bool emergency_lru = false);
+    void EvictStale(uint32_t override_max_age = UINT32_MAX, bool emergency_lru = false,
+                    bool allow_reuse = false);
     uint32_t PurgeForSceneTransition();
     void ReapRetired();
     void ReapAllRetired();
@@ -251,6 +353,7 @@ public:
         soft_vram_budget_bytes_ = static_cast<uint64_t>(eff) * 1024ull * 1024ull;
     }
     size_t VramBytes() const { return vram_bytes_; }
+    void SetSteadyRendering(bool steady) { steady_rendering_ = steady; }
     size_t SoftVramBudgetBytes() const { return static_cast<size_t>(soft_vram_budget_bytes_); }
     void SetParallelFor(platform::GuestParallelForFn fn, void* ctx) {
         pfor_fn_ = fn;
@@ -651,6 +754,9 @@ private:
     uint32_t last_scratch_release_frame_ = 0;
     uint32_t cold_slab_drain_age_ = 360u;
     uint32_t last_cold_slab_drain_frame_ = 0;
+    uint64_t init_ns_ = 0;
+    bool steady_rendering_ = false;
+    GameplayWatermarkState gameplay_wm_{};
     AdaptiveStaleController adaptive_stale_{};
 
     VkContext* ctx_ = nullptr;
@@ -684,7 +790,7 @@ private:
     uint32_t frame_uploads_ = 0, frame_evictions_ = 0, frame_reuploads_ = 0;
     // A collision can only undercount. Require every field to match before
     // charging a fresh upload to an earlier LRU eviction.
-    struct EvictedView { uint64_t va, key; uint32_t width, height; };
+    struct EvictedView { uint64_t va, key; uint32_t width, height, last_use; };
     std::vector<EvictedView> evicted_views_;
     uint64_t frame_astc_ns_ = 0;
     uint64_t frame_bc3_ns_ = 0;

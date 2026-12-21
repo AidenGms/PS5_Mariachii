@@ -9,6 +9,88 @@
 #include <cstring>
 #include <memory>
 
+namespace mariachii::gpu {
+
+struct MipFeedbackTest {
+    static bool Run(ParallelRecorder& r) {
+        using H = ImageHistory;
+        uint8_t guest = 0;
+        r.ResetReplayState(&guest, [](uint64_t, void*) -> uint64_t { return 0; }, nullptr);
+        r.BeginFrameSlot(0);
+        H h{};
+        h.kind = H::Volume;
+        h.slot = 1;
+        h.frame = h.last_used_frame = 23;
+        h.gpu_va = 0x8900000;
+        h.format = VK_FORMAT_R8G8B8A8_UNORM;
+        h.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        h.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+        h.tex_type = 1;
+        h.width = 65;
+        h.height = 33;
+        h.mips = 4;
+        h.mip_offsets[1] = 16384;
+        h.mip_offsets[2] = 20480;
+        h.mip_offsets[3] = 21504;
+        std::vector<ImageHistoryRecord> source;
+        if (!ForEachImageHistoryChunk(h, [&](const H& part, size_t bytes) {
+            source.push_back({part, std::vector<uint8_t>(bytes, uint8_t(17 + part.mip))});
+            return true;
+        }) || !r.RestoreImageHistory(source) ||
+            !r.EnsureRtSlotSize(r.kMaxRtSlots, 32, 16, static_cast<VkFormat>(h.format), false)) return false;
+        auto& chain = r.vol_pool_[h.slot];
+        auto& temp = r.rt_pool_[r.kMaxRtSlots];
+        auto& vk = *r.ctx_;
+        const auto cb = r.primary_cb_;
+        VkCommandBufferBeginInfo begin{};
+        begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        if (vk.ResetCommandPool(vk.device, r.primary_pool_, 0) != VK_SUCCESS ||
+            vk.BeginCommandBuffer(cb, &begin) != VK_SUCCESS) return false;
+        // Reuse the larger temporary image. Alter a small region of two levels,
+        // preserving the rest of both and the two untouched levels byte for byte.
+        for (uint32_t mip : {1u, 2u}) {
+            r.CopyFeedbackMip(chain, mip, temp, false);
+            VkRenderingAttachmentInfo color{};
+            color.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+            color.imageView = temp.view;
+            color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            color.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            VkRenderingInfo ri{};
+            ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+            ri.layerCount = 1;
+            ri.renderArea = {{3, 1}, {4, 3}};
+            ri.colorAttachmentCount = 1;
+            ri.pColorAttachments = &color;
+            vk.CmdBeginRendering(cb, &ri);
+            vk.CmdEndRendering(cb);
+            r.CopyFeedbackMip(chain, mip, temp, true);
+        }
+        VkSubmitInfo submit{};
+        submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &cb;
+        if (vk.EndCommandBuffer(cb) != VK_SUCCESS || vk.ResetFences(vk.device, 1, &r.fence_) != VK_SUCCESS ||
+            vk.QueueSubmit(vk.graphics_queue, 1, &submit, r.fence_) != VK_SUCCESS) return false;
+        vk.WaitFence(r.fence_);
+        unsigned mask = 0;
+        return r.CaptureImageHistory([](void* cookie, const H& part, const uint8_t* data, size_t bytes) {
+            if (part.kind != H::Volume || part.mip >= 4) return false;
+            const size_t w = part.width >> part.mip;
+            if (bytes != w * (part.height >> part.mip) * 4) return false;
+            for (size_t i = 0; i < bytes; ++i) {
+                const size_t x = i / 4 % w, y = i / 4 / w;
+                const bool clear = (part.mip == 1 || part.mip == 2) && x >= 3 && x < 7 && y >= 1 && y < 4;
+                if (data[i] != (clear ? 0 : 17 + part.mip)) return false;
+            }
+            *static_cast<unsigned*>(cookie) |= 1u << part.mip;
+            return true;
+        }, &mask) && mask == 15;
+    }
+};
+
+} // namespace mariachii::gpu
+
 namespace mariachii::replay {
 
 // Exercise the actual image allocations, submissions and v4 stream without
@@ -121,7 +203,14 @@ inline bool CheckImageHistory(gpu::ParallelRecorder& recorder) {
         if (!pixels) return false;
         std::fill_n(pixels, count, 0x12345678u);
         if (!recorder.RestoreImageHistory(source.history) || !recorder.RestoreTextures(source)) return false;
+        if (!recorder.HasRenderedSurface(color.gpu_va) || recorder.HasRenderedSurface(0) ||
+            recorder.HasRenderedSurface(color.gpu_va + 4096) || recorder.HasRenderedSurface(depth.gpu_va))
+            return false;
         gpu::PassBatch probe{};
+        probe.rt_va = 0x200000;
+        probe.width = probe.height = 6144;
+        if (recorder.ResolvePassDepthFormat(probe) != VK_FORMAT_UNDEFINED) return false;
+        probe = {};
         probe.zeta_va = array.gpu_va + 4 * array.layer_stride + array.mip_offsets[1];
         if (recorder.ResolvePassDepthFormat(probe) != VK_FORMAT_D16_UNORM) return false;
         probe.zeta_va = depth.gpu_va;
@@ -443,7 +532,7 @@ inline int RunHistorySelfTest(bool force_sw) {
     if (!vk.Init(false)) return 1;
     auto recorder = std::make_unique<gpu::ParallelRecorder>();
     const bool ok = CheckTextureRetry(vk) && recorder->Init(&vk) && CheckImageHistory(*recorder) &&
-                    CheckGeneratedTargets(*recorder);
+                    CheckGeneratedTargets(*recorder) && gpu::MipFeedbackTest::Run(*recorder);
     recorder.reset();
     vk.Shutdown();
     if (!ok) std::fprintf(stderr, "history: Vulkan image round-trip failed\n");

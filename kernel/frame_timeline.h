@@ -39,7 +39,20 @@ namespace mariachii::timeline {
     X(StorageRelocateNs) X(StorageRelocations) X(SnapshotCommitNs) X(ColdPipelineNs) X(MissingPipelineDraws) \
     X(RenderCpuMask) X(PeakChannel) X(PeakSubmit) X(PeakQueued) X(PeakBegin) X(PeakEnd) X(PeakWords) \
     X(Core0JitNs) X(Core1JitNs) X(Core2JitNs) X(Core3JitNs) X(Core4JitNs) X(Core5JitNs) \
-    X(Core0WaitNs) X(Core1WaitNs) X(Core2WaitNs) X(Core3WaitNs) X(Core4WaitNs) X(Core5WaitNs)
+    X(Core0WaitNs) X(Core1WaitNs) X(Core2WaitNs) X(Core3WaitNs) X(Core4WaitNs) X(Core5WaitNs) \
+    X(StorageRebuilds) X(StorageRebuildNs) X(StorageInserts) X(StorageShiftBytes) X(StorageInsertNs) \
+    X(StorageActiveNs) X(StorageHashNs) X(StorageGrowths) X(StorageGrowNs) X(StorageProbes) X(StorageProbeSpans) \
+    X(StorageAllocs) X(StorageOwners) X(StorageActive) X(StoragePreSyncNs) X(StorageAliasNs) \
+    X(GpuMapCount) X(GpuMapEpoch) X(GpuWaitArmed) X(GpuWaitMask) X(GpuDrainBegin) X(GpuDrainEnd) \
+    X(SlotSemaphores) X(SlotReadbacks) X(SlotQueries) X(SlotDma) X(LastParseBegin) X(PeakGapStart) X(PeakGapEnd) \
+    X(SnapshotSemaphores) X(OrderedSemaphores) \
+    X(JitColdBlocks) X(JitColdNs) X(JitQueuedNs) X(LongestGuestRunNs) X(LongestCoreWaitNs) \
+    X(BusiestColorWidth) X(BusiestColorHeight) X(BusiestColorDraws) X(PresentWidth) X(PresentHeight) \
+    X(LongestGuestCore) X(LongestGuestThread) X(AcquireNs) X(RewarmFaults) X(BackingFaults) \
+    X(SerialDraws) X(ViewPatchDraws) X(ViewRequests) X(ViewFallbacks) X(FlipWakeNs) \
+    X(FlipStatus0) X(FlipStatus1) X(FlipStatus2) \
+    X(StorageVersionsNs) X(StorageVersionWrites) X(StorageUntrackedWrites) \
+    X(SubmitSerial) X(BlitSourceSerial) X(FlushedDraws) X(FlushedNs)
 
 #define MARIACHII_FIELD_ENUM(name) name,
 enum Field : size_t { MARIACHII_FRAME_COLUMNS(MARIACHII_FIELD_ENUM) FieldCount };

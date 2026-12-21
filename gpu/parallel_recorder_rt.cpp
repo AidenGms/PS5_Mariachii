@@ -1,4 +1,5 @@
 #include "gpu/parallel_recorder_internal.h"
+#include "gpu/attachment.hpp"
 #include "gpu/attachment_plan.h"
 #include "gpu/tegra_swizzle.h"
 #include "platform/memory_account.h"
@@ -6,6 +7,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <pthread.h>
+#include <unordered_map>
 #ifndef MARIACHII_HOST_BUILD
 #include <immintrin.h>
 #endif
@@ -13,6 +16,95 @@
 namespace mariachii::gpu {
 
 namespace {
+
+// Tracks exact Direct Memory bytes owned by dedicated VolPool and non-arena DepthDedicated
+// VkDeviceMemory allocations without altering ParallelRecorder's public layout.
+struct DedicatedMemAccount {
+    pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
+    std::unordered_map<uint64_t, uint64_t> vol_bytes;
+    std::unordered_map<uint64_t, uint64_t> depth_bytes;
+    uint64_t vol_total = 0;
+    uint64_t depth_total = 0;
+
+    DedicatedMemAccount() {
+        pthread_mutexattr_t attr{};
+        pthread_mutexattr_init(&attr);
+        pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT);
+        pthread_mutex_init(&mtx, &attr);
+        pthread_mutexattr_destroy(&attr);
+    }
+
+    static uint64_t Key(VkDeviceMemory mem) {
+        return reinterpret_cast<uint64_t>(mem);
+    }
+
+    void AddVol(VkDeviceMemory mem, uint64_t bytes) {
+        if (mem == VK_NULL_HANDLE || bytes == 0ull) return;
+        pthread_mutex_lock(&mtx);
+        auto it = vol_bytes.find(Key(mem));
+        if (it != vol_bytes.end()) {
+            vol_total -= it->second;
+            it->second = bytes;
+        } else {
+            vol_bytes.emplace(Key(mem), bytes);
+        }
+        vol_total += bytes;
+        const uint64_t tot = vol_total;
+        pthread_mutex_unlock(&mtx);
+        platform::MemoryAccount::SetPoolBytes(platform::MemPool::VolPool, tot);
+    }
+
+    void RemoveVol(VkDeviceMemory mem) {
+        if (mem == VK_NULL_HANDLE) return;
+        pthread_mutex_lock(&mtx);
+        auto it = vol_bytes.find(Key(mem));
+        if (it != vol_bytes.end()) {
+            vol_total = (vol_total >= it->second) ? (vol_total - it->second) : 0ull;
+            vol_bytes.erase(it);
+            const uint64_t tot = vol_total;
+            pthread_mutex_unlock(&mtx);
+            platform::MemoryAccount::SetPoolBytes(platform::MemPool::VolPool, tot);
+            return;
+        }
+        pthread_mutex_unlock(&mtx);
+    }
+
+    void AddDepth(VkDeviceMemory mem, uint64_t bytes) {
+        if (mem == VK_NULL_HANDLE || bytes == 0ull) return;
+        pthread_mutex_lock(&mtx);
+        auto it = depth_bytes.find(Key(mem));
+        if (it != depth_bytes.end()) {
+            depth_total -= it->second;
+            it->second = bytes;
+        } else {
+            depth_bytes.emplace(Key(mem), bytes);
+        }
+        depth_total += bytes;
+        const uint64_t tot = depth_total;
+        pthread_mutex_unlock(&mtx);
+        platform::MemoryAccount::SetPoolBytes(platform::MemPool::DepthDedicated, tot);
+    }
+
+    void RemoveDepth(VkDeviceMemory mem) {
+        if (mem == VK_NULL_HANDLE) return;
+        pthread_mutex_lock(&mtx);
+        auto it = depth_bytes.find(Key(mem));
+        if (it != depth_bytes.end()) {
+            depth_total = (depth_total >= it->second) ? (depth_total - it->second) : 0ull;
+            depth_bytes.erase(it);
+            const uint64_t tot = depth_total;
+            pthread_mutex_unlock(&mtx);
+            platform::MemoryAccount::SetPoolBytes(platform::MemPool::DepthDedicated, tot);
+            return;
+        }
+        pthread_mutex_unlock(&mtx);
+    }
+};
+
+DedicatedMemAccount& GlobalDedicatedMemAccount() {
+    static DedicatedMemAccount inst{};
+    return inst;
+}
 
 // A diagnostic transaction borrows an idle frame slot. Submit
 // once per batch, with every affected image back in its original layout before
@@ -405,6 +497,7 @@ void ParallelRecorder::FreeRtMemory(VkDeviceMemory mem, int32_t arena_id,
         return;
     }
     if (mem != VK_NULL_HANDLE && ctx_ && ctx_->device) {
+        GlobalDedicatedMemAccount().RemoveDepth(mem);
         ctx_->FreeMemory(ctx_->device, mem, nullptr);
     }
 }
@@ -419,6 +512,56 @@ void ParallelRecorder::DestroySwizzledViewTable(SwizzledViewTable*& tbl) {
     }
     delete tbl;
     tbl = nullptr;
+}
+
+void ParallelRecorder::DestroyVolSubSliceTable(VolSubSliceTable*& tbl) {
+    if (tbl == nullptr) return;
+    if (ctx_ && ctx_->device) {
+        for (auto& e : tbl->entries) {
+            if (e.view) ctx_->DestroyImageView(ctx_->device, e.view, nullptr);
+        }
+    }
+    delete tbl;
+    tbl = nullptr;
+}
+
+const CachedTexture* ParallelRecorder::GetOrCreateVolSubSliceView(
+    VolSlot& vl, uint32_t layer, uint32_t base_mip, uint32_t mip_count, bool as_2d_array) {
+    if (!ctx_ || !ctx_->device || vl.image == VK_NULL_HANDLE) return nullptr;
+    if (layer >= vl.array_layers || base_mip >= vl.mip_levels) return nullptr;
+    const uint32_t max_m = vl.mip_levels - base_mip;
+    const uint32_t use_mc = (mip_count == 0u || mip_count > max_m) ? max_m : mip_count;
+    const uint32_t key = (layer & 0xFFFu) | ((base_mip & 0xFu) << 12) |
+                         ((use_mc & 0xFu) << 16) | ((as_2d_array ? 1u : 0u) << 20);
+    if (vl.sub_slice_table != nullptr) {
+        for (const auto& e : vl.sub_slice_table->entries) {
+            if (e.key == key) return &e.tex;
+        }
+    } else {
+        vl.sub_slice_table = new VolSubSliceTable{};
+    }
+    VkImageViewCreateInfo ivci{};
+    ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    ivci.image = vl.image;
+    ivci.viewType = as_2d_array ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+    ivci.format = vl.format;
+    ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, base_mip, use_mc, layer, 1u};
+    VkImageView v = VK_NULL_HANDLE;
+    if (ctx_->CreateImageView(ctx_->device, &ivci, nullptr, &v) != VK_SUCCESS || v == VK_NULL_HANDLE) {
+        return nullptr;
+    }
+    SwizzledViewEntry entry{};
+    entry.key = key;
+    entry.view = v;
+    entry.tex = {};
+    entry.tex.gpu_va = vl.gpu_va + static_cast<uint64_t>(layer) * vl.layer_stride;
+    entry.tex.width = (vl.width >> base_mip) > 0u ? (vl.width >> base_mip) : 1u;
+    entry.tex.height = (vl.height >> base_mip) > 0u ? (vl.height >> base_mip) : 1u;
+    entry.tex.image = vl.image;
+    entry.tex.memory = vl.mem;
+    entry.tex.view = v;
+    vl.sub_slice_table->entries.push_back(entry);
+    return &vl.sub_slice_table->entries.back().tex;
 }
 
 void ParallelRecorder::DestroyRetiredRt(RetiredRtImg& rr) {
@@ -451,6 +594,7 @@ void ParallelRecorder::DestroyRetiredDepth(RetiredDepthImg& rd) {
 void ParallelRecorder::DestroyRetiredVol(RetiredVolImg& rv) {
     if (!ctx_ || !ctx_->device) return;
     DestroySwizzledViewTable(rv.swiz_table);
+    DestroyVolSubSliceTable(rv.sub_slice_table);
     delete rv.cube_face_mip_table;
     rv.cube_face_mip_table = nullptr;
     for (uint32_t m = 0; m < 8u; ++m) {
@@ -472,11 +616,14 @@ void ParallelRecorder::DestroyRetiredVol(RetiredVolImg& rv) {
     if (rv.cube_view) ctx_->DestroyImageView(ctx_->device, rv.cube_view, nullptr);
     if (rv.view) ctx_->DestroyImageView(ctx_->device, rv.view, nullptr);
     if (rv.image) ctx_->DestroyImage(ctx_->device, rv.image, nullptr);
-    if (rv.mem) ctx_->FreeMemory(ctx_->device, rv.mem, nullptr);
+    if (rv.mem) {
+        GlobalDedicatedMemAccount().RemoveVol(rv.mem);
+        ctx_->FreeMemory(ctx_->device, rv.mem, nullptr);
+    }
 }
 
 void ParallelRecorder::DestroyRtSlotImmediate(uint32_t s) {
-    if (!ctx_ || !ctx_->device || s >= kMaxRtSlots) return;
+    if (!ctx_ || !ctx_->device || s >= kAllocatedRtSlots) return;
     auto& sl = rt_pool_[s];
     DestroySwizzledViewTable(sl.swiz_table);
     if (sl.view_r32_uint) ctx_->DestroyImageView(ctx_->device, sl.view_r32_uint, nullptr);
@@ -489,9 +636,10 @@ void ParallelRecorder::DestroyRtSlotImmediate(uint32_t s) {
 }
 
 void ParallelRecorder::RetireRtSlot(uint32_t s, uint64_t retire_frame) {
-    if (s >= kMaxRtSlots) return;
+    if (s >= kAllocatedRtSlots) return;
     auto& sl = rt_pool_[s];
     if (sl.view || sl.image || sl.mem) {
+        if (++rt_struct_epoch_ == 0ull) rt_struct_epoch_ = 1ull;
         RetiredRtImg rr{};
         rr.view = sl.view;
         rr.view_unorm = sl.view_unorm;
@@ -855,7 +1003,7 @@ bool ParallelRecorder::AllocRtMemory(uint64_t size, uint64_t align, uint32_t mem
 }
 
 bool ParallelRecorder::EnsureRtSlotSize(uint32_t s, uint32_t w, uint32_t h, VkFormat want_fmt, bool allow_pool_evict) {
-    if (s >= kMaxRtSlots) return false;
+    if (s >= kAllocatedRtSlots) return false;
     if (w == 0u) w = kRtWidth;
     if (h == 0u) h = kRtHeight;
     const uint32_t hw_max_dim = (ctx_ && ctx_->max_image_dim_2d >= 4096u) ? ctx_->max_image_dim_2d : 4096u;
@@ -885,6 +1033,7 @@ bool ParallelRecorder::EnsureRtSlotSize(uint32_t s, uint32_t w, uint32_t h, VkFo
             return true;
         }
     }
+    if (++rt_struct_epoch_ == 0ull) rt_struct_epoch_ = 1ull;
     if (sl.image != VK_NULL_HANDLE || sl.mem != VK_NULL_HANDLE) {
         // Defer destruction by 4 frames instead of stalling the whole GPU via DeviceWaitIdle!
         RetiredRtImg rr{};
@@ -1239,6 +1388,137 @@ bool ParallelRecorder::EnsureRtSlotSize(uint32_t s, uint32_t w, uint32_t h, VkFo
     return true;
 }
 
+bool ParallelRecorder::PrepareMipFeedback(const std::vector<PassBatch>& passes,
+                                          const std::vector<DrawPacket>& draws) {
+    // A sampled view may span the entire mip chain even when the shader only
+    // reads the adjacent level. A whole-image transition to COLOR_ATTACHMENT
+    // would invalidate that descriptor. Render the new level out of place.
+    std::memset(mip_targets_, 0, passes.size() * sizeof(mip_targets_[0]));
+    struct Need { VkFormat fmt{}; uint32_t w{}, h{}; };
+    Need needs[kMipTargets]{};
+    const auto sampled = [&](const PassBatch& pass, VkImage image) {
+        const size_t end = std::min(draws.size(), size_t(pass.first_draw) + pass.draw_count);
+        for (size_t i = pass.first_draw; i < end; ++i) {
+            const auto* pipe = pipe_cache_.FindById(draws[i].pipeline_id);
+            if (!pipe) continue;
+            uint32_t count = 0;
+            const auto* bound = DrawBoundsFor(static_cast<uint32_t>(i), &count);
+            if (!bound) continue;
+            const auto aliases = [&](uint32_t index) {
+                if (index >= count || !bound[index].a) return false;
+                const auto* tex = reinterpret_cast<const CachedTexture*>(static_cast<uintptr_t>(bound[index].a));
+                return tex->image == image;
+            };
+            for (uint32_t b = 0; b < pipe->bindings.size() && b < count; ++b) {
+                const auto& binding = pipe->bindings[b];
+                if (binding.type != 2u) continue;
+                if (aliases(b)) return true;
+                if (binding.count <= 1u || b >= pipe->binding_array_base.size()) continue;
+                const uint32_t base = pipe->binding_array_base[b];
+                if (!base) continue;
+                for (uint32_t j = 1; j < binding.count; ++j)
+                    if (aliases(base + j - 1u)) return true;
+            }
+        }
+        return false;
+    };
+    uint64_t lo = UINT64_MAX, hi = 0;
+    for (uint32_t v = 0; v < vol_pool_active_; ++v) {
+        const auto& vl = vol_pool_[v];
+        if (vl.mip_levels < 2 || !vl.image || (vl.tex_type != 1 && vl.tex_type != 7)) continue;
+        lo = std::min(lo, vl.gpu_va);
+        hi = std::max(hi, vl.gpu_va + vl.cube_offsets[std::min(7u, vl.mip_levels - 1)]);
+    }
+    for (size_t p = 0; lo <= hi && p < passes.size(); ++p) {
+        const auto& pass = passes[p];
+        if (!pass.draw_count) continue;
+        const uint32_t colors = pass.rt_count && pass.rt_count <= 8 ? pass.rt_count : 1;
+        uint32_t used = 0;
+        for (uint32_t r = 0; r < colors; ++r) {
+            const uint64_t va = !r && !pass.rt_vas[0] ? pass.rt_va : pass.rt_vas[r];
+            if (va < lo || va > hi) continue;
+            const auto target = FindVolumeTarget(va, pass, r);
+            if (target.slot < 0 || target.layered) continue;
+            const auto& vl = vol_pool_[target.slot];
+            if ((vl.tex_type != 1 && vl.tex_type != 7) || vl.mip_levels < 2 || !sampled(pass, vl.image)) continue;
+            uint32_t best = kMipTargets, rank = 4;
+            for (uint32_t i = 0; i < kMipTargets; ++i) {
+                if ((used >> i) & 1u) continue;
+                const auto& slot = rt_pool_[kMaxRtSlots + i];
+                const auto& need = needs[i];
+                if (need.fmt && need.fmt != vl.format) continue;
+                const uint32_t score = need.fmt ? 0u : slot.vk_fmt == vl.format ? 1u : !slot.image ? 2u : 3u;
+                if (score < rank) { best = i; rank = score; }
+            }
+            if (best == kMipTargets) return false;
+            used |= 1u << best;
+            mip_targets_[p][r] = static_cast<uint8_t>(best + 1u);
+            auto& need = needs[best];
+            need.fmt = vl.format;
+            need.w = std::max(need.w, std::max(1u, vl.width >> target.mip));
+            need.h = std::max(need.h, std::max(1u, vl.height >> target.mip));
+        }
+    }
+    const uint64_t frame = gpu_submit_seq_ + 1;
+    for (uint32_t i = 0; i < kMipTargets; ++i) {
+        const auto& need = needs[i];
+        const uint32_t index = kMaxRtSlots + i;
+        auto& slot = rt_pool_[index];
+        if (!need.fmt) {
+            if (slot.image && slot.last_used_frame + 60 < frame) RetireRtSlot(index, frame + 4);
+            continue;
+        }
+        if (slot.vk_fmt != need.fmt || slot.width < need.w || slot.height < need.h) {
+            if (slot.vk_fmt != need.fmt && slot.image) RetireRtSlot(index, frame + 4);
+            if (!EnsureRtSlotSize(index, need.w, need.h, need.fmt, false)) return false;
+        }
+        slot.last_used_frame = frame;
+    }
+    return true;
+}
+
+void ParallelRecorder::CopyFeedbackMip(VolSlot& chain, uint32_t mip, RtSlot& temp, bool publish) {
+    // Preserve LOAD, blend and partial render areas by seeding the entire level.
+    // On return from rendering only this level is published to the parent image.
+    const VkImageSubresourceRange single{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    constexpr VkAccessFlags writes = VK_ACCESS_MEMORY_WRITE_BIT;
+    constexpr VkAccessFlags color = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    const auto barrier = [&](bool copying, VkAccessFlags chain_access, VkAccessFlags temp_access,
+                             VkPipelineStageFlags src_stages, VkPipelineStageFlags dst_stages) {
+        const auto cl = copying ? (publish ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+                                : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        const auto tl = copying ? (publish ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+                                : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        const VkImageMemoryBarrier barriers[]{
+            {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, writes, chain_access, chain.layout, cl,
+             VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, chain.image, chain.FullRange()},
+            {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, temp.layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0u : writes,
+             temp_access, temp.layout, tl, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, temp.image, single}};
+        ctx_->CmdPipelineBarrier(primary_cb_, src_stages, dst_stages, 0, 0, nullptr, 0, nullptr, 2, barriers);
+        chain.layout = cl;
+        temp.layout = tl;
+    };
+    barrier(true, publish ? VK_ACCESS_TRANSFER_WRITE_BIT : VK_ACCESS_TRANSFER_READ_BIT,
+            publish ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    auto region = feedback_slice(chain.width, chain.height, mip, 0, false, temp.width, temp.height);
+    if (publish) std::swap(region.srcSubresource, region.dstSubresource);
+    ctx_->CmdCopyImage(primary_cb_, publish ? temp.image : chain.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       publish ? chain.image : temp.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    if (!publish) {
+        barrier(false, VK_ACCESS_SHADER_READ_BIT, color,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT);
+    } else {
+        const VkImageMemoryBarrier sampled{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, chain.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, chain.image, chain.FullRange()};
+        ctx_->CmdPipelineBarrier(primary_cb_, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            0, 0, nullptr, 0, nullptr, 1, &sampled);
+        chain.layout = sampled.newLayout;
+    }
+}
+
 bool ParallelRecorder::CreateRenderTarget() {
     if (!EnsureRtSlotSize(0, kRtWidth, kRtHeight)) return false;
     if (!EnsureRtSlotSize(kMaxRtSlots - 2u, kRtWidth, kRtHeight)) return false;
@@ -1253,6 +1533,9 @@ bool ParallelRecorder::CreateRenderTarget() {
 }
 
 VkFormat ParallelRecorder::ResolvePassDepthFormat(const PassBatch& pass) const {
+    // Disabled Zeta means there is no depth attachment. An unrelated fallback
+    // can be smaller than the active color mip and invalidate the render area.
+    if (pass.zeta_va == 0 && pass.HasAnyColorRt()) return VK_FORMAT_UNDEFINED;
     const bool depth_only = (!pass.HasAnyColorRt() && pass.zeta_va != 0);
     if (!depth_only && pass.rt_depth >= 2u) {
         const uint32_t att_cnt = (pass.rt_count >= 1u && pass.rt_count <= 8u) ? pass.rt_count : 1u;
@@ -1422,7 +1705,11 @@ bool ParallelRecorder::EnsureDepthSlot(uint32_t s, uint32_t w, uint32_t h, uint3
             return true;
         }
         dl.arena_id = -1; dl.arena_off = 0; dl.arena_sz = 0;
-        return (ctx_->AllocateMemory(ctx_->device, &ai, nullptr, &dl.mem) == VK_SUCCESS);
+        if (ctx_->AllocateMemory(ctx_->device, &ai, nullptr, &dl.mem) == VK_SUCCESS) {
+            GlobalDedicatedMemAccount().AddDepth(dl.mem, req.size);
+            return true;
+        }
+        return false;
     };
     if (!try_alloc_dp_mem()) {
         const uint64_t cf = gpu_submit_seq_ + 1ull;
@@ -1709,7 +1996,10 @@ int ParallelRecorder::CreateDepthArraySlot(uint32_t s, uint64_t base_va, uint32_
         dl.image = VK_NULL_HANDLE;
         return -1;
     }
+    dl.arena_id = -1;
+    GlobalDedicatedMemAccount().AddDepth(dl.mem, req.size);
     if (ctx_->BindImageMemory(ctx_->device, dl.image, dl.mem, 0) != VK_SUCCESS) {
+        GlobalDedicatedMemAccount().RemoveDepth(dl.mem);
         ctx_->FreeMemory(ctx_->device, dl.mem, nullptr);
         ctx_->DestroyImage(ctx_->device, dl.image, nullptr);
         dl.mem = VK_NULL_HANDLE;
@@ -1724,6 +2014,7 @@ int ParallelRecorder::CreateDepthArraySlot(uint32_t s, uint64_t base_va, uint32_
     ivci.format = VK_FORMAT_D16_UNORM;
     ivci.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0u, mips, 0u, layers};
     if (ctx_->CreateImageView(ctx_->device, &ivci, nullptr, &dl.view) != VK_SUCCESS) {
+        GlobalDedicatedMemAccount().RemoveDepth(dl.mem);
         ctx_->FreeMemory(ctx_->device, dl.mem, nullptr);
         ctx_->DestroyImage(ctx_->device, dl.image, nullptr);
         dl = {};
@@ -1878,12 +2169,15 @@ void ParallelRecorder::RetireVolSlot(uint32_t s, uint64_t cur_frame) {
         rv.retire_frame = cur_frame;
         rv.swiz_table = vs.swiz_table;
         vs.swiz_table = nullptr;
+        rv.sub_slice_table = vs.sub_slice_table;
+        vs.sub_slice_table = nullptr;
         rv.cube_face_mip_table = vs.cube_face_mip_table;
         vs.cube_face_mip_table = nullptr;
         retired_vols_.push_back(rv);
         if (++desc_cache_epoch_ == 0) desc_cache_epoch_ = 1;
     } else {
         DestroySwizzledViewTable(vs.swiz_table);
+        DestroyVolSubSliceTable(vs.sub_slice_table);
         delete vs.cube_face_mip_table;
         vs.cube_face_mip_table = nullptr;
     }
@@ -1915,6 +2209,7 @@ void ParallelRecorder::DestroyVolSlot(uint32_t s) {
     if (!ctx_ || !ctx_->device || s >= kMaxVolSlots) return;
     auto& vs = vol_pool_[s];
     DestroySwizzledViewTable(vs.swiz_table);
+    DestroyVolSubSliceTable(vs.sub_slice_table);
     delete vs.cube_face_mip_table;
     vs.cube_face_mip_table = nullptr;
     for (uint32_t m = 0; m < 8u; ++m) {
@@ -1936,7 +2231,10 @@ void ParallelRecorder::DestroyVolSlot(uint32_t s) {
     if (vs.cube_view) ctx_->DestroyImageView(ctx_->device, vs.cube_view, nullptr);
     if (vs.view) ctx_->DestroyImageView(ctx_->device, vs.view, nullptr);
     if (vs.image) ctx_->DestroyImage(ctx_->device, vs.image, nullptr);
-    if (vs.mem) ctx_->FreeMemory(ctx_->device, vs.mem, nullptr);
+    if (vs.mem) {
+        GlobalDedicatedMemAccount().RemoveVol(vs.mem);
+        ctx_->FreeMemory(ctx_->device, vs.mem, nullptr);
+    }
     vs = {};
 }
 
@@ -1999,8 +2297,9 @@ ParallelRecorder::VolumeTarget ParallelRecorder::FindVolumeTarget(
                         vl.layered_view != VK_NULL_HANDLE) {
                         target.layer = 0u;
                         target.layered = true;
-                    } else if (pb.rt_base_layer < vl.array_layers && pb.rt_base_layer < 64u &&
-                               vl.layer_views[pb.rt_base_layer] != VK_NULL_HANDLE) {
+                    } else if (pb.rt_base_layer < vl.array_layers && pb.rt_base_layer < 128u &&
+                               (pb.rt_base_layer < 64u ? vl.layer_views[pb.rt_base_layer] != VK_NULL_HANDLE
+                                                       : vl.layer_views[0] != VK_NULL_HANDLE)) {
                         target.layer = pb.rt_base_layer;
                     } else {
                         target.layer = 0u;
@@ -2011,7 +2310,9 @@ ParallelRecorder::VolumeTarget ParallelRecorder::FindVolumeTarget(
                     const uint64_t diff = rva - vl.gpu_va;
                     if ((diff % vl.layer_stride) == 0) {
                         const uint64_t lyr = diff / vl.layer_stride;
-                        if (lyr < vl.array_layers && lyr < 64ull && vl.layer_views[lyr] != VK_NULL_HANDLE) {
+                        if (lyr < vl.array_layers && lyr < 128ull &&
+                            (lyr < 64ull ? vl.layer_views[lyr] != VK_NULL_HANDLE
+                                         : vl.layer_views[0] != VK_NULL_HANDLE)) {
                             target.slot = static_cast<int>(vs);
                             target.layer = static_cast<uint32_t>(lyr);
                             target.mip = 0u;
@@ -2024,7 +2325,7 @@ ParallelRecorder::VolumeTarget ParallelRecorder::FindVolumeTarget(
                 const uint64_t rel = rva - vl.gpu_va;
                 const uint64_t lyr = rel / vl.layer_stride;
                 const uint64_t in_layer = rel % vl.layer_stride;
-                if (lyr < vl.array_layers && lyr < 24ull &&
+                if (lyr < vl.array_layers && lyr < 128ull &&
                     (!pb.rt_layer_stride || pb.rt_layer_stride == vl.layer_stride)) {
                     const uint32_t bpp = VkFormatTexelBpp(fmt);
                     const uint32_t nm = std::min(vl.mip_levels, 8u);
@@ -2032,8 +2333,10 @@ ParallelRecorder::VolumeTarget ParallelRecorder::FindVolumeTarget(
                         if (in_layer != vl.cube_offsets[m]) continue;
                         const uint32_t mw = std::max(1u, vl.width >> m);
                         const uint32_t mh = std::max(1u, vl.height >> m);
-                        if (GobPaddedDimScore(w, h, mw, mh, bpp) < 256u &&
-                            vl.cube_face_mip_views[lyr][m] != VK_NULL_HANDLE) {
+                        const bool has_view = (lyr < 24ull)
+                            ? (vl.cube_face_mip_views[lyr][m] != VK_NULL_HANDLE)
+                            : (vl.layer_views[0] != VK_NULL_HANDLE);
+                        if (GobPaddedDimScore(w, h, mw, mh, bpp) < 256u && has_view) {
                             target.slot = static_cast<int>(vs);
                             target.layer = static_cast<uint32_t>(lyr);
                             target.mip = m;
@@ -2230,8 +2533,10 @@ int ParallelRecorder::CreateVolSlot(uint32_t s, uint64_t gpu_va, uint32_t w, uin
         vs.image = VK_NULL_HANDLE;
         return -1;
     }
+    GlobalDedicatedMemAccount().AddVol(vs.mem, req.size);
     if (ctx_->BindImageMemory(ctx_->device, vs.image, vs.mem, 0) != VK_SUCCESS) {
         ctx_->DestroyImage(ctx_->device, vs.image, nullptr);
+        GlobalDedicatedMemAccount().RemoveVol(vs.mem);
         ctx_->FreeMemory(ctx_->device, vs.mem, nullptr);
         vs = {};
         return -1;
@@ -2244,6 +2549,7 @@ int ParallelRecorder::CreateVolSlot(uint32_t s, uint64_t gpu_va, uint32_t w, uin
     ivci.format = ici.format;
     ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, mip_levels, 0, arr_layers};
     if (ctx_->CreateImageView(ctx_->device, &ivci, nullptr, &vs.view) != VK_SUCCESS) {
+        GlobalDedicatedMemAccount().RemoveVol(vs.mem);
         ctx_->FreeMemory(ctx_->device, vs.mem, nullptr);
         ctx_->DestroyImage(ctx_->device, vs.image, nullptr);
         vs = {};
@@ -2590,7 +2896,7 @@ const CachedTexture* ParallelRecorder::GetVolSwizzledView(VolSlot& v, SurfaceVie
 const CachedTexture* ParallelRecorder::ResolveRegistryMatchSwizzled(const SurfaceMatch& m, uint32_t swizzle_bits,
                                                                     uint32_t tic_fmt, uint32_t comp_type,
                                                                     uint64_t cur_frame, bool allow_create,
-                                                                    bool want_2d_array) {
+                                                                    bool want_2d_array, uint32_t draw_pass) {
     if (!m.matched) return nullptr;
     if (m.kind == SurfaceKind::Vol && m.slot < vol_pool_active_) {
         auto& v = vol_pool_[m.slot];
@@ -2606,7 +2912,9 @@ const CachedTexture* ParallelRecorder::ResolveRegistryMatchSwizzled(const Surfac
         if (__atomic_load_n(&r.last_used_frame, __ATOMIC_RELAXED) != cur_frame) {
             __atomic_store_n(&r.last_used_frame, cur_frame, __ATOMIC_RELAXED);
         }
-        return GetRtSwizzledView(r, m.view, swizzle_bits, tic_fmt, allow_create, 0ull, want_2d_array);
+        const auto* view = GetRtSwizzledView(r, m.view, swizzle_bits, tic_fmt, allow_create, 0ull, want_2d_array);
+        if (view) r.first_use.Sample(draw_pass, r.layout);
+        return view;
     }
     if (m.kind == SurfaceKind::Depth && m.slot < depth_pool_active_) {
         auto& d = depth_pool_[m.slot];
@@ -2912,6 +3220,7 @@ void ParallelRecorder::PurgeForSceneTransition(const uint8_t* fastmem_base,
         }
     }
     RebuildImageRegistry();
+    if (++rt_struct_epoch_ == 0ull) rt_struct_epoch_ = 1ull;
     if (++desc_cache_epoch_ == 0u) desc_cache_epoch_ = 1u;
 
     const auto budget = platform::MemoryAccount::QueryDmBudget(0ull);

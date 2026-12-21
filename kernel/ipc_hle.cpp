@@ -1,7 +1,13 @@
 #include "kernel/ipc_hle.h"
+#include "kernel/cpu_trace.h"
+#include "kernel/deadline_sched.h"
+#include "kernel/sync_trace.h"
+#include "platform/hot_config.h"
+#include "platform/hot_loader.h"
 #include "platform/file_status.h"
 #include "platform/ps5/pad_state.h"
 #include "cpu/cpu_state.h"
+#include "cpu/a64_jit.h"
 #include "gpu/mframe.h"
 #include "gpu/tegra_regs.h"
 #include "gpu/tegra_swizzle.h"
@@ -410,6 +416,7 @@ void IpcHle::Init(uint8_t* fastmem_base, platform::VideoOut* video_out,
     init_pi(&hwopus_mtx_);
     init_pi(&hid_mtx_);
     init_pi(&gpu_mtx_);
+    init_pi(&syncpt_mirror_mtx_);
     init_pi(&bsd_mtx_);
     init_pi(&vsync_mtx_);
     init_pi(&vi2_pace_mtx_);
@@ -418,6 +425,12 @@ void IpcHle::Init(uint8_t* fastmem_base, platform::VideoOut* video_out,
     init_pi(&vdec_img_mtx_);
     init_pi(&pres_stat_mtx_);
     init_pi(&remap_inval_mtx_);
+    init_pi(&fence_watch_mtx_);
+    fence_watch_stop_ = false;
+    fence_watch_gen_[0] = fence_watch_gen_[1] = 0ull;
+    fence_watch_armed_[0] = fence_watch_armed_[1] = false;
+    quit_requested_ns_ = 0ull;
+    quit_resignaled_ = false;
     bsd_write_epoch_ = 0;
     bsd_close_epoch_ = 0;
     bsd_next_fd_ = 1;
@@ -443,6 +456,8 @@ void IpcHle::Init(uint8_t* fastmem_base, platform::VideoOut* video_out,
     renderer_mask_ = 0;
     for (auto& core : guest_timing_) {
         core.jit_ns.store(0, std::memory_order_relaxed);
+        core.peak_run.store(0, std::memory_order_relaxed);
+        core.peak_wait_ns.store(0, std::memory_order_relaxed);
         core.wait_ns.store(0, std::memory_order_relaxed);
     }
     vsync_stop_.store(false, std::memory_order_release);
@@ -454,11 +469,25 @@ void IpcHle::Init(uint8_t* fastmem_base, platform::VideoOut* video_out,
     stage1_ = stage1;
     recorder_ = recorder;
     guest_mem_ = guest_mem;
+    if (recorder_ != nullptr) {
+        recorder_->SetQueryMapMetaCallback(
+            [](uint64_t gpu_va, gpu::GpuMapMeta* out_meta, void* user) -> bool {
+                return static_cast<const IpcHle*>(user)->QueryGpuVaMapMeta(gpu_va, out_meta);
+            },
+            this);
+    }
     if (stage1_ != nullptr) {
         stage1_->SetGpuTlbEpochPtr(&gpu_tlb_epoch_);
         stage1_->SetSemaphoreCallback(
-            [](uint64_t gpu_va, uint32_t payload, bool long_rep, void* user) {
-                static_cast<IpcHle*>(user)->WriteGpuSemaphore(gpu_va, payload, long_rep);
+            [](uint64_t gpu_va, uint32_t payload, bool long_rep, gpu::ReleasePoint point, void* user) {
+                static_cast<IpcHle*>(user)->WriteGpuSemaphore(gpu_va, payload, long_rep, point);
+            },
+            this);
+        stage1_->SetSemaphoreExCallback(
+            [](uint64_t gpu_va, uint32_t payload, bool long_rep, gpu::ReleasePoint point,
+               uint8_t producer_mask, int32_t channel_id, void* user) {
+                static_cast<IpcHle*>(user)->WriteGpuSemaphore(gpu_va, payload, long_rep, point,
+                                                              producer_mask, channel_id);
             },
             this);
         stage1_->SetSemFirstPageCallback(
@@ -514,10 +543,22 @@ void IpcHle::Init(uint8_t* fastmem_base, platform::VideoOut* video_out,
     std::memset(parked_min_gpu_syncpt_, 0, sizeof(parked_min_gpu_syncpt_));
     pending_sems_.clear();
     recording_frame_.sems.clear();
+    flushed_work_ = {};
     slot_pending_sems_[0].clear();
     slot_pending_sems_[1].clear();
+    slot_timing_seq_[0] = slot_timing_seq_[1] = 0;
+    gpu_wait_armed_ns_.store(0, std::memory_order_relaxed);
+    gpu_wait_mask_.store(0, std::memory_order_relaxed);
     slot_has_dma_rb_[0] = false;
     slot_has_dma_rb_[1] = false;
+    slot_rb_sp_mask_[0] = 0u;
+    slot_rb_sp_mask_[1] = 0u;
+    std::memset(frame_sp_prod_mask_, 0, sizeof(frame_sp_prod_mask_));
+    cur_parse_syncpt_id_ = 1u;
+    cur_parse_pre_syncpt_ = 0u;
+    cur_parse_post_syncpt_ = 0u;
+    submit_seq_counter_ = 0u;
+    sync_wake_pending_.store(false, std::memory_order_relaxed);
     for (auto& e : sem_region_table_) e.store(0ull, std::memory_order_relaxed);
     for (auto& e : sem_direct_words_) e.store(0ull, std::memory_order_relaxed);
     sem_region_count_ = 0;
@@ -616,6 +657,7 @@ void IpcHle::Init(uint8_t* fastmem_base, platform::VideoOut* video_out,
     gpu_map_index_overflow_.store(false, std::memory_order_relaxed);
     gpu_reg_count_ = 0;
     gpu_map_count_.store(0, std::memory_order_relaxed);
+    gpu_only_region_count_.store(0, std::memory_order_relaxed);
     indexed_map_count_.store(0, std::memory_order_relaxed);
     for (size_t i = 0; i < kMaxDomainObjs; ++i) {
         domain_objs_[i] = DomainObjKind::Root;
@@ -878,6 +920,10 @@ void IpcHle::SignalStop() {
     pthread_cond_broadcast(&gpu_cv_);
     pthread_cond_broadcast(&gpu_done_cv_);
     pthread_mutex_unlock(&gpu_mtx_);
+    pthread_mutex_lock(&fence_watch_mtx_);
+    fence_watch_stop_ = true;
+    pthread_cond_broadcast(&fence_watch_cv_);
+    pthread_mutex_unlock(&fence_watch_mtx_);
 }
 
 void IpcHle::Shutdown() {
@@ -890,6 +936,10 @@ void IpcHle::Shutdown() {
         pthread_join(render_thread_, nullptr);
         render_started_ = false;
         stage1_->SetDrawPrefixCallback(nullptr, nullptr);
+    }
+    if (fence_watch_started_) {
+        pthread_join(fence_watch_thread_, nullptr);
+        fence_watch_started_ = false;
     }
     platform::StopFlipObserver();
     if (guest_mem_ != nullptr) {
@@ -2389,6 +2439,7 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                         kSyncptRoBitsOff,    // RO ack bits offset
                     };
                     std::memcpy(ro, hdr, sizeof(hdr));
+                    pthread_mutex_lock(&syncpt_mirror_mtx_);
                     const uint32_t mirror_n = max_sp < kMaxSyncpoints ? max_sp : kMaxSyncpoints;
                     for (uint32_t id = 0; id < mirror_n; ++id) {
                         const uint32_t v = __atomic_load_n(&syncpoints_[id], __ATOMIC_ACQUIRE);
@@ -2401,6 +2452,7 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                     syncpt_req_ev_.store(req_ev, std::memory_order_relaxed);
                     syncpt_notify_ev_.store(notify_ev, std::memory_order_relaxed);
                     syncpt_ro_va_.store(ro_va, std::memory_order_release);
+                    pthread_mutex_unlock(&syncpt_mirror_mtx_);
                     platform::Log("ipc: [TIPC] nx2:gsv 204 AttachSyncptMemory ver=%u count=%u rw=0x%llx(0x%llx) ro=0x%llx(0x%llx) evs=[0x%x 0x%x]",
                                   ver_req, max_sp,
                                   static_cast<unsigned long long>(rw_va), static_cast<unsigned long long>(rw_sz),
@@ -3135,6 +3187,13 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                         } else {
                             if (!syncpt1_waiters_[widx].active) ++active_syncpt1_waiters_;
                             syncpt1_waiters_[widx] = {true, sp, target, ev};
+                            if (!gpu_wait_mask_.fetch_or(1u << sp, std::memory_order_relaxed))
+                                gpu_wait_armed_ns_.store(platform::NowNs(), std::memory_order_relaxed);
+                            sync_trace::Record(
+                                sync_trace::Kind::WaitArmed, gpu_present_submitted_, 0ull,
+                                submit_seq_counter_, 0u, widx,
+                                sync_trace::PackSpScope(static_cast<uint8_t>(sp), 1u, 0u, 0u),
+                                target, recheck, ev, 0u);
                             pthread_cond_signal(&gpu_cv_);
                             pthread_mutex_unlock(&gpu_mtx_);
                         }
@@ -3331,7 +3390,17 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 if (gpu_last > gpu_first) {
                     const uint64_t sz = gpu_last - gpu_first + 1ull;
                     if (const GpuMemReg* reg = FindGpuReg(h)) {
-                        AddGpuMap({gpu_first, reg->cpu_va + ofs, sz, h, ofs}, true);
+                        const uint8_t kind = static_cast<uint8_t>(tipc_args[10] & 0xFFu);
+                        const uint32_t mflags = tipc_args[0];
+                        static std::atomic<uint32_t> s_sub211_logs{0};
+                        if (s_sub211_logs.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+                            platform::Log("nx2:gpu: SubMap211 gva=0x%llx sz=0x%llx a0=0x%x a8=0x%x a9=0x%x a10=0x%x a11=0x%x a12=0x%x a13=0x%x a14=0x%x",
+                                          static_cast<unsigned long long>(gpu_first),
+                                          static_cast<unsigned long long>(sz),
+                                          tipc_args[0], tipc_args[8], tipc_args[9], tipc_args[10],
+                                          tipc_args[11], tipc_args[12], tipc_args[13], tipc_args[14]);
+                        }
+                        AddGpuMap({gpu_first, reg->cpu_va + ofs, sz, h, ofs, 0u, mflags, 0u, kind}, true);
                     }
                 }
                 if (signal_event_fn_) signal_event_fn_(signal_event_ctx_, gpu_event_for(tipc_args[15]));
@@ -3359,6 +3428,23 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 return kResultSuccess;
             }
             if (tipc_cmd == 214) { // SubCreateGpuOnlyRegion: slot = cmd_buf[11] = tipc_args[9]
+                const uint64_t r_first = static_cast<uint64_t>(tipc_args[1]) | (static_cast<uint64_t>(tipc_args[2]) << 32);
+                const uint64_t r_last = static_cast<uint64_t>(tipc_args[3]) | (static_cast<uint64_t>(tipc_args[4]) << 32);
+                if (r_last > r_first && r_first >= 0x100000ull) {
+                    const size_t cnt = gpu_only_region_count_.load(std::memory_order_relaxed);
+                    if (cnt < kMaxGpuOnlyRegions) {
+                        gpu_only_regions_[cnt] = {r_first, r_last + 1ull};
+                        gpu_only_region_count_.store(cnt + 1u, std::memory_order_release);
+                        gpu_tlb_epoch_.fetch_add(1u, std::memory_order_release);
+                    }
+                }
+                static std::atomic<uint32_t> s_sub214_logs{0};
+                if (s_sub214_logs.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+                    platform::Log("nx2:gpu: SubCreateGpuOnlyRegion a0=0x%x first=0x%llx last=0x%llx a5=0x%x a6=0x%x a7=0x%x a8=0x%x",
+                                  tipc_args[0], static_cast<unsigned long long>(r_first),
+                                  static_cast<unsigned long long>(r_last),
+                                  tipc_args[5], tipc_args[6], tipc_args[7], tipc_args[8]);
+                }
                 if (signal_event_fn_) signal_event_fn_(signal_event_ctx_, gpu_event_for(tipc_args[9]));
                 WriteTipcResponse(tls, msg_type, 0, 0, nullptr, 0);
                 return kResultSuccess;
@@ -3427,7 +3513,7 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                     if (mh != 0u) {
                         flush_unmap_run();
                         if (const GpuMemReg* reg = FindGpuReg(mh)) {
-                            AddGpuMap({gpu_va, reg->cpu_va + ofs, rsz, mh, ofs}, false);
+                            AddGpuMap({gpu_va, reg->cpu_va + ofs, rsz, mh, ofs, 0u, 0u, 0u, kind}, false);
                             changed_any_map = true;
                         }
                     } else {
@@ -3730,6 +3816,10 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                     timeline::Set(seq, timeline::SwapWord, w12);
                     timeline::Set(seq, timeline::SwapInterval, swap_interval);
                     timeline::Set(seq, timeline::GuestHz, req_hz);
+                    timeline::Set(seq, timeline::GpuWaitArmed, gpu_wait_armed_ns_.exchange(0, std::memory_order_relaxed));
+                    timeline::Set(seq, timeline::GpuWaitMask, gpu_wait_mask_.exchange(0, std::memory_order_relaxed));
+                    timeline::Set(seq, timeline::GpuMapCount, gpu_map_count_.load(std::memory_order_relaxed));
+                    timeline::Set(seq, timeline::GpuMapEpoch, gpu_tlb_epoch_.load(std::memory_order_relaxed));
                     item.present_rt_va = pres_rt_va;
                     item.pace_vsync_tick = pres_vt;
                     item.present_shown_size = tipc_args[5];
@@ -3752,6 +3842,7 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                     //             1 = fully async (no present backpressure, debug A/B only),
                     //             2 = 1-frame pipelined overlap (debug A/B only).
                     const uint64_t t_sn0 = platform::NowNs();
+                    cpu_trace::Span wait_snapshot(cpu_trace::Work::WaitGuest);
                     if (async_mode == 0u) {
                         while (!gpu_stop_ && gpu_present_snapped_ < my_pres) {
                             pthread_cond_wait(&gpu_done_cv_, &gpu_mtx_);
@@ -3762,6 +3853,7 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                         }
                     }
                     const uint64_t t_sn1 = platform::NowNs();
+                    wait_snapshot.Finish();
                     snap_guest_ticks = GuestNowTicks();
                     timeline::Set(seq, timeline::GuestWake, t_sn1);
                     last_pres_snap_ns_.store(t_sn1 - t_sn0, std::memory_order_relaxed);
@@ -4175,6 +4267,29 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
     const DomainObjKind dom_kind =
         (is_domain && in_dom_obj_id < kMaxDomainObjs) ? domain_objs_[in_dom_obj_id] : DomainObjKind::Root;
 
+#ifndef MARIACHII_PUBLIC_BUILD
+    if (MARIACHII_HOT_HAS_ACTIVE(hot::HotSlot::HleServiceHook)) {
+        uint32_t hargs[4] = {
+            (sfci_pos + 4u < 64u) ? args[0] : 0u,
+            (sfci_pos + 5u < 64u) ? args[1] : 0u,
+            (sfci_pos + 6u < 64u) ? args[2] : 0u,
+            (sfci_pos + 7u < 64u) ? args[3] : 0u,
+        };
+        int32_t out_rc = 0;
+        bool hot_ok = false;
+        bool hot_handled = false;
+        MARIACHII_HOT_CALL_GUARDED(
+            hot::HotSlot::HleServiceHook, hot::HotHleOps, UINT32_MAX, on_service_call,
+            hot_ok, hot_handled,
+            handle_name_[slot], cmd_id, static_cast<uint32_t>(dom_kind), hargs, &out_rc);
+        hot::GlobalHotConfig().RecordHleHookCall();
+        if (hot_ok && hot_handled) {
+            WriteCmifResponse(tls, static_cast<uint32_t>(out_rc), 0, nullptr, 0, is_domain);
+            return kResultSuccess;
+        }
+    }
+#endif
+
     auto alloc_dom_obj = [&](DomainObjKind kind) -> uint32_t {
         for (size_t step = 0; step < kMaxDomainObjs - 2u; ++step) {
             const uint32_t id = 2u + static_cast<uint32_t>((next_domain_obj_id_ - 2u + step) % (kMaxDomainObjs - 2u));
@@ -4213,6 +4328,32 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
         platform::Log("ipc: [CMIF%s] svc=%s(0x%x obj=%u/%u) cmd=%u args=[0x%x 0x%x]",
                       is_domain ? "/DOM" : "", handle_name_[slot], session_handle,
                       in_dom_obj_id, static_cast<unsigned>(dom_kind), cmd_id, args[0], args[1]);
+    }
+    const uint32_t log_lvl = HOT_PARAM(hle_log_level);
+    if (log_lvl >= 1u) {
+        static std::atomic<uint64_t> s_hl2{0u}, s_hl3{0u}, s_hl4{0u};
+        if ((ipc_calls_ % 2000u) == 1u) {
+            platform::Log("ipc: [HOT_LOG L1] calls=%llu svc=%s cmd=%u",
+                          static_cast<unsigned long long>(ipc_calls_), handle_name_[slot], cmd_id);
+        }
+        if (log_lvl >= 4u) {
+            if ((s_hl4.fetch_add(1u, std::memory_order_relaxed) % 8u) == 0u) {
+                platform::Log("ipc: [HOT_LOG L4] svc=%s(0x%x obj=%u/%u) cmd=%u args=[0x%x 0x%x]",
+                              handle_name_[slot], session_handle, in_dom_obj_id,
+                              static_cast<unsigned>(dom_kind), cmd_id, args[0], args[1]);
+            }
+        } else if (log_lvl >= 3u && (svc == ServiceKind::FspSrv || svc == ServiceKind::NvDrv)) {
+            if ((s_hl3.fetch_add(1u, std::memory_order_relaxed) % 32u) == 0u) {
+                platform::Log("ipc: [HOT_LOG L3] svc=%s obj=%u/%u cmd=%u args=[0x%x 0x%x]",
+                              handle_name_[slot], in_dom_obj_id, static_cast<unsigned>(dom_kind),
+                              cmd_id, args[0], args[1]);
+            }
+        } else if (log_lvl >= 2u && svc != ServiceKind::Hid) {
+            if ((s_hl2.fetch_add(1u, std::memory_order_relaxed) % 64u) == 0u) {
+                platform::Log("ipc: [HOT_LOG L2] svc=%s obj=%u cmd=%u args=[0x%x 0x%x]",
+                              handle_name_[slot], in_dom_obj_id, cmd_id, args[0], args[1]);
+            }
+        }
     }
 
     if (svc == ServiceKind::Sm) {
@@ -8096,7 +8237,10 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                         std::memcpy(fastmem_base_ + out_addr + 32, &gpu_va, 8);
                     }
                     if (gpu_va != 0 && cpu_va != 0 && eff_sz > 0) {
-                        AddGpuMap({gpu_va, cpu_va, eff_sz, handle, buf_ofs}, false);
+                        const uint32_t aflags = (hit != nv_nvmap_handles_.end()) ? hit->second.alloc_flags : 0u;
+                        const uint32_t hmask = (hit != nv_nvmap_handles_.end()) ? hit->second.heap_mask : 0u;
+                        const uint8_t nkind = (hit != nv_nvmap_handles_.end()) ? hit->second.kind : 0u;
+                        AddGpuMap({gpu_va, cpu_va, eff_sz, handle, buf_ofs, aflags, flags, hmask, nkind}, false);
                         gpu_tlb_epoch_.fetch_add(1, std::memory_order_release);
                         nv_as_mappings_[gpu_va] = {gpu_va, eff_sz, handle};
                     }
@@ -8117,7 +8261,8 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                     bool any = false;
                     for (size_t i = 0; i < n; ++i) {
                         const uint8_t* ent = fastmem_base_ + in_addr + i * 20u;
-                        uint32_t handle = 0, h_ofs = 0, as_ofs = 0, pages = 0;
+                        uint32_t rflags = 0, handle = 0, h_ofs = 0, as_ofs = 0, pages = 0;
+                        std::memcpy(&rflags, ent + 0, 4);
                         std::memcpy(&handle, ent + 4, 4);
                         std::memcpy(&h_ofs, ent + 8, 4);
                         std::memcpy(&as_ofs, ent + 12, 4);
@@ -8131,7 +8276,8 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                         } else if (auto hit = nv_nvmap_handles_.find(handle);
                                    hit != nv_nvmap_handles_.end() && hit->second.cpu_addr != 0) {
                             const uint64_t buf_ofs = static_cast<uint64_t>(h_ofs) * bp;
-                            AddGpuMap({gpu_va, hit->second.cpu_addr + buf_ofs, sz, handle, buf_ofs}, false);
+                            AddGpuMap({gpu_va, hit->second.cpu_addr + buf_ofs, sz, handle, buf_ofs,
+                                       hit->second.alloc_flags, rflags, hit->second.heap_mask, hit->second.kind}, false);
                             any = true;
                         }
                     }
@@ -8216,6 +8362,7 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                         pthread_mutex_unlock(&gpu_mtx_);
                         item.is_present = false;
                         item.syncpt_id = ch_sp;
+                        item.pre_syncpt1 = post_sp1 - sp_inc;
                         item.post_syncpt1 = post_sp1;
                         item.channel = static_cast<int32_t>(fd);
                         item.entry_lengths.reserve(n);
@@ -8328,6 +8475,7 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                         GpuWorkItem item{};
                         item.is_present = false;
                         item.syncpt_id = ch_sp;
+                        item.pre_syncpt1 = post_sp1 - sp_inc;
                         item.post_syncpt1 = post_sp1;
                         item.channel = static_cast<int32_t>(fd);
                         pthread_mutex_lock(&gpu_mtx_);
@@ -8351,15 +8499,19 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 }
             } else if (io_code == 0x0104u) { // NVMAP_IOC_ALLOC
                 if (in_addr != 0 && in_sz >= 32) {
-                    uint32_t h = 0, align = 0x1000u;
+                    uint32_t h = 0, heap_mask = 0, alloc_flags = 0, align = 0x1000u;
                     uint8_t kind = 0;
                     uint64_t addr = 0;
                     std::memcpy(&h, fastmem_base_ + in_addr + 0, 4);
+                    std::memcpy(&heap_mask, fastmem_base_ + in_addr + 4, 4);
+                    std::memcpy(&alloc_flags, fastmem_base_ + in_addr + 8, 4);
                     std::memcpy(&align, fastmem_base_ + in_addr + 12, 4);
                     std::memcpy(&kind, fastmem_base_ + in_addr + 16, 1);
                     std::memcpy(&addr, fastmem_base_ + in_addr + 24, 8);
                     auto hit = nv_nvmap_handles_.find(h);
                     if (hit != nv_nvmap_handles_.end()) {
+                        hit->second.heap_mask = heap_mask;
+                        hit->second.alloc_flags = alloc_flags;
                         hit->second.align = (align < 0x1000u) ? 0x1000u : align;
                         hit->second.kind = kind;
                         hit->second.cpu_addr = addr;
@@ -8938,66 +9090,35 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
             WriteCmifResponse(tls, kResultHipcNotSupported, 0, nullptr, 0, is_domain);
             return kResultSuccess;
         }
-        // Horizon aoc:u (IAddOnContentManager): enumerate addon packages in active NUP container.
+        // Count and list only content this service can prepare and mount. Local
+        // package layers can identify the base ID but are not installed add-ons.
+        if (cmd_id == 2 || cmd_id == 3) {
+            if (cmd_id == 3 && args[0] != 0u) {
+                WriteCmifResponse(tls, 0x200ull | 128ull, 0, nullptr, 0, is_domain);
+            } else {
+                const uint32_t count = 0;
+                WriteCmifResponse(tls, kResultSuccess, 0, &count, 1, is_domain);
+            }
+            return kResultSuccess;
+        }
         auto get_base_tid = [](uint64_t tid) -> uint64_t { return tid & ~0x1FFFull; };
         auto get_sw1_tid = [](uint64_t tid) -> uint64_t {
             return ((tid >> 56) == 0x04ull) ? ((tid & 0x00FFFFFFFFFFFFFFull) | 0x0100000000000000ull) : tid;
         };
         const uint64_t own_base = get_base_tid(program_id_);
         const uint64_t sw1_base = get_sw1_tid(own_base);
-        std::vector<uint64_t> all_addons;
-        if (nup_ != nullptr && nup_->IsOpen()) {
-            for (const auto& p : nup_->Packages()) {
-                if (p.kind == loader::NupArchive::kPkgAddon && p.romfs_dir != loader::NupArchive::kNoDir) {
-                    if (std::find(all_addons.begin(), all_addons.end(), p.title_id) == all_addons.end()) {
-                        all_addons.push_back(p.title_id);
-                    }
-                }
-            }
-            std::sort(all_addons.begin(), all_addons.end());
-        }
-        auto has_base = [&](uint64_t b) {
-            return std::any_of(all_addons.begin(), all_addons.end(),
-                               [&](uint64_t tid) { return get_base_tid(tid) == b; });
+        auto has_base = [&](uint64_t base) {
+            if (!nup_ || !nup_->IsOpen()) return false;
+            const auto& packages = nup_->Packages();
+            return std::any_of(packages.begin(), packages.end(), [&](const auto& p) {
+                return p.kind == loader::NupArchive::kPkgAddon &&
+                       p.romfs_dir != loader::NupArchive::kNoDir && get_base_tid(p.title_id) == base;
+            });
         };
         const uint64_t match_base = (sw1_base != own_base && !has_base(own_base) && has_base(sw1_base))
                                         ? sw1_base
                                         : own_base;
         const uint64_t aoc_base_id = match_base + 0x1000ull;
-        std::vector<uint32_t> aoc_indices;
-        for (uint64_t tid : all_addons) {
-            if (get_base_tid(tid) == match_base) {
-                aoc_indices.push_back(static_cast<uint32_t>(tid & 0x7FFu));
-            }
-        }
-        if (cmd_id == 2) { // CountAddOnContent -> u32
-            const uint32_t out[1] = {static_cast<uint32_t>(aoc_indices.size())};
-            platform::Log("aoc: CountAddOnContent -> %u (base=%016llX)",
-                          out[0], static_cast<unsigned long long>(aoc_base_id));
-            WriteCmifResponse(tls, kResultSuccess, 0, out, 1, is_domain);
-            return kResultSuccess;
-        }
-        if (cmd_id == 3) { // ListAddOnContent(u32 offset, u32 count) -> (u32 written, B/C u32[])
-            const uint32_t offset = args[0];
-            const uint32_t req_cnt = args[1];
-            if (offset > aoc_indices.size()) {
-                WriteCmifResponse(tls, 0x200ull | 128ull, 0, nullptr, 0, is_domain);
-                return kResultSuccess;
-            }
-            uint64_t dst_va = 0, dst_sz = 0;
-            const bool have_dst = GetCmifRecvBuffer(tls, 0, &dst_va, &dst_sz);
-            const uint32_t avail = static_cast<uint32_t>(aoc_indices.size() - offset);
-            const uint32_t cap = have_dst ? static_cast<uint32_t>(dst_sz / sizeof(uint32_t)) : 0u;
-            const uint32_t take = std::min({avail, req_cnt, cap});
-            if (take > 0u && fastmem_base_ != nullptr) {
-                std::memcpy(fastmem_base_ + dst_va, aoc_indices.data() + offset, take * sizeof(uint32_t));
-                cpu::MarkGuestDirtyPages(ActiveDirtyPages(), dst_va, take * sizeof(uint32_t));
-            }
-            platform::Log("aoc: ListAddOnContent(ofs=%u, req=%u) -> %u", offset, req_cnt, take);
-            const uint32_t out[1] = {take};
-            WriteCmifResponse(tls, kResultSuccess, 0, out, 1, is_domain);
-            return kResultSuccess;
-        }
         { // GetAddOnContentBaseId -> u64
             const uint32_t out[2] = {static_cast<uint32_t>(aoc_base_id & 0xFFFFFFFFu),
                                      static_cast<uint32_t>(aoc_base_id >> 32)};
@@ -10504,6 +10625,34 @@ uint64_t IpcHle::TranslateGpuVaLockFree(uint64_t gpu_va) const {
     return 0;
 }
 
+bool IpcHle::QueryGpuVaMapMeta(uint64_t gpu_va, gpu::GpuMapMeta* out_meta) const {
+    if (out_meta == nullptr) return false;
+    *out_meta = {};
+    if (const GpuVaMap* m = FindGpuMapLockFree(gpu_va)) {
+        out_meta->alloc_flags = m->alloc_flags;
+        out_meta->map_flags = m->map_flags;
+        out_meta->heap_mask = m->heap_mask;
+        out_meta->nvmap_kind = m->nvmap_kind;
+        out_meta->valid = (m->cpu_va != 0ull);
+        if (out_meta->valid) {
+            if (cpu_mem_meta_fn_ != nullptr) {
+                const uint64_t cpu_va = m->cpu_va + (gpu_va - m->gpu_va);
+                cpu_mem_meta_fn_(cpu_mem_meta_ctx_, cpu_va, &out_meta->cpu_perm,
+                                 &out_meta->cpu_attr, &out_meta->svc80_attr);
+            }
+            const size_t n_go = gpu_only_region_count_.load(std::memory_order_acquire);
+            for (size_t gi = 0u; gi < n_go; ++gi) {
+                if (gpu_va >= gpu_only_regions_[gi].gpu_va && gpu_va < gpu_only_regions_[gi].end_va) {
+                    out_meta->gpu_only_region = 1u;
+                    break;
+                }
+            }
+        }
+        return out_meta->valid;
+    }
+    return false;
+}
+
 uint64_t IpcHle::TranslateGpuVaSpan(uint64_t gpu_va, uint64_t* out_contig) const {
     const uint64_t ep = gpu_tlb_epoch_.load(std::memory_order_acquire);
     if (ep != gpu_tlb_seen_epoch_) {
@@ -10658,14 +10807,9 @@ uint64_t IpcHle::ResolveNativeImageGpuVa(uint32_t image_id) const {
     return 0ull;
 }
 
-void IpcHle::MirrorSyncptValue(uint32_t id, uint32_t val) {
-    const uint64_t ro_va = syncpt_ro_va_.load(std::memory_order_acquire);
-    if (ro_va == 0 || fastmem_base_ == nullptr) return;
-    const uint32_t count = syncpt_count_.load(std::memory_order_relaxed);
-    if (id < count) {
-        auto* dst = reinterpret_cast<uint64_t*>(fastmem_base_ + ro_va + 0x40ull + static_cast<uint64_t>(id) * 8ull);
-        __atomic_store_n(dst, static_cast<uint64_t>(val), __ATOMIC_RELEASE);
-    }
+void IpcHle::MirrorSyncptValue(uint32_t id, uint32_t /*val*/) {
+    // Read the latest published counter under the mirror lock. A delayed
+    // notification must never overwrite a newer counter with an old value.
     PollSyncptMemory(true, static_cast<int32_t>(id));
 }
 
@@ -10679,6 +10823,7 @@ void IpcHle::PollSyncptMemory(bool force_ack, int32_t changed_id) {
     uint64_t changed_bits[8]{};
     bool any_val_changed = false;
     const uint32_t mirror_n = count < kMaxSyncpoints ? count : kMaxSyncpoints;
+    pthread_mutex_lock(&syncpt_mirror_mtx_);
     for (uint32_t id = 0; id < mirror_n; ++id) {
         const uint32_t v = __atomic_load_n(&syncpoints_[id], __ATOMIC_ACQUIRE);
         auto* dst = reinterpret_cast<uint64_t*>(fastmem_base_ + ro_va + 0x40ull + static_cast<uint64_t>(id) * 8ull);
@@ -10692,6 +10837,7 @@ void IpcHle::PollSyncptMemory(bool force_ack, int32_t changed_id) {
             any_val_changed = true;
         }
     }
+    pthread_mutex_unlock(&syncpt_mirror_mtx_);
     if (changed_id >= 0 && static_cast<uint32_t>(changed_id) < count && (changed_id / 64) < 8) {
         changed_bits[changed_id / 64] |= (1ull << (changed_id % 64));
         any_val_changed = true;
@@ -10751,6 +10897,18 @@ void IpcHle::PollSyncptMemory(bool force_ack, int32_t changed_id) {
         if (newly_armed_gpu != 0u) {
             syncpt_mem_armed_mask_.fetch_or(newly_armed_gpu, std::memory_order_release);
             pthread_mutex_lock(&gpu_mtx_);
+            if (!gpu_wait_mask_.fetch_or(newly_armed_gpu, std::memory_order_relaxed))
+                gpu_wait_armed_ns_.store(platform::NowNs(), std::memory_order_relaxed);
+            if (sync_trace::Active()) {
+                const uint32_t first_sp = static_cast<uint32_t>(__builtin_ctz(newly_armed_gpu));
+                sync_trace::Record(
+                    sync_trace::Kind::WaitArmed, gpu_present_submitted_, 0ull,
+                    submit_seq_counter_, 0u, newly_armed_gpu,
+                    sync_trace::PackSpScope(static_cast<uint8_t>(first_sp), 2u, 0u, 0u),
+                    __atomic_load_n(&submitted_gpu_syncpt_[first_sp], __ATOMIC_RELAXED),
+                    __atomic_load_n(&syncpoints_[first_sp], __ATOMIC_RELAXED),
+                    syncpt_notify_ev_.load(std::memory_order_relaxed), 0u);
+            }
             pthread_cond_signal(&gpu_cv_);
             pthread_mutex_unlock(&gpu_mtx_);
         }
@@ -10818,6 +10976,14 @@ void IpcHle::AdvanceCompletedGpuSyncpt(uint32_t sp, uint32_t val) {
     }
     pthread_mutex_unlock(&gpu_mtx_);
     MirrorSyncptValue(sp, cur);
+    if (sync_trace::Active() && (cur > prev || sig_cnt > 0u)) {
+        sync_wake_pending_.store(true, std::memory_order_relaxed);
+        sync_trace::Record(
+            sync_trace::Kind::ThreadWake, gpu_present_submitted_, 0ull,
+            submit_seq_counter_, 0u, sig_cnt,
+            sync_trace::PackSpScope(static_cast<uint8_t>(sp), 0u, 0u, 0u),
+            cur, prev, sig_cnt > 0u ? to_signal[0] : syncpt_notify_ev_.load(std::memory_order_relaxed), 0u);
+    }
     if (signal_event_fn_) {
         for (uint32_t i = 0; i < sig_cnt; ++i) {
             if (to_signal[i] != 0u) signal_event_fn_(signal_event_ctx_, to_signal[i]);
@@ -10825,8 +10991,13 @@ void IpcHle::AdvanceCompletedGpuSyncpt(uint32_t sp, uint32_t val) {
     }
 }
 
-void IpcHle::DrainSlotReadbacks(uint32_t s, bool prof_log, double fence_ms, bool drain_ssbos, bool concurrent_guest) {
+void IpcHle::DrainSlotReadbacks(uint32_t s, bool prof_log, double fence_ms,
+                                bool drain_ssbos, bool concurrent_guest, bool priority_only,
+                                bool allow_parallel) {
+    cpu_trace::Span task(cpu_trace::Work::Retire, s);
     if (s >= 2u) return;
+    const uint64_t seq = slot_timing_seq_[s];
+    if (seq) timeline::Set(seq, timeline::GpuDrainBegin, platform::NowNs());
     if (recorder_ != nullptr) {
         recorder_->DrainCompletedSsboReadbacksForSlot(
             s, fastmem_base_,
@@ -10837,44 +11008,102 @@ void IpcHle::DrainSlotReadbacks(uint32_t s, bool prof_log, double fence_ms, bool
             [](uint64_t gva, uint64_t* out_c, uint32_t wid, void* u) -> uint64_t {
                 return static_cast<IpcHle*>(u)->TranslateGpuVaSpanTS(gva, out_c, wid);
             },
-            prof_log, fence_ms, GuestNowNs(), drain_ssbos, concurrent_guest);
+            prof_log, fence_ms, GuestNowNs(), drain_ssbos, concurrent_guest, priority_only,
+            allow_parallel);
     }
-    const bool has_pending_ssbo = (recorder_ != nullptr && recorder_->HasPendingSsboReadbacks(s));
+    const uint32_t smode = ActiveSyncMode();
+    const bool has_pending_ssbo = (recorder_ != nullptr &&
+                                   (smode == 0u ? recorder_->HasPendingSsboReadbacks(s)
+                                                : (smode == 1u ? recorder_->HasCpuVisibleSsboReadbacks(s) : false)));
     if ((slot_has_dma_rb_[s] || has_pending_ssbo) && !drain_ssbos) {
-        // Hold readback fences (both GPU semaphores and channel syncpoints) until drain_ssbos==true
-        // has actually landed this slot's GPU->CPU readback bytes in guest RAM.
+        if (smode == 0u || slot_has_dma_rb_[s]) {
+            // Hold readback fences (both GPU semaphores and channel syncpoints) until drain_ssbos==true
+            // has actually landed this slot's GPU->CPU readback bytes in guest RAM.
+            return;
+        }
+        // Per-syncpoint advancement: advance any channel syncpoint not gated on this slot's SSBO readbacks.
+        uint32_t ready_sp[kGpuSyncptEnd]{};
+        pthread_mutex_lock(&gpu_mtx_);
+        for (uint32_t sp = kGpuSyncptBase; sp < kGpuSyncptEnd; ++sp) {
+            if ((slot_rb_sp_mask_[s] & (1u << sp)) == 0u && slot_gpu_syncpt_[s][sp] > 0u) {
+                ready_sp[sp] = slot_gpu_syncpt_[s][sp];
+                slot_gpu_syncpt_[s][sp] = 0u;
+            }
+        }
+        pthread_mutex_unlock(&gpu_mtx_);
+        for (uint32_t sp = kGpuSyncptBase; sp < kGpuSyncptEnd; ++sp) {
+            if (ready_sp[sp] > 0u) AdvanceCompletedGpuSyncpt(sp, ready_sp[sp]);
+        }
         return;
     }
     if (drain_ssbos) {
+        pthread_mutex_lock(&gpu_mtx_);
         slot_has_dma_rb_[s] = false;
+        slot_rb_sp_mask_[s] = 0u;
+        pthread_mutex_unlock(&gpu_mtx_);
         FlushSlotSemaphores(s);
     }
+    uint32_t sp_to_adv[kGpuSyncptEnd]{};
+    pthread_mutex_lock(&gpu_mtx_);
     for (uint32_t sp = kGpuSyncptBase; sp < kGpuSyncptEnd; ++sp) {
         if (slot_gpu_syncpt_[s][sp] > 0u) {
-            AdvanceCompletedGpuSyncpt(sp, slot_gpu_syncpt_[s][sp]);
+            sp_to_adv[sp] = slot_gpu_syncpt_[s][sp];
             slot_gpu_syncpt_[s][sp] = 0u;
         }
+    }
+    pthread_mutex_unlock(&gpu_mtx_);
+    uint32_t adv_mask = 0u;
+    for (uint32_t sp = kGpuSyncptBase; sp < kGpuSyncptEnd; ++sp) {
+        if (sp_to_adv[sp] > 0u) {
+            AdvanceCompletedGpuSyncpt(sp, sp_to_adv[sp]);
+            adv_mask |= (1u << sp);
+        }
+    }
+    if (sync_trace::Active() && (adv_mask != 0u || drain_ssbos)) {
+        sync_trace::Record(
+            sync_trace::Kind::FenceObserved, seq, 0ull, submit_seq_counter_, s, adv_mask,
+            sync_trace::PackSpScope(static_cast<uint8_t>(s),
+                                    static_cast<uint8_t>((drain_ssbos ? 1u : 0u) | (priority_only ? 2u : 0u)),
+                                    static_cast<uint8_t>(smode), 0u),
+            adv_mask, 0u, 0u, 0u);
+    }
+    if (seq && (!priority_only || recorder_ == nullptr || !recorder_->HasPendingSsboReadbacks(s))) {
+        timeline::Set(seq, timeline::GpuDrainEnd, platform::NowNs());
+        slot_timing_seq_[s] = 0;
     }
 }
 
 void IpcHle::PollCompletedSlotSyncpt() {
     if (recorder_ == nullptr) return;
-    const bool any_slot_work = (active_syncpt1_waiters_ > 0u) ||
-                               (syncpt_mem_armed_mask_.load(std::memory_order_relaxed) != 0u) ||
-                               recorder_->HasPendingOccQueries(0u) || recorder_->HasPendingOccQueries(1u) ||
-                               recorder_->HasPendingSsboReadbacks(0u) || recorder_->HasPendingSsboReadbacks(1u) ||
-                               !slot_pending_sems_[0].empty() || !slot_pending_sems_[1].empty();
-    if (!any_slot_work) return;
-    const bool can_drain_ssbo = (frame_phase_ == FramePhase::Idle);
-    for (uint32_t s = 0; s < 2u; ++s) {
-        bool slot_has = recorder_->HasPendingOccQueries(s) ||
-                        recorder_->HasPendingSsboReadbacks(s) ||
-                        !slot_pending_sems_[s].empty();
-        for (uint32_t sp = kGpuSyncptBase; !slot_has && sp < kGpuSyncptEnd; ++sp) {
-            if (slot_gpu_syncpt_[s][sp] > 0u) slot_has = true;
+    bool slot_has[2]{};
+    bool can_drain_ssbo = false;
+    bool parallel = false;
+    bool any_slot_work = recorder_->HasPendingCopyReadbacks(0u) || recorder_->HasPendingCopyReadbacks(1u) ||
+                         (syncpt_mem_armed_mask_.load(std::memory_order_relaxed) != 0u) ||
+                         recorder_->HasPendingOccQueries(0u) || recorder_->HasPendingOccQueries(1u) ||
+                         recorder_->HasPendingSsboReadbacks(0u) || recorder_->HasPendingSsboReadbacks(1u);
+    pthread_mutex_lock(&gpu_mtx_);
+    can_drain_ssbo = (frame_phase_ == FramePhase::Idle);
+    parallel = can_drain_ssbo && HOT_PARAM(readback_parallel);
+    if (active_syncpt1_waiters_ > 0u || !slot_pending_sems_[0].empty() || !slot_pending_sems_[1].empty()) {
+        any_slot_work = true;
+    }
+    if (any_slot_work) {
+        for (uint32_t s = 0u; s < 2u; ++s) {
+            slot_has[s] = recorder_->HasPendingCopyReadbacks(s) || recorder_->HasPendingOccQueries(s) ||
+                          recorder_->HasPendingSsboReadbacks(s) ||
+                          !slot_pending_sems_[s].empty();
+            for (uint32_t sp = kGpuSyncptBase; !slot_has[s] && sp < kGpuSyncptEnd; ++sp) {
+                if (slot_gpu_syncpt_[s][sp] > 0u) slot_has[s] = true;
+            }
         }
-        if (slot_has && recorder_->PollSlotFence(s)) {
-            DrainSlotReadbacks(s, false, 0.0, /*drain_ssbos=*/can_drain_ssbo, /*concurrent_guest=*/true);
+    }
+    pthread_mutex_unlock(&gpu_mtx_);
+    if (!any_slot_work) return;
+    for (uint32_t s = 0u; s < 2u; ++s) {
+        if (slot_has[s] && recorder_->PollSlotReadbacks(s)) {
+            DrainSlotReadbacks(s, false, 0.0, /*drain_ssbos=*/can_drain_ssbo, /*concurrent_guest=*/true,
+                               /*priority_only=*/false, /*allow_parallel=*/parallel);
         }
     }
 }
@@ -10912,7 +11141,8 @@ void IpcHle::AdvanceVi2ReleaseSyncpt(uint32_t val) {
     }
 }
 
-void IpcHle::WriteGpuSemaphore(uint64_t gpu_va, uint32_t payload, bool long_report) {
+void IpcHle::WriteGpuSemaphore(uint64_t gpu_va, uint32_t payload, bool long_report,
+                               gpu::ReleasePoint point, uint8_t producer_mask, int32_t channel_id) {
     // Record direct releases targeting a 2-page semaphore region's first page immediately at parse
     // time so an earlier queued second-page mirror cannot overwrite a direct CPU-polled fence word.
     const uint64_t mapped = TranslateGpuVaLockFree(gpu_va);
@@ -10929,7 +11159,29 @@ void IpcHle::WriteGpuSemaphore(uint64_t gpu_va, uint32_t payload, bool long_repo
     // RenderSealedFrame (or GpuThreadLoop idle fallback). Stage1 already updates its internal
     // sem_table_ immediately for cross-channel GPU-to-GPU acquires, so deferring prevents the guest
     // CPU from overwriting double-buffered UI/dynamic rings while Stage 2 is still reading Frame N.
-    pending_sems_.push_back({gpu_va, payload, long_report});
+    PendingGpuSem sem{};
+    sem.gpu_va = gpu_va;
+    sem.payload = payload;
+    sem.long_report = long_report;
+    sem.point = point;
+    sem.producer_mask = producer_mask;
+    const auto submission = stage1_ ? stage1_->CurrentSubmission()
+                                     : gpu::Stage1FrontEnd::SubmissionStamp{submit_seq_counter_,
+                                           cur_parse_pre_syncpt_, cur_parse_post_syncpt_, cur_parse_syncpt_id_};
+    sem.syncpt_id = submission.syncpt;
+    sem.channel_id = channel_id;
+    sem.after_pass = (stage1_ != nullptr) ? static_cast<uint32_t>(stage1_->Passes().size()) : 0u;
+    sem.after_compute = (stage1_ != nullptr) ? static_cast<uint32_t>(stage1_->Computes().size()) : 0u;
+    pending_sems_.push_back(sem);
+    if (sync_trace::Active()) {
+        sync_trace::Record(
+            sync_trace::Kind::SemParsed, gpu_present_submitted_ + 1ull, gpu_va,
+            submission.seq, 0u, static_cast<uint32_t>(channel_id),
+            sync_trace::PackSpScope(submission.syncpt,
+                                    static_cast<uint8_t>((long_report ? 1u : 0u) | (static_cast<uint8_t>(point) << 1)),
+                                    producer_mask, 0u),
+            payload, submission.after, sem.after_pass, sem.after_compute);
+    }
 }
 
 uint64_t IpcHle::GuestNowNs() const {
@@ -10954,7 +11206,8 @@ void IpcHle::WriteGpuSemaphoreImmediate(uint64_t gpu_va, uint32_t payload, bool 
         }
         return;
     }
-    const uint64_t cpu_va = TranslateGpuVa(gpu_va);
+    const uint64_t mapped_va = TranslateGpuVaLockFree(gpu_va);
+    const uint64_t cpu_va = (mapped_va != 0ull) ? mapped_va : gpu_va;
     if (cpu_va < 0x8000000ull || cpu_va >= 0x4000000000ull) return;
     auto write_at = [&](uint64_t va) {
         if (long_report) {
@@ -10997,12 +11250,23 @@ void IpcHle::FlushPendingSemaphores() {
     }
 }
 
+bool IpcHle::HasSlotPendingSems(uint32_t s) {
+    if (s >= 2u) return false;
+    pthread_mutex_lock(&gpu_mtx_);
+    const bool has = !slot_pending_sems_[s].empty();
+    pthread_mutex_unlock(&gpu_mtx_);
+    return has;
+}
+
 void IpcHle::FlushSlotSemaphores(uint32_t s) {
-    if (s >= 2u || slot_pending_sems_[s].empty()) return;
-    for (const auto& sem : slot_pending_sems_[s]) {
+    if (s >= 2u) return;
+    std::vector<PendingGpuSem> local;
+    pthread_mutex_lock(&gpu_mtx_);
+    local.swap(slot_pending_sems_[s]);
+    pthread_mutex_unlock(&gpu_mtx_);
+    for (const auto& sem : local) {
         WriteGpuSemaphoreImmediate(sem.gpu_va, sem.payload, sem.long_report);
     }
-    slot_pending_sems_[s].clear();
 }
 
 void IpcHle::ExecuteGpfifoEntry(uint64_t gpu_va, uint32_t num_words) {
@@ -11299,6 +11563,32 @@ void IpcHle::PumpAudSmxStreams(uint32_t stereo_frames) {
 }
 
 void IpcHle::TickVsync() {
+    if (dbg_state_ != nullptr && dbg_state_->req_quit.exchange(false, std::memory_order_acq_rel)) {
+        platform::Log("hid: orderly session exit requested via debug server");
+        quit_requested_ns_ = platform::NowNs();
+        quit_resignaled_ = false;
+        SignalStop();
+        if (on_exit_requested_) {
+            on_exit_requested_(on_exit_ctx_);
+        }
+        return;
+    }
+    if (quit_requested_ns_ != 0ull) {
+        const uint64_t elapsed = platform::NowNs() - quit_requested_ns_;
+        if (!quit_resignaled_ && elapsed >= 250'000'000ull) {
+            quit_resignaled_ = true;
+            SignalStop();
+            if (on_exit_requested_) {
+                on_exit_requested_(on_exit_ctx_);
+            }
+        }
+#ifndef MARIACHII_HOST_BUILD
+        if (elapsed >= 1'500'000'000ull) {
+            platform::Log("hid: quit watchdog: session still alive after 1.5s; forcing clean exit");
+            _exit(0);
+        }
+#endif
+    }
     const uint64_t cur_vt = vsync_ticks_.fetch_add(1, std::memory_order_acq_rel) + 1ull;
     uint32_t events[48]{};
     uint32_t count = 0;
@@ -11372,15 +11662,20 @@ void IpcHle::TickVsync() {
             signal_event_fn_(signal_event_ctx_, events[i]);
         }
     }
-    if (dbg_state_ && on_exit_requested_ && dbg_state_->req_quit.exchange(false, std::memory_order_acq_rel)) {
-        platform::Log("hid: orderly session exit requested via debug server");
-        on_exit_requested_(on_exit_ctx_);
-        return;
-    }
+    // req_quit is serviced immediately at the top of TickVsync() before any lock acquisition.
     if (dbg_state_ != nullptr &&
         dbg_state_->req_return_to_menu.exchange(0u, std::memory_order_acq_rel) != 0u) {
         if (!exit_to_menu_requested_.exchange(true, std::memory_order_acq_rel)) {
             platform::Log("hid: return_to_menu requested via debug server");
+            if (on_exit_requested_) {
+                on_exit_requested_(on_exit_ctx_);
+            }
+        }
+    }
+    if (dbg_state_ != nullptr &&
+        dbg_state_->req_soft_restart.exchange(false, std::memory_order_acq_rel)) {
+        if (!soft_restart_requested_.exchange(true, std::memory_order_acq_rel)) {
+            platform::Log("hid: hot_soft_restart requested via debug server");
             if (on_exit_requested_) {
                 on_exit_requested_(on_exit_ctx_);
             }
@@ -11419,6 +11714,9 @@ void IpcHle::WaitForVsyncTickCb(uint64_t target_tick, void* user) {
     if (target_tick == 0 || user == nullptr) return;
     auto* self = static_cast<IpcHle*>(user);
     if (self->headless_fast_present_) return;
+    if (HOT_PARAM(pacing_headroom_us) != 0) {
+        hot::GlobalHotConfig().RecordPacingAdjust();
+    }
     uint64_t cur = self->vsync_ticks_.load(std::memory_order_acquire);
     if (self->last_swap_interval_.load(std::memory_order_acquire) == 1u && target_tick > cur + 1u) {
         target_tick = cur + 1u;
@@ -11483,18 +11781,26 @@ void IpcHle::EnsureGpuThreadStarted() {
         pthread_attr_init(&attr);
         pthread_attr_setstacksize(&attr, 8u * 1024u * 1024u); // 8 MiB stack for RADV ACO shader compiles
         if (pthread_create(&gpu_thread_, &attr, GpuThreadEntry, this) == 0) {
-            scePthreadSetaffinity(gpu_thread_, 1ull << 12);
-            scePthreadSetprio(gpu_thread_, 384);
+            scePthreadSetaffinity(gpu_thread_, sched::kSoloCpuMask);
+            scePthreadSetprio(gpu_thread_, sched::kPrioFrameCritical);
             if (stage1_ && recorder_ && pthread_create(&render_thread_, &attr, RenderThreadEntry, this) == 0) {
-                // Keep recording off the guest submission pair and the parser's CPU.
-                constexpr uint64_t mask = (1ull << 9) | (1ull << 11);
+                // Keep recording pinned to CPU 11 (or HOT_PARAM(aff_render_mask)), off CPU 5 & parser CPU 12.
+                const uint64_t mask = sched::SanitizeAffinityMask(HOT_PARAM(aff_render_mask), sched::kRendererCpuMask);
                 if (scePthreadSetaffinity(render_thread_, mask) == 0) renderer_mask_ = mask;
-                scePthreadSetprio(render_thread_, 384);
+                scePthreadSetprio(render_thread_, sched::kPrioFrameCritical);
                 render_started_ = true;
                 stage1_->SetDrawPrefixCallback(PublishDrawPrefix, this);
             }
+            if (recorder_ != nullptr && !fence_watch_started_) {
+                fence_watch_stop_ = false;
+                fence_watch_armed_[0] = fence_watch_armed_[1] = false;
+                if (pthread_create(&fence_watch_thread_, &attr, FenceWatchThreadEntry, this) == 0) {
+                    fence_watch_started_ = true;
+                }
+            }
             gpu_thread_started_ = true;
-            platform::Log("gpu_thread: frame producer ready (dedicated renderer=%u)", render_started_ ? 1u : 0u);
+            platform::Log("gpu_thread: frame producer ready (dedicated renderer=%u fence_watch=%u)",
+                          render_started_ ? 1u : 0u, fence_watch_started_ ? 1u : 0u);
         }
         pthread_attr_destroy(&attr);
     }
@@ -11518,24 +11824,42 @@ void IpcHle::DrainGpuThread() {
 }
 
 void* IpcHle::GpuThreadEntry(void* arg) {
-    // The producer keeps channel and parser ownership on CPU 12.
-    scePthreadSetaffinity(pthread_self(), 1ull << 12);
+    // The producer keeps channel and parser ownership on solo CPU 12.
+    scePthreadSetaffinity(pthread_self(), sched::kSoloCpuMask);
+    scePthreadSetprio(pthread_self(), sched::kPrioFrameCritical);
     static_cast<IpcHle*>(arg)->GpuThreadLoop();
     return nullptr;
 }
 
-void IpcHle::ParseSubmission(GpuWorkItem& item) {
+void IpcHle::ParseSubmission(GpuWorkItem& item, bool can_retire) {
+    cpu_trace::Span task(cpu_trace::Work::Parse, item.syncpt_id);
     const uint64_t t_parse0 = platform::NowNs();
+    const uint32_t sub_seq = ++submit_seq_counter_;
+    cur_parse_syncpt_id_ = static_cast<uint8_t>(item.syncpt_id);
+    cur_parse_pre_syncpt_ = item.pre_syncpt1;
+    cur_parse_post_syncpt_ = item.post_syncpt1;
+    if (sync_trace::Active() && sync_wake_pending_.exchange(false, std::memory_order_relaxed)) {
+        sync_trace::Record(
+            sync_trace::Kind::FirstResumedWork, gpu_present_submitted_ + 1ull, 0ull,
+            sub_seq, 0u, static_cast<uint32_t>(item.channel),
+            sync_trace::PackSpScope(static_cast<uint8_t>(item.syncpt_id), 0u, 0u, 0u),
+            item.post_syncpt1, static_cast<uint32_t>(item.words.size()), 0u, 0u);
+    }
     if (stage1_ != nullptr) {
         stage1_->SelectChannel(item.channel);
+        stage1_->SetSubmissionStamp({sub_seq, item.pre_syncpt1, item.post_syncpt1, cur_parse_syncpt_id_});
         stage1_->OnSubmitBoundary();
     }
     const size_t n_ent = item.entry_lengths.size();
+    gpu::Stage1FrontEnd::Progress progress{
+        slot_ready_pending_,
+        [](void* user) { static_cast<IpcHle*>(user)->PollCompletedSlotSyncpt(); }, this};
     if (stage1_ != nullptr) {
         stage1_->ProcessSubmissionEntries(item.words.data(), item.words.size(),
                                           item.entry_lengths.data(),
                                           item.entry_gvas.empty() ? nullptr : item.entry_gvas.data(),
-                                          item.entry_gvas.size(), n_ent);
+                                          item.entry_gvas.size(), n_ent,
+                                          (can_retire && HOT_PARAM(readback_preempt)) ? &progress : nullptr);
     } else {
         size_t off = 0;
         for (size_t ei = 0; ei < n_ent; ++ei) {
@@ -11550,14 +11874,35 @@ void IpcHle::ParseSubmission(GpuWorkItem& item) {
         }
     }
     const uint64_t end = platform::NowNs();
-    const uint64_t ns = end - t_parse0;
-    if (stage1_ != nullptr) stage1_->AddParseNs(ns);
+    const uint64_t ns = end - t_parse0 - progress.service_ns;
+    if (stage1_ != nullptr) {
+        stage1_->AddParseNs(ns);
+        if (item.syncpt_id < kGpuSyncptEnd) {
+            frame_sp_prod_mask_[item.syncpt_id] |= stage1_->ChannelProducerMask(item.channel);
+        }
+        if (sync_trace::Active()) {
+            sync_trace::Record(
+                sync_trace::Kind::SyncptSubmitted, gpu_present_submitted_ + 1ull, 0ull,
+                sub_seq, 0u, static_cast<uint32_t>(item.channel),
+                sync_trace::PackSpScope(static_cast<uint8_t>(item.syncpt_id),
+                                        stage1_->CurrentChannelParked() ? 1u : 0u,
+                                        stage1_->ChannelProducerMask(item.channel), 0u),
+                item.post_syncpt1, static_cast<uint32_t>(item.words.size()),
+                static_cast<uint32_t>(stage1_->Draws().size()),
+                static_cast<uint32_t>(stage1_->Computes().size()));
+        }
+    }
     auto& p = parse_timing_;
     if (!p.count++) {
         p.first_submit = item.submit_ns;
         p.first_queued = item.queued_ns;
         p.begin = t_parse0;
     }
+    if (p.end && t_parse0 > p.end && t_parse0 - p.end > p.gap_end - p.gap_start) {
+        p.gap_start = p.end;
+        p.gap_end = t_parse0;
+    }
+    p.last_begin = t_parse0;
     p.last_submit = item.submit_ns;
     // Parked channels often resume inside another submission. Attribute
     // the whole interval to the item that actually occupied the parser.
@@ -11574,6 +11919,12 @@ void IpcHle::ParseSubmission(GpuWorkItem& item) {
     p.ns += ns;
     if (t_parse0 >= item.queued_ns) p.max_wait = std::max(p.max_wait, t_parse0 - item.queued_ns);
     const bool parked = stage1_ && stage1_->CurrentChannelParked();
+    if (stage1_ && dbg_state_ && dbg_state_->flag_profile_once.load(std::memory_order_relaxed) == 1u && p.count < 24u) {
+        platform::Log("PROF_LIVE_SUBMIT: batch=%u sp=%u fence=%u parked=%u draws=%zu cs=%zu occ=%zu sem=%zu",
+                      p.count, item.syncpt_id, item.post_syncpt1, static_cast<unsigned>(parked),
+                      stage1_->Draws().size(), stage1_->Computes().size(), stage1_->OccQueries().size(),
+                      pending_sems_.size());
+    }
     p.parked += parked;
     auto* ch = std::find_if(std::begin(p.channels), std::end(p.channels),
                             [&](const auto& c) { return !c.count || c.id == item.channel; });
@@ -11612,6 +11963,9 @@ void IpcHle::PublishParseTiming(uint64_t seq) {
         timeline::Set(seq, timeline::LastQueued, p.last_queued);
         timeline::Set(seq, timeline::ParseBegin, p.begin);
         timeline::Set(seq, timeline::ParseEnd, p.end);
+        timeline::Set(seq, timeline::LastParseBegin, p.last_begin);
+        timeline::Set(seq, timeline::PeakGapStart, p.gap_start);
+        timeline::Set(seq, timeline::PeakGapEnd, p.gap_end);
         timeline::Set(seq, timeline::QueueWaitMaxNs, p.max_wait);
         if (p.peak_end) {
             timeline::Set(seq, timeline::PeakChannel, p.peak_channel);
@@ -11633,6 +11987,23 @@ void IpcHle::PublishParseTiming(uint64_t seq) {
 }
 
 void IpcHle::SampleMemoryTiming(uint64_t seq) {
+#ifndef MARIACHII_PUBLIC_BUILD
+    if (jit_) {
+        const auto timing = jit_->TakeColdTiming();
+        timeline::Set(seq, timeline::JitColdBlocks, timing.blocks);
+        timeline::Set(seq, timeline::JitColdNs, timing.compile_ns);
+        timeline::Set(seq, timeline::JitQueuedNs, timing.queued_ns);
+    }
+    uint64_t longest_run = 0, longest_wait = 0;
+    for (auto& core : guest_timing_) {
+        longest_run = std::max(longest_run, core.peak_run.exchange(0, std::memory_order_relaxed));
+        longest_wait = std::max(longest_wait, core.peak_wait_ns.exchange(0, std::memory_order_relaxed));
+    }
+    timeline::Set(seq, timeline::LongestGuestRunNs, longest_run >> 16);
+    timeline::Set(seq, timeline::LongestGuestCore, (longest_run >> 12) & 7u);
+    timeline::Set(seq, timeline::LongestGuestThread, longest_run & 0xfffu);
+    timeline::Set(seq, timeline::LongestCoreWaitNs, longest_wait);
+#endif
     uint64_t jit_ns = 0, wait_ns = 0;
     for (size_t i = 0; i < std::size(guest_timing_); ++i) {
         const auto jit = guest_timing_[i].jit_ns.load(std::memory_order_relaxed);
@@ -11673,6 +12044,8 @@ void IpcHle::SampleMemoryTiming(uint64_t seq) {
     delta(timeline::LazySwapReads, s.lazy_reads, prev.lazy_reads);
     delta(timeline::LazySwapNs, s.lazy_swap_ns, prev.lazy_swap_ns);
     delta(timeline::FaultNs, s.signal_ns, prev.signal_ns);
+    delta(timeline::RewarmFaults, s.rewarm_faults, prev.rewarm_faults);
+    delta(timeline::BackingFaults, s.backing_faults, prev.backing_faults);
     delta(timeline::PinNs, s.pin_ns, prev.pin_ns);
     delta(timeline::LazyNs, s.lazy_ns, prev.lazy_ns);
     delta(timeline::UnitLockNs, s.lock_ns, prev.lock_ns);
@@ -11722,6 +12095,7 @@ void IpcHle::CompletePresent() {
 
 void IpcHle::PublishDrawPrefix(gpu::Stage1FrontEnd::DrawPrefix input, void* user) {
     auto& self = *static_cast<IpcHle*>(user);
+    if (HOT_PARAM(stage1_early_prefix) == 0u && !MARIACHII_HOT_HAS_ACTIVE(hot::HotSlot::Stage1Prep)) return;
     if (self.dbg_state_ && self.dbg_state_->exp[7].load(std::memory_order_relaxed) != 0) return;
     pthread_mutex_lock(&self.gpu_mtx_);
     if (!self.gpu_stop_ && self.frame_phase_ == FramePhase::Idle) {
@@ -11734,9 +12108,26 @@ void IpcHle::PublishDrawPrefix(gpu::Stage1FrontEnd::DrawPrefix input, void* user
 }
 
 bool IpcHle::PrepareDrawPrefix(gpu::Stage1FrontEnd::DrawPrefix input) {
+    // This preflight runs solely on the render thread using kPrefixLane.
+    // While Idle, the parser owns the worker pool and TLB lanes 0..3
+    // for completed frame readbacks. Only plan addresses here.
+    cpu_trace::Span task(cpu_trace::Work::Preflight);
     if (!preflight_ || !geometry_ || !preflight_->pass_count ||
         (dbg_state_ && dbg_state_->req_mframe.load(std::memory_order_acquire))) return false;
     auto& plan = *preflight_;
+    bool allow_prefix = (HOT_PARAM(stage1_early_prefix) != 0u);
+#ifndef MARIACHII_PUBLIC_BUILD
+    if (MARIACHII_HOT_HAS_ACTIVE(hot::HotSlot::Stage1Prep)) {
+        bool hot_ok = false;
+        int32_t decision = -1;
+        MARIACHII_HOT_CALL_GUARDED(
+            hot::HotSlot::Stage1Prep, hot::HotStage1Ops, hot::HotReaderId::RenderThread,
+            should_prepare_prefix, hot_ok, decision, input.count, plan.planned);
+        if (hot_ok && decision == 0) return false;
+        if (hot_ok && decision > 0) allow_prefix = true;
+    }
+#endif
+    if (!allow_prefix) return false;
     const auto begin = platform::NowNs();
     if (!plan.planned) {
         plan.constants.Begin();
@@ -11762,10 +12153,17 @@ bool IpcHle::PrepareDrawPrefix(gpu::Stage1FrontEnd::DrawPrefix input) {
 
 void* IpcHle::RenderThreadEntry(void* arg) {
     auto& self = *static_cast<IpcHle*>(arg);
+    uint64_t applied_render_mask = sched::SanitizeAffinityMask(HOT_PARAM(aff_render_mask), sched::kRendererCpuMask);
+    if (scePthreadSetaffinity(pthread_self(), applied_render_mask) == 0) {
+        self.renderer_mask_ = applied_render_mask;
+    }
+    scePthreadSetprio(pthread_self(), sched::kPrioFrameCritical);
     pthread_mutex_lock(&self.gpu_mtx_);
     for (;;) {
+        cpu_trace::Span wait(cpu_trace::Work::WaitPrefix);
         while (self.frame_phase_ != FramePhase::Sealed && !self.pending_prefix_.count && !self.gpu_stop_)
             pthread_cond_wait(&self.render_cv_, &self.gpu_mtx_);
+        wait.Finish();
         const auto prefix = self.pending_prefix_;
         self.pending_prefix_ = {};
         if (self.frame_phase_ == FramePhase::Idle && !self.gpu_stop_ && prefix.count) {
@@ -11776,12 +12174,23 @@ void* IpcHle::RenderThreadEntry(void* arg) {
             self.preparing_prefix_ = false;
             if (more && !self.gpu_stop_ && self.frame_phase_ == FramePhase::Idle && !self.pending_prefix_.count)
                 self.pending_prefix_ = prefix;
-            if (!self.gpu_busy_ || self.gpu_stop_) pthread_cond_broadcast(&self.gpu_done_cv_);
+            // A flush may already own gpu_busy_ while waiting for this prefix.
+            pthread_cond_broadcast(&self.gpu_done_cv_);
             continue;
         }
         if (self.frame_phase_ != FramePhase::Sealed) break;
         self.frame_phase_ = FramePhase::Resolving;
         pthread_mutex_unlock(&self.gpu_mtx_);
+        {
+            const uint64_t want_mask =
+                sched::SanitizeAffinityMask(HOT_PARAM(aff_render_mask), sched::kRendererCpuMask);
+            if (want_mask != applied_render_mask) {
+                applied_render_mask = want_mask;
+                if (scePthreadSetaffinity(pthread_self(), applied_render_mask) == 0) {
+                    self.renderer_mask_ = applied_render_mask;
+                }
+            }
+        }
         self.RenderSealedFrame();
         self.CompletePresent();
         pthread_mutex_lock(&self.gpu_mtx_);
@@ -11796,6 +12205,7 @@ void* IpcHle::RenderThreadEntry(void* arg) {
 void IpcHle::ServiceRenderer() {
     while (frame_phase_ != FramePhase::Idle) {
         if (frame_phase_ == FramePhase::Geometry) {
+            cpu_trace::Span task(cpu_trace::Work::Geometry);
             // A published job must be acknowledged even during shutdown.
             const auto seq = recording_frame_.request.present_seq;
             pthread_mutex_unlock(&gpu_mtx_);
@@ -11817,7 +12227,8 @@ void IpcHle::ServiceRenderer() {
             parse_busy_ = true;
             pthread_mutex_unlock(&gpu_mtx_);
             const uint64_t begin = platform::NowNs();
-            ParseSubmission(item);
+            // The renderer owns the slot tables and workers during recording.
+            ParseSubmission(item, /*can_retire=*/false);
             const uint64_t end = platform::NowNs();
             pthread_mutex_lock(&gpu_mtx_);
             parallel_parse_ns_ += end - begin;
@@ -11826,6 +12237,7 @@ void IpcHle::ServiceRenderer() {
             if (gpu_free_pool_.size() < 8u) gpu_free_pool_.push_back(std::move(item));
             if (frame_phase_ == FramePhase::Retiring) pthread_cond_signal(&render_cv_);
         } else {
+            cpu_trace::Span wait(cpu_trace::Work::WaitRenderer, static_cast<uint32_t>(frame_phase_));
             pthread_cond_wait(&gpu_cv_, &gpu_mtx_);
         }
     }

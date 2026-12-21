@@ -23,7 +23,7 @@ int main() {
     SetPoolBytes(MemPool::JitFlex, 64 * mib);
     SetPoolBytes(MemPool::SparseReserved, 128 * mib);
     SetPoolBytes(MemPool::TexRetired, 32 * mib);
-    CHECK(Snapshot().tracked_dm_bytes == 2 * mib);
+    CHECK(Snapshot().tracked_dm_bytes == 6 * mib);
     // Exercise cache hits, fresh reads on contention and same-frame invalidation
     // while another thread refreshes hardware usage. Also run under TSan.
     OnDmStatsRefreshed(capacity, 224 * mib, 64 * mib);

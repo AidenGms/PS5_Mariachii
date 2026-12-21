@@ -56,6 +56,7 @@ static inline uint64_t sceKernelGetTscFrequency(void) {
 
 // Host test control for simulated PS5 Direct Memory pool capacity.
 void mariachii_host_set_dm_pool_bytes(uint64_t bytes);
+void mariachii_host_fail_next_map_at(void* address);
 
 #ifdef __cplusplus
 }

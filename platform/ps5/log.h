@@ -20,7 +20,8 @@ size_t CopyLogTail(uint64_t after_seq, std::string* out, uint64_t* out_last_seq 
 // Lock-free cached PS5 Direct Memory stats refreshed by background packer thread
 // so GPU/Present hot paths never incur ~8 ms kernel DM walks.
 void UpdateCachedDmStats(uint64_t total_bytes, uint64_t free_bytes, uint64_t largest_bytes);
-bool GetCachedDmStats(uint64_t* out_free_bytes, uint64_t* out_largest_bytes = nullptr);
+bool GetCachedDmStats(uint64_t* out_free_bytes, uint64_t* out_largest_bytes = nullptr,
+                      uint64_t* out_total_bytes = nullptr);
 inline std::atomic<uint64_t>& GlobalUnpackFaultCounter() {
     static std::atomic<uint64_t> c{0};
     return c;

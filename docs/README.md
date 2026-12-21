@@ -18,7 +18,7 @@ Engineering guides and historical hardware measurements for **PS5_Mariachii**, a
 | [gpu-architecture.md](gpu-architecture.md) | Implemented 4-pillar batch-parallel GPU engine: Stage 1 MME64 JIT + UBO ring, 4-worker Stage 2 secondary CBs, `VK_EXT_descriptor_buffer`, Lichii SASS→SPIR-V bridge, GPU ASTC→BC3, hardware sparse 2D-arrays, and synchronization invariants |
 | [kernel-and-threading.md](kernel-and-threading.md) | 6-core Switch 2 microkernel, lockless SVC fast paths, `rdtsc` clocks, Zen 2 priority bands, and `nx2:*` HLE services |
 | [lessons-from-lichii.md](lessons-from-lichii.md) | Empirical measurements, proven dead ends from `PS5_Lichii`, hard-won `PS5_Mariachii` graphics fixes, and console benchmarking rules |
-| [dev-tools.md](dev-tools.md) | **5 Developer Velocity Tools:** live TCP debug server (`:6546`), `.mframe` capture + Linux host Vulkan replay, CTest unit/SPIR-V suite, 6-TU `ParallelRecorder` split, and overlapped console workflow |
+| [dev-tools.md](dev-tools.md) | **Hot-Swap Dev Loop + 6 Velocity Tools:** live `HotConfig` & native PS5 ELF64 `.o` hot-reloading (`tools/hot_lab.py`), in-process `hot_soft_restart`, live TCP debug server (`:6546`), `.mframe` capture + Linux host Vulkan replay, CTest unit/SPIR-V/`.nro` suite, 6-TU `ParallelRecorder` split, and overlapped console workflow |
 | [roadmap.md](roadmap.md) | Milestones and open performance work |
 | [performance-audit.md](performance-audit.md) | Workload B and C hardware evidence, memory accounting and tool limitations |
 

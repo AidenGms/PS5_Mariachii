@@ -33,9 +33,12 @@ const char* MemPoolName(MemPool pool) {
         case MemPool::GpuSparseChunks: return "gpu_sparse";
         case MemPool::HeapPw: return "heap_pw";
         case MemPool::PackedDm: return "packed_dm";
+        case MemPool::JitDirect: return "jit_dm";
+        case MemPool::ShaderReserve: return "shader_res";
+        case MemPool::VolPool: return "vol_pool";
+        case MemPool::DepthDedicated: return "depth_ded";
         case MemPool::FlexPack: return "flex_pack";
         case MemPool::JitReserved: return "jit_reserved";
-        case MemPool::JitDirect: return "jit_dm";
         case MemPool::JitFlex: return "jit_flex";
         case MemPool::SparseReserved: return "sparse_reserved";
         case MemPool::TexRetired: return "tex_retired";
@@ -602,14 +605,26 @@ void LogScoreboard(const char* tag, uint64_t frame_id) {
     auto mib = [](uint64_t b) -> unsigned long long {
         return static_cast<unsigned long long>((b + (kMiB / 2ull)) / kMiB);
     };
-    Log("mem_acct[%s]: dm_used=%llu/%llu MiB (free=%llu largest=%llu target=%llu budget=%llu over=%llu MiB) | "
+    size_t flex_free_bytes = 0u;
+    (void)sceKernelAvailableFlexibleMemorySize(&flex_free_bytes);
+    const DirectStats dstats = DirectUsage();
+    const int64_t init_delta = g_initial_dm_delta.load(std::memory_order_relaxed);
+    int64_t sites_delta_mib = 0;
+    if (s.budget.valid && init_delta != INT64_MAX) {
+        const int64_t sites_used = static_cast<int64_t>(dstats.live_bytes) + init_delta;
+        const int64_t diff_bytes = sites_used - static_cast<int64_t>(s.budget.usage_bytes);
+        sites_delta_mib = diff_bytes / static_cast<int64_t>(kMiB);
+    }
+    Log("mem_acct[%s]: dm_used=%llu/%llu MiB (free=%llu largest_free=%llu target=%llu budget=%llu over=%llu MiB sites_delta=%lld MiB) | "
         "guest=%llu(+%llu free) tex_slab=%llu(+%llu free) tex_ded=%llu rt=%llu(+%llu free) "
-        "rings=%llu sparse=%llu heap_pw=%llu packed_dm=%llu untracked=%llu MiB | flex_pack=%llu MiB",
+        "vol=%llu depth_ded=%llu rings=%llu sparse=%llu heap_pw=%llu packed_dm=%llu jit_dm=%llu shader_res=%llu untracked=%llu MiB | "
+        "flex_pack=%llu flex_free=%llu MiB",
         tag ? tag : "tick",
         mib(s.budget.usage_bytes), mib(s.budget.pool_total_bytes),
         mib(s.budget.free_bytes), mib(s.budget.largest_free_bytes),
         mib(s.budget.target_bytes), mib(s.budget.budget_bytes),
         mib(s.budget.over_budget_bytes),
+        static_cast<long long>(sites_delta_mib),
         mib(s.pool_bytes[static_cast<size_t>(MemPool::GuestWarm)]),
         mib(s.pool_bytes[static_cast<size_t>(MemPool::GuestPoolFree)]),
         mib(s.pool_bytes[static_cast<size_t>(MemPool::TexSlabsUsed)]),
@@ -617,12 +632,17 @@ void LogScoreboard(const char* tag, uint64_t frame_id) {
         mib(s.pool_bytes[static_cast<size_t>(MemPool::TexDedicated)]),
         mib(s.pool_bytes[static_cast<size_t>(MemPool::RtArenasUsed)]),
         mib(s.pool_bytes[static_cast<size_t>(MemPool::RtArenasFree)]),
+        mib(s.pool_bytes[static_cast<size_t>(MemPool::VolPool)]),
+        mib(s.pool_bytes[static_cast<size_t>(MemPool::DepthDedicated)]),
         mib(s.pool_bytes[static_cast<size_t>(MemPool::GpuFixedRings)]),
         mib(s.pool_bytes[static_cast<size_t>(MemPool::GpuSparseChunks)]),
         mib(s.pool_bytes[static_cast<size_t>(MemPool::HeapPw)]),
         mib(s.pool_bytes[static_cast<size_t>(MemPool::PackedDm)]),
+        mib(s.pool_bytes[static_cast<size_t>(MemPool::JitDirect)]),
+        mib(s.pool_bytes[static_cast<size_t>(MemPool::ShaderReserve)]),
         mib(s.untracked_dm_bytes),
-        mib(s.pool_bytes[static_cast<size_t>(MemPool::FlexPack)]));
+        mib(s.pool_bytes[static_cast<size_t>(MemPool::FlexPack)]),
+        mib(flex_free_bytes));
 #ifndef MARIACHII_HOST_BUILD
     LogDirectSites(frame_id, !tag || std::strcmp(tag, "stall") != 0);
 #endif
